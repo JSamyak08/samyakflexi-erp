@@ -13,8 +13,8 @@ import {
   Scale, 
   Maximize2 
 } from 'lucide-react';
-import { calculateRollMeters, calculateStageWastage } from '../utils/inkStationCalculations';
 import { NOT_RECORDED, displayQuantity, finiteNumber } from '../utils/productionRecordQuality';
+import { metersFromParentLength } from '../utils/filmMeters';
 
 function formatKg(val) {
   const num = finiteNumber(val);
@@ -23,7 +23,7 @@ function formatKg(val) {
 
 function formatMeters(val) {
   const num = finiteNumber(val);
-  return num === null || num <= 0 ? '—' : `${Math.round(num).toLocaleString()} m`;
+  return num === null || num <= 0 ? NOT_RECORDED : `${Math.round(num).toLocaleString()} m`;
 }
 
 export default function RollToRollVisualFlow({ record = {}, jobMaster = {} }) {
@@ -36,12 +36,14 @@ export default function RollToRollVisualFlow({ record = {}, jobMaster = {} }) {
     const kg = finiteNumber(r.consumedWeightKg ?? r.weightKg ?? r.netWeightKg) || 0;
     const width = finiteNumber(r.widthMm) || printWidthMm;
     const micron = finiteNumber(r.micron) || 12;
-    const meters = calculateRollMeters({
-      weightKg: kg,
-      widthMm: width,
-      gsm: r.gsm || (micron * 1.4),
-      existingMeters: r.lengthMeters || r.meters
-    });
+    let meters = finiteNumber(r.metersRun ?? r.lengthMeters ?? r.meters);
+    if (!meters && r.lengthMeters && r.initialWeightKg && kg > 0) {
+      meters = metersFromParentLength({
+        lengthMeters: r.lengthMeters,
+        consumedKg: kg,
+        availableKg: r.initialWeightKg
+      });
+    }
     return {
       barcode: r.barcodeId || r.barcode || `IN-ROLL-${idx + 1}`,
       filmType: r.filmType || record.printFilmType || 'Base Film',
@@ -53,22 +55,15 @@ export default function RollToRollVisualFlow({ record = {}, jobMaster = {} }) {
   });
 
   const printInputKg = printInputRolls.reduce((sum, r) => sum + r.kg, 0);
-  const printInputMeters = printInputRolls.reduce((sum, r) => sum + r.meters, 0);
+  const printInputMeters = printInputRolls.some(r => r.meters !== null)
+    ? printInputRolls.reduce((sum, r) => sum + (r.meters || 0), 0)
+    : null;
 
   const printOutputKg = finiteNumber(record.printedOutputKg) || 0;
-  const printOutputMeters = finiteNumber(record.actualMetersPrinted) || calculateRollMeters({
-    weightKg: printOutputKg,
-    widthMm: printWidthMm,
-    gsm: filmGsm,
-    existingMeters: record.actualMetersPrinted
-  });
+  const printOutputMeters = finiteNumber(record.actualMetersPrinted);
 
-  const printWastageKg = Math.max(0, finiteNumber(record.printingWastageKg ?? record.printingPlainSettingWastageKg) || (printInputKg > printOutputKg ? printInputKg - printOutputKg : 0));
-  const printWastageMeters = printInputMeters > printOutputMeters ? printInputMeters - printOutputMeters : calculateRollMeters({
-    weightKg: printWastageKg,
-    widthMm: printWidthMm,
-    gsm: filmGsm
-  });
+  const printWastageKg = Math.max(0, finiteNumber(record.printingWastageKg ?? record.printingPlainSettingWastageKg) || 0);
+  const printWastageMeters = finiteNumber(record.printingWasteMeters ?? record.wasteMeters);
 
   // Extract SFG Consumptions by stage
   const sfgConsumptions = Array.isArray(record.sfgConsumptions) ? record.sfgConsumptions : [];
@@ -102,15 +97,24 @@ export default function RollToRollVisualFlow({ record = {}, jobMaster = {} }) {
 
     const inputRolls = [];
     const outputRolls = [];
+    const stageM = finiteNumber(passNum === 1 ? record.laminationMetersL1 : record.laminationMetersL2);
 
     logs.forEach((log) => {
       const parentKg = finiteNumber(log.consumedKg) || 0;
       inputKg += parentKg;
+      const parentStoredMeters = finiteNumber(log.parentLengthMeters ?? log.parentTotalMeters);
+      const parentTotalKg = finiteNumber(log.parentTotalNetKg ?? log.parentNetKg);
+      let parentMeters = null;
+      if (parentStoredMeters && parentTotalKg && parentKg > 0) {
+        parentMeters = Math.round((parentStoredMeters * parentKg) / parentTotalKg);
+      } else if (parentStoredMeters) {
+        parentMeters = parentStoredMeters;
+      }
       inputRolls.push({
         barcode: log.sfgBatchCode || `SFG-PARENT-P${passNum}`,
         desc: `Printed / SFG Reel (Pass ${passNum})`,
         kg: parentKg,
-        meters: calculateRollMeters({ weightKg: parentKg, widthMm: printWidthMm, gsm: passNum === 1 ? filmGsm : laminateGsm })
+        meters: parentMeters
       });
 
       // Added substrates
@@ -122,7 +126,7 @@ export default function RollToRollVisualFlow({ record = {}, jobMaster = {} }) {
           barcode: s.barcode || s.barcodeId || `SUB-${s.filmType || 'FILM'}`,
           desc: `Secondary Substrate: ${s.filmType || 'Film'}`,
           kg: sKg,
-          meters: calculateRollMeters({ weightKg: sKg, widthMm: printWidthMm, gsm: s.micron ? s.micron * 0.93 : 25 })
+          meters: finiteNumber(s.lengthMeters ?? s.meters)
         });
       });
 
@@ -135,19 +139,23 @@ export default function RollToRollVisualFlow({ record = {}, jobMaster = {} }) {
           barcode: r.barcode || r.barcodeId || `LAM-R${idx + 1}`,
           desc: `Laminated Reel (Pass ${passNum})`,
           kg: oKg,
-          meters: r.lengthMeters ? r.lengthMeters : calculateRollMeters({ weightKg: oKg, widthMm: printWidthMm, gsm: laminateGsm })
+          meters: finiteNumber(r.lengthMeters) || stageM || null
         });
       });
     });
 
     const totalInputKg = inputKg + addedSubstrateKg;
-    const inputMeters = inputRolls.reduce((sum, r) => sum + r.meters, 0);
-    const outputMeters = outputRolls.reduce((sum, r) => sum + r.meters, 0);
+    const inputMeters = inputRolls.some(r => r.meters !== null)
+      ? inputRolls.reduce((sum, r) => sum + (r.meters || 0), 0)
+      : null;
+    const outputMeters = outputRolls.some(r => r.meters !== null)
+      ? outputRolls.reduce((sum, r) => sum + (r.meters || 0), 0)
+      : stageM;
 
-    // In lamination, output is typically input + adhesive gain. If output is less than input, trim/waste occurred
     const wasteKg = totalInputKg > outputKg ? Math.max(0, totalInputKg - outputKg) : 0;
     const gainKg = outputKg > totalInputKg ? outputKg - totalInputKg : 0;
-    const wasteMeters = wasteKg > 0 ? calculateRollMeters({ weightKg: wasteKg, widthMm: printWidthMm, gsm: laminateGsm }) : 0;
+    const wasteMeters = finiteNumber(passNum === 1 ? record.laminationWasteMetersL1 : record.laminationWasteMetersL2) ??
+      finiteNumber(record.wasteMeters);
 
     return {
       label,
@@ -175,33 +183,42 @@ export default function RollToRollVisualFlow({ record = {}, jobMaster = {} }) {
     const inputRolls = [];
     const outputRolls = [];
 
+    const parentRunMeters = finiteNumber(record.slittingMeters ?? record.laminationMetersL2 ?? record.laminationMetersL1 ?? record.actualMetersPrinted);
+
     logs.forEach((log) => {
       const pKg = finiteNumber(log.consumedKg) || 0;
       inputKg += pKg;
+      const masterMeters = finiteNumber(log.parentLengthMeters ?? log.parentTotalMeters) || parentRunMeters;
       inputRolls.push({
         barcode: log.sfgBatchCode || 'LAM-MASTER-ROLL',
         desc: 'Laminated Master Reel',
         kg: pKg,
-        meters: calculateRollMeters({ weightKg: pKg, widthMm: printWidthMm, gsm: laminateGsm })
+        meters: masterMeters
       });
 
       const outs = Array.isArray(log.outputRolls) && log.outputRolls.length > 0 ? log.outputRolls : (log.outputRoll ? [log.outputRoll] : []);
       outs.forEach((r, idx) => {
         const oKg = finiteNumber(r.netWeightKg ?? r.weightKg) || 0;
         outputKg += oKg;
+        // Slit laminate lanes inherit the parent run's meters
+        const laneMeters = finiteNumber(r.lengthMeters) || masterMeters || null;
         outputRolls.push({
           barcode: r.barcode || r.barcodeId || `FG-SLIT-${idx + 1}`,
           desc: `Slit Finished Roll #${r.rollNo || (idx + 1)}`,
           kg: oKg,
-          meters: r.lengthMeters ? r.lengthMeters : calculateRollMeters({ weightKg: oKg, widthMm: r.widthMm || printWidthMm, gsm: laminateGsm })
+          meters: laneMeters
         });
       });
     });
 
     const wasteKg = Math.max(0, Math.round((inputKg - outputKg + Number.EPSILON) * 100) / 100);
-    const inMeters = inputRolls.reduce((sum, r) => sum + r.meters, 0);
-    const outMeters = outputRolls.reduce((sum, r) => sum + r.meters, 0);
-    const wasteMeters = wasteKg > 0 ? calculateRollMeters({ weightKg: wasteKg, widthMm: printWidthMm, gsm: laminateGsm }) : 0;
+    const inMeters = inputRolls.some(r => r.meters !== null)
+      ? inputRolls.reduce((sum, r) => sum + (r.meters || 0), 0)
+      : null;
+    const outMeters = outputRolls.some(r => r.meters !== null)
+      ? Math.max(...outputRolls.map(r => r.meters || 0))
+      : parentRunMeters;
+    const wasteMeters = finiteNumber(record.slittingWasteMeters ?? record.wasteMeters);
 
     return {
       label: 'Slitting & Rewinding',
@@ -231,9 +248,13 @@ export default function RollToRollVisualFlow({ record = {}, jobMaster = {} }) {
         barcode: log.sfgBatchCode || 'FG-DISPATCH-ROLL',
         desc: 'Finished Goods Box / Roll',
         kg: pKg,
-        meters: calculateRollMeters({ weightKg: pKg, widthMm: printWidthMm, gsm: laminateGsm })
+        meters: finiteNumber(log.lengthMeters ?? log.meters)
       });
     });
+
+    const inMeters = inputRolls.some(r => r.meters !== null)
+      ? inputRolls.reduce((sum, r) => sum + (r.meters || 0), 0)
+      : null;
 
     return {
       label: 'Dispatch Packing',
@@ -242,8 +263,8 @@ export default function RollToRollVisualFlow({ record = {}, jobMaster = {} }) {
       outputKg: inputKg,
       wasteKg: 0,
       wasteMeters: 0,
-      inMeters: inputRolls.reduce((sum, r) => sum + r.meters, 0),
-      outMeters: inputRolls.reduce((sum, r) => sum + r.meters, 0)
+      inMeters,
+      outMeters: inMeters
     };
   }
 

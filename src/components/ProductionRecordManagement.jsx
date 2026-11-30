@@ -2104,7 +2104,10 @@ export default function ProductionRecordManagement({
                           String(r.jobName || '').toLowerCase().includes(q) || 
                           String(r.orderId || '').toLowerCase().includes(q) ||
                           String(r.clientName || '').toLowerCase().includes(q);
-    const matchesFilter = filterStatus === 'all' || r.status === filterStatus;
+    const hasVariance = Array.isArray(r.meters_variance)
+      ? r.meters_variance.length > 0
+      : (r.meters_variance && typeof r.meters_variance === 'object' && Object.keys(r.meters_variance).length > 0);
+    const matchesFilter = filterStatus === 'all' || (filterStatus === 'variance' ? hasVariance : r.status === filterStatus);
     return matchesSearch && matchesFilter;
   });
 
@@ -2551,6 +2554,7 @@ export default function ProductionRecordManagement({
                 onChange={e => setFilterStatus(e.target.value)}
               >
                 <option value="all">All Approval Statuses</option>
+                {isPlantManager && <option value="variance">⚠️ Flagged Meters Variance</option>}
                 <option value="Filled by Plant Manager">Pending Admin Approval</option>
                 <option value="Approved by Admin">Approved by Admin</option>
                 <option value="Draft">Draft Records</option>
@@ -2653,6 +2657,33 @@ export default function ProductionRecordManagement({
                               🎨 {(rec.variants || linkedOrder?.variants || []).length} Variants
                             </span>
                           )}
+                          {isPlantManager && (() => {
+                            const flags = Array.isArray(rec.meters_variance)
+                              ? rec.meters_variance
+                              : (rec.meters_variance && typeof rec.meters_variance === 'object' ? [rec.meters_variance] : []);
+                            if (flags.length === 0) return null;
+                            const maxGap = Math.max(...flags.map(f => Number(f.variancePct || f.pct) || 0));
+                            return (
+                              <div style={{ marginTop: '3px' }}>
+                                <span
+                                  className="badge"
+                                  title={flags.map(f => `${f.stage || 'stage'}: entered ${f.entered}m vs expected ${f.expected}m (${f.variancePct || f.pct}% gap)`).join('\n')}
+                                  style={{
+                                    background: '#fef2f2',
+                                    color: '#b91c1c',
+                                    border: '1px solid #fecaca',
+                                    fontSize: '0.7rem',
+                                    fontWeight: '800',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '3px'
+                                  }}
+                                >
+                                  ⚠️ Meters Variance ({maxGap}%)
+                                </span>
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td>{rec.dateFilled}</td>
                         <td style={{ fontWeight: '600' }}>{actualQty > 0 ? (actualQty || 0).toLocaleString() : 0} kg</td>
@@ -3594,13 +3625,13 @@ export default function ProductionRecordManagement({
                 const actualMeters = finiteNumber(selectedRecord.actualMetersPrinted ?? selectedRecord.printedOutputMeters) || 0;
                 const totalPrintAreaSqm = actualMeters > 0 
                   ? (actualMeters * (printWidthVal / 1000)) 
-                  : (targetOrderQtyKg > 0 ? (targetOrderQtyKg * 1000 / (linkedJobMaster?.totalLaminateGsm || 45)) : 0);
+                  : 0;
 
-                const dryInkConsumedKg = roundToTwo((totalPrintAreaSqm * dryInkGsm) / 1000);
+                const dryInkConsumedKg = actualMeters > 0 ? roundToTwo((totalPrintAreaSqm * dryInkGsm) / 1000) : 0;
                 const activeInkRate = stationInksMetrics.activeStationsCount > 0 
                   ? stationInksMetrics.effectiveDryInkRate 
                   : defaultInkRate;
-                const formulatedInkCost = roundToTwo(dryInkConsumedKg * activeInkRate);
+                const formulatedInkCost = actualMeters > 0 ? roundToTwo(dryInkConsumedKg * activeInkRate) : 0;
 
                 const finalInksSolventsCost = inksSolventsCost > 0 ? inksSolventsCost : (formulatedInkCost > 0 ? formulatedInkCost : 0);
 
@@ -3788,7 +3819,7 @@ export default function ProductionRecordManagement({
                                 ? `Printing Inks & Solvents (${stationInksMetrics.activeStationsCount} Stns Formulated @ ₹${stationInksMetrics.effectiveDryInkRate}/kg)` 
                                 : `Printing Inks & Solvents (Default Settings Fallback @ ₹${defaultInkRate}/kg)`, 
                               est: Math.round(estInkCost), 
-                              act: Math.round(finalInksSolventsCost) 
+                              act: inksSolventsCost > 0 ? Math.round(inksSolventsCost) : (actualMeters > 0 ? Math.round(finalInksSolventsCost) : 'not recorded') 
                             },
                             { label: `Lamination Adhesives & Hardeners (@ ₹${adhesiveCostPerKgSnap}/kg)`, est: Math.round(estAdhesiveCost), act: Math.round(adhesiveCost) },
                             { label: `Slitting Paper Cores (@ ₹${paperCoreCostPerKgSnap}/kg)`, est: 0, act: Math.round(paperCoreCost) },
@@ -3796,7 +3827,8 @@ export default function ProductionRecordManagement({
                           ];
 
                           return rows.map((r, idx) => {
-                            const hasEst = hasPreCosting && r.est > 0;
+                            const isNumericAct = typeof r.act === 'number';
+                            const hasEst = hasPreCosting && r.est > 0 && isNumericAct;
                             const delta = hasEst ? r.act - r.est : 0;
                             const deltaPct = hasEst ? ((delta / r.est) * 100).toFixed(1) : 0;
                             const isOver = delta > 0;

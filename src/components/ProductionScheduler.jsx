@@ -751,11 +751,9 @@ export default function ProductionScheduler({
       // Width in meters
       const widthM = widthMm > 0 ? widthMm / 1000 : 0;
 
-      // Surface Area in m² based on Total Laminate GSM
+      // Surface Area in m² based on Total Laminate GSM (films + ink + adhesive)
       const totalAreaSqm = (totalLaminateGsm > 0 && printQtyKg > 0)
         ? (printQtyKg * 1000) / totalLaminateGsm
-        : (printLayerGsm > 0 && printQtyKg > 0)
-        ? (printQtyKg * 1000) / printLayerGsm
         : 0;
 
       // Exact Target Running Meters for the Print Layer
@@ -795,8 +793,8 @@ export default function ProductionScheduler({
       const printingDurationFormatted = order.printingDurationFormatted || matchingProdRecord?.printingDurationFormatted || null;
       const printingDurationMinutes = order.printingDurationMinutes || matchingProdRecord?.printingDurationMinutes || null;
 
-      // Actuals captured at completion
-      const actualMetersPrinted = order.actualMetersPrinted || matchingProdRecord?.actualMetersPrinted || targetMeters;
+      // Actuals captured at completion (never copy targetMeters into actualMetersPrinted)
+      const actualMetersPrinted = finiteNumber(order.actualMetersPrinted ?? matchingProdRecord?.actualMetersPrinted);
       const inkGsmInSpeed = order.inkGsmInSpeed || matchingProdRecord?.inkGsmInSpeed || inkGsm;
       const printedOutputKg = order.printedOutputKg || matchingProdRecord?.qtyFirstPassL1 || printLayerNetKg || printQtyKg;
       const recordedPrintedKg = finiteNumber(order.printedOutputKg ?? matchingProdRecord?.qtyFirstPassL1 ?? matchingProdRecord?.printedOutputKg);
@@ -954,7 +952,7 @@ export default function ProductionScheduler({
   // KPI Metrics for Completed Jobs
   const completedMetrics = useMemo(() => {
     const totalJobs = completedPrintingOrders.length;
-    const totalMeters = completedPrintingOrders.reduce((sum, o) => sum + (parseFloat(o.actualMetersPrinted) || o.targetMeters || 0), 0);
+    const totalMeters = completedPrintingOrders.reduce((sum, o) => sum + (parseFloat(o.actualMetersPrinted) || 0), 0);
     const totalKg = completedPrintingOrders.reduce((sum, o) => sum + (parseFloat(o.printedOutputKg) || o.printQtyKg || 0), 0);
     const totalDurationMins = completedPrintingOrders.reduce((sum, o) => sum + (parseFloat(o.printingDurationMinutes) || 0), 0);
     const avgDurationMins = totalJobs > 0 ? Math.round(totalDurationMins / totalJobs) : 0;
@@ -2748,7 +2746,9 @@ export default function ProductionScheduler({
                     <div className="scheduler-specs-grid" style={{ background: '#f8fafc', padding: '10px 14px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
                       <div>
                         <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase', display: 'block' }}>Actual Meters</span>
-                        <strong style={{ fontSize: '0.95rem', color: '#059669' }}>{(parseFloat(order.actualMetersPrinted) || order.targetMeters || 0).toLocaleString()} m</strong>
+                        <strong style={{ fontSize: '0.95rem', color: parseFloat(order.actualMetersPrinted) > 0 ? '#059669' : '#64748b' }}>
+                          {parseFloat(order.actualMetersPrinted) > 0 ? `${parseFloat(order.actualMetersPrinted).toLocaleString()} m` : 'not recorded'}
+                        </strong>
                         <span style={{ fontSize: '0.68rem', color: '#64748b', display: 'block' }}>Target: {(order.targetMeters || 0).toLocaleString()}m</span>
                       </div>
 
@@ -2950,7 +2950,7 @@ export default function ProductionScheduler({
                     Started: {activeRunningJob.printingStartTime ? new Date(activeRunningJob.printingStartTime).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '—'} • Ended: {activeRunningJob.printingEndTime ? new Date(activeRunningJob.printingEndTime).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '—'}
                   </div>
                   <div style={{ fontSize: '0.85rem', color: '#a7f3d0', marginTop: '4px' }}>
-                    Actual Meters: <strong>{(parseFloat(activeRunningJob.actualMetersPrinted) || activeRunningJob.targetMeters || 0).toLocaleString()} m</strong> • Ink: <strong>{activeRunningJob.inkGsmInSpeed || 1.5} GSM</strong> • Output: <strong>{(parseFloat(activeRunningJob.printedOutputKg) || activeRunningJob.printQtyKg || 0)} kg</strong>
+                    Actual Meters: <strong>{parseFloat(activeRunningJob.actualMetersPrinted) > 0 ? `${parseFloat(activeRunningJob.actualMetersPrinted).toLocaleString()} m` : 'not recorded'}</strong> • Ink: <strong>{activeRunningJob.inkGsmInSpeed || 1.5} GSM</strong> • Output: <strong>{(parseFloat(activeRunningJob.printedOutputKg) || activeRunningJob.printQtyKg || 0)} kg</strong>
                   </div>
                 </div>
 

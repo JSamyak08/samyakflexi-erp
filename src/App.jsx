@@ -5024,7 +5024,12 @@ export default function App() {
           inwardDatetime,
           productionDate: inwardDatetime.split('T')[0],
           locationBay: parent?.locationBay || 'RM Store - Substrate Rolls',
-          lengthMeters: derivedBalanceMeters(parent),
+          locationBay: parent?.locationBay || 'RM Store - Substrate Rolls',
+          lengthMeters: derivedBalanceMeters(parent) ?? (
+            parent?.lengthMeters && Number(parent.initialWeightKg || parent.netWeightKg) > 0 && Number(balance.balanceKg) > 0
+              ? Math.round(Number(parent.lengthMeters) * (Number(balance.balanceKg) / Number(parent.initialWeightKg || parent.netWeightKg)))
+              : null
+          ),
           metadata: { balanceRoll: true, parentBarcodeId: balance.parentBarcodeId }
         }, { rolls: inventoryRolls, inventory });
         await writeWithRetry(() => saveInventoryRollToSupabase(balanceRoll));

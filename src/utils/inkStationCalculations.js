@@ -170,7 +170,7 @@ export function calculateRollMeters({
   widthMm,
   gsm,
   micron,
-  density = 1.0,
+  density,
   existingMeters
 } = {}) {
   const manualMeters = finiteNumber(existingMeters);
@@ -179,18 +179,20 @@ export function calculateRollMeters({
   }
 
   const kg = finiteNumber(weightKg);
-  if (!kg || kg <= 0) return 0;
+  const width = finiteNumber(widthMm);
+  if (!kg || kg <= 0 || !width || width <= 0) return null;
 
-  const width = finiteNumber(widthMm) || 1000;
-  const widthMeters = Math.max(0.01, width / 1000);
+  const widthMeters = width / 1000;
 
   let effectiveGsm = finiteNumber(gsm);
   if (!effectiveGsm || effectiveGsm <= 0) {
-    const mic = finiteNumber(micron) || 12;
-    const dens = finiteNumber(density) || 1.0;
-    effectiveGsm = mic * dens;
+    const mic = finiteNumber(micron);
+    const dens = finiteNumber(density);
+    if (mic && mic > 0 && dens && dens > 0) {
+      effectiveGsm = mic * dens;
+    }
   }
-  if (!effectiveGsm || effectiveGsm <= 0) effectiveGsm = 20;
+  if (!effectiveGsm || effectiveGsm <= 0) return null;
 
   const meters = (kg * 1000) / (effectiveGsm * widthMeters);
   return Math.round(meters);

@@ -4,6 +4,7 @@
 import { SEED_COMPANY_PROFILE, withCompanyTagline } from './services/companyProfile.js';
 import { SYSTEM_ROLES } from './roles.js';
 import { SFG_VIEW_ONLY_ROLES } from './sfgStoreAccess.js';
+import { filmOnlyMeters } from './utils/filmMeters.js';
 
 export { SFG_VIEW_ONLY_ROLES };
 
@@ -132,16 +133,13 @@ export const FILM_DENSITIES = new Proxy({}, {
 });
 
 export const calculateFilmRollLength = (netWeightKg, widthMm, micronGauge, filmTypeStr) => {
-  const wt = parseFloat(netWeightKg);
-  const w = parseFloat(widthMm);
-  const m = parseFloat(micronGauge);
-  const density = getFilmSubstrateDensity(filmTypeStr);
-
-  if (!isNaN(wt) && wt > 0 && !isNaN(w) && w > 0 && !isNaN(m) && m > 0 && density > 0) {
-    // Formula: Length (Meters) = (NetWeight_kg * 1,000,000) / (Width_mm * Micron * Density_g_cc)
-    return Math.round((wt * 1000000) / (w * m * density));
-  }
-  return '';
+  const m = filmOnlyMeters({
+    kg: netWeightKg,
+    widthMm,
+    micron: micronGauge,
+    filmType: filmTypeStr
+  });
+  return m !== null ? m : '';
 };
 
 export const DEFAULT_DAILY_RATES = {
@@ -277,6 +275,7 @@ export const parseStructureLayers = (structureStr = '', oldLayers = [], editMeta
  */
 export const calculateJobRawMaterials = ({
   jobName = "",
+  printType = "Reverse Printing",
   printWidthMm = 1000,
   repeatLengthMm = 400,
   orderQtyKg = 1000,
@@ -293,6 +292,7 @@ export const calculateJobRawMaterials = ({
   solventPricePerKg = 150
 }) => {
   const isPouching = orderType === "Pouching" || String(orderType).toLowerCase().includes('pouch');
+  const isSurface = String(printType || '').toLowerCase().includes('surface');
   const wastagePct = getWastagePercentage(orderQtyKg, isPouching);
 
   // 1. Calculate effective GSM for each film layer based on custom layer width
@@ -332,10 +332,18 @@ export const calculateJobRawMaterials = ({
   });
 
   const totalFilmsGsm = calculatedLayers.reduce((sum, l) => sum + l.gsm, 0);
-  const totalLaminateGsm = totalFilmsGsm + (parseFloat(inkGsm) || 0) + (parseFloat(adhesiveGsm) || 0);
+  const printLayerGsm = calculatedLayers[0]?.gsm || 0;
+  const inkGsmVal = parseFloat(inkGsm) || 0;
+  const adhesiveGsmVal = parseFloat(adhesiveGsm) || 0;
 
-  // 2. Calculate Total Laminate Surface Area in square meters (m²)
-  const totalAreaSqm = totalLaminateGsm > 0 ? (orderQtyKg * 1000) / totalLaminateGsm : 0;
+  const totalLaminateGsm = totalFilmsGsm + inkGsmVal + adhesiveGsmVal;
+  const totalSurfaceGsm = printLayerGsm + inkGsmVal;
+
+  // 2. Calculate Total Surface Area in square meters (m²)
+  // Reverse: orderQtyKg is finished laminate weight (films + ink + adhesive)
+  // Surface: orderQtyKg is finished printed weight (print film + ink only)
+  const effectiveGsm = isSurface ? totalSurfaceGsm : totalLaminateGsm;
+  const totalAreaSqm = effectiveGsm > 0 ? (orderQtyKg * 1000) / effectiveGsm : 0;
 
   // 3. Calculate exact Raw Material Quantities required for each layer
   let totalFilmNetKg = 0;
@@ -416,6 +424,9 @@ export const calculateJobRawMaterials = ({
     totalFixedProfit,
     totalMinSellingAmount,
     totalLaminateGsm: parseFloat(totalLaminateGsm.toFixed(2)),
+    effectiveGsm: parseFloat(effectiveGsm.toFixed(2)),
+    isSurfacePrinting: isSurface,
+    printType: isSurface ? 'Surface Printing' : 'Reverse Printing',
     totalAreaSqm: Math.round(totalAreaSqm),
     layerResults,
     inkDetails: {
@@ -1680,6 +1691,7 @@ export const initialMachines = [];
  */
 export const calculatePrintingScheduleMetrics = ({
   orderQtyKg = 1000,
+  printFilmQtyKg = null,
   widthMm = 1000,
   micron = 12,
   filmType = "PET",
@@ -1694,24 +1706,34 @@ export const calculatePrintingScheduleMetrics = ({
   const gsm = micron * density;
   const widthM = widthMm / 1000;
 
+  // Derive target meters ONLY from plain print-film kg.
+  // Never divide whole order kg by first layer GSM.
+  const targetFilmKg = printFilmQtyKg !== null && printFilmQtyKg !== undefined
+    ? Number(printFilmQtyKg)
+    : null;
+
+  const totalLengthMeters = (targetFilmKg !== null && targetFilmKg > 0)
+    ? filmOnlyMeters({ kg: targetFilmKg, widthMm, micron, density, filmType })
+    : null;
+
   // 1. Calculate Total Area in square meters (m²)
-  const totalAreaSqm = gsm > 0 ? (orderQtyKg * 1000) / gsm : 0;
+  const totalAreaSqm = (totalLengthMeters !== null && widthM > 0)
+    ? Math.round(totalLengthMeters * widthM)
+    : 0;
 
-  // 2. Calculate Total Length in Running Meters
-  const totalLengthMeters = widthM > 0 ? Math.round(totalAreaSqm / widthM) : 0;
-
-  // 3. Net Running Time (minutes)
+  // 2. Net Running Time (minutes)
   const speed = Math.max(parseFloat(maxSpeedMpm) || 200, 10);
-  const runTimeMins = Math.ceil(totalLengthMeters / speed);
+  const runTimeMins = totalLengthMeters !== null ? Math.ceil(totalLengthMeters / speed) : 0;
 
-  // 4. Roll Changeover Time (configurable rate, default 20 mins per 250kg roll)
-  const rollCount = Math.max(1, Math.ceil(orderQtyKg / 250));
+  // 3. Roll Changeover Time (configurable rate, default 20 mins per 250kg roll)
+  const rollKgBase = targetFilmKg !== null && targetFilmKg > 0 ? targetFilmKg : Number(orderQtyKg) || 0;
+  const rollCount = Math.max(1, Math.ceil(rollKgBase / 250));
   const ratePerRoll = (customRollChangeoverRateMins !== null && customRollChangeoverRateMins !== undefined && customRollChangeoverRateMins !== '') 
     ? parseFloat(customRollChangeoverRateMins) 
     : 20;
   const rollChangeoverMins = Math.round(rollCount * ratePerRoll);
 
-  // 5. Job Changeover Time (configurable or auto: 2h if different size, 1h if same)
+  // 4. Job Changeover Time (configurable or auto: 2h if different size, 1h if same)
   let isSameSize = false;
   if (prevJobWidthMm && Math.abs(parseFloat(prevJobWidthMm) - parseFloat(widthMm)) < 5) {
     if (!prevJobRepeatMm || Math.abs(parseFloat(prevJobRepeatMm) - parseFloat(repeatLengthMm)) < 5) {

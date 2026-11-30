@@ -170,6 +170,7 @@ export default function SFGFGEntryModal({
   const [inkBarcode, setInkBarcode] = useState('');
   const [plainSettingKg, setPlainSettingKg] = useState('');
   const [printingWastageKg, setPrintingWastageKg] = useState('');
+  const [printingWasteMeters, setPrintingWasteMeters] = useState('');
   const [parentBarcode, setParentBarcode] = useState('');
   const [parentConsumedKg, setParentConsumedKg] = useState('');
   const [substrateRolls, setSubstrateRolls] = useState([{ barcode: '', beforeKg: '', balanceLeftKg: '', balanceMeters: '' }]);
@@ -183,6 +184,7 @@ export default function SFGFGEntryModal({
   const [stageMeters, setStageMeters] = useState('');
   const [laminationPlainWastageKg, setLaminationPlainWastageKg] = useState('');
   const [laminateWastageKg, setLaminateWastageKg] = useState('');
+  const [laminationWasteMeters, setLaminationWasteMeters] = useState('');
   const [isOpeningBalance, setIsOpeningBalance] = useState(false);
   const [confirmMetreDrift, setConfirmMetreDrift] = useState(false);
 
@@ -434,7 +436,7 @@ export default function SFGFGEntryModal({
         const net = Math.max(0, gross - tare);
         const width = parseFloat(jobWidthMm) || 0;
         const micron = parseFloat(jobMicron) || 0;
-        const len = isOpeningBalance ? calculateLength(net, width, micron, jobFilmType) : 0;
+        const len = isOpeningBalance ? (parseFloat(r.lengthMeters) || 0) : 0;
 
         return {
           ...r,
@@ -469,7 +471,9 @@ export default function SFGFGEntryModal({
         const tare = parseFloat(field === 'tareWeightKg' ? value : (modRoll.tareWeightKg || defaultTareKg)) || 0;
         const net = Math.max(0, gross - tare);
         modRoll.netWeightKg = parseFloat(net.toFixed(2));
-        modRoll.lengthMeters = isOpeningBalance ? calculateLength(net, modRoll.widthMm, modRoll.micron, jobFilmType) : 0;
+        if (!isOpeningBalance) {
+          modRoll.lengthMeters = 0;
+        }
       }
 
       if (field === 'barcodeId') {
@@ -626,6 +630,7 @@ export default function SFGFGEntryModal({
     inkBarcode: isOpeningBalance ? '' : inkBarcode,
     plainSettingKg: isOpeningBalance ? '' : plainSettingKg,
     printingWastageKg: isOpeningBalance ? '' : printingWastageKg,
+    printingWasteMeters: isOpeningBalance ? '' : printingWasteMeters,
     parentBarcode: isOpeningBalance ? '' : parentBarcode,
     parentConsumedKg: isOpeningBalance ? '' : parentConsumedKg,
     substrateRolls: isOpeningBalance ? [] : substrateRolls.map((row) => ({
@@ -641,6 +646,8 @@ export default function SFGFGEntryModal({
     stageMeters: isOpeningBalance ? '' : stageMeters,
     laminationPlainWastageKg: isOpeningBalance ? '' : laminationPlainWastageKg,
     laminateWastageKg: isOpeningBalance ? '' : laminateWastageKg,
+    laminationWasteMeters: isOpeningBalance ? '' : laminationWasteMeters,
+    wasteMeters: isOpeningBalance ? '' : (processKind === 'printing' ? printingWasteMeters : laminationWasteMeters),
     inventory,
     inventoryRolls,
     sfgGoods,
@@ -1270,6 +1277,7 @@ export default function SFGFGEntryModal({
                     <input className="form-control" type="number" step="0.01" min="0" placeholder="Ink kg *" value={inkKg} onChange={(event) => setInkKg(event.target.value)} />
                     <input className="form-control" type="number" step="0.01" min="0" placeholder="Plain setting wastage kg *" value={plainSettingKg} onChange={(event) => setPlainSettingKg(event.target.value)} />
                     <input className="form-control" type="number" step="0.01" min="0" placeholder="Printing wastage kg *" value={printingWastageKg} onChange={(event) => setPrintingWastageKg(event.target.value)} />
+                    <input className="form-control" type="number" step="1" min="0" placeholder="Printing waste meters *" value={printingWasteMeters} onChange={(event) => setPrintingWasteMeters(event.target.value)} />
                   </div>
                   <SearchableSelect className="form-control" value={inkItemId} onChange={(event) => setInkItemId(event.target.value)} placeholder="Ink stock item *">
                     <option value="">Ink stock item *</option>
@@ -1308,6 +1316,7 @@ export default function SFGFGEntryModal({
                     <input className="form-control" type="number" step="1" min="0" placeholder="Stage meters *" value={stageMeters} onChange={(event) => setStageMeters(event.target.value)} />
                     <input className="form-control" type="number" step="0.01" min="0" placeholder="Plain substrate wastage kg *" value={laminationPlainWastageKg} onChange={(event) => setLaminationPlainWastageKg(event.target.value)} />
                     <input className="form-control" type="number" step="0.01" min="0" placeholder="Laminate wastage kg *" value={laminateWastageKg} onChange={(event) => setLaminateWastageKg(event.target.value)} />
+                    <input className="form-control" type="number" step="1" min="0" placeholder="Lamination waste meters *" value={laminationWasteMeters} onChange={(event) => setLaminationWasteMeters(event.target.value)} />
                   </div>
                   <SearchableSelect className="form-control" value={adhesiveItemId} onChange={(event) => setAdhesiveItemId(event.target.value)} placeholder="Adhesive stock item *">
                     <option value="">Adhesive stock item *</option>
@@ -1503,7 +1512,27 @@ export default function SFGFGEntryModal({
 
                         {/* Length */}
                         <td style={{ textAlign: 'right', color: roll.lengthMeters > 0 ? (isLocked ? '#475569' : '#1e3a8a') : '#94a3b8', fontWeight: '700', fontSize: '0.8rem' }}>
-                          {roll.lengthMeters > 0 ? `${(roll.lengthMeters || 0).toLocaleString()} m` : '—'}
+                          {isOpeningBalance && !isLocked ? (
+                            <input
+                              type="number"
+                              step="1"
+                              min="0"
+                              placeholder="Meters *"
+                              style={{
+                                width: '90px',
+                                padding: '3px 6px',
+                                textAlign: 'right',
+                                fontSize: '0.8rem',
+                                fontWeight: '700',
+                                borderRadius: '4px',
+                                border: !(roll.lengthMeters > 0) ? '1px solid #ef4444' : '1px solid #cbd5e1'
+                              }}
+                              value={roll.lengthMeters || ''}
+                              onChange={(e) => handleUpdateRoll(idx, 'lengthMeters', parseFloat(e.target.value) || 0)}
+                            />
+                          ) : (
+                            roll.lengthMeters > 0 ? `${(roll.lengthMeters || 0).toLocaleString()} m` : '—'
+                          )}
                         </td>
 
                         {/* Splice / Joints */}

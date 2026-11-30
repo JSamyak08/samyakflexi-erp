@@ -16,7 +16,7 @@ export function roundKg(value) {
   return Math.round((number + Number.EPSILON) * 100) / 100;
 }
 
-/** Same formula as calculateFilmRollLength. Density is the stock item's density. */
+/** Plain film meters only. kg must be unprinted raw film. Do not pass printed or laminated output kg. */
 export function filmMetresFromKg({ kg, widthMm, micron, density } = {}) {
   const weight = Number(kg);
   const width = Number(widthMm);
@@ -26,6 +26,7 @@ export function filmMetresFromKg({ kg, widthMm, micron, density } = {}) {
   return Math.round((weight * 1000000) / (width * thick * dens));
 }
 
+/** Plain film meters only (unrounded). kg must be unprinted raw film. */
 export function exactFilmMetres({ kg, widthMm, micron, density } = {}) {
   const weight = Number(kg);
   const width = Number(widthMm);

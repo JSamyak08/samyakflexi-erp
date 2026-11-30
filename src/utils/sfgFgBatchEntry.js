@@ -15,6 +15,7 @@
 
 import { planPrintingSfgLot, printingSfgLotCode } from './printingSfgLot.js';
 import { roundFilmKg } from './printingFilmIssue.js';
+import { filmOnlyMeters, checkMetersVariance } from './filmMeters.js';
 
 export const LEDGER_SOURCE = 'sfg-fg-batch';
 
@@ -230,8 +231,15 @@ export function validateSfgFgEntry(entry = {}) {
   }
 
   const opening = entry.isOpeningBalance === true;
-  if (opening && !text(entry.productionDate)) {
-    push('Production date is required for opening balance.');
+  if (opening) {
+    if (!text(entry.productionDate)) {
+      push('Production date is required for opening balance.');
+    }
+    outputs.forEach((r, idx) => {
+      if (!(kg(r.lengthMeters) > 0)) {
+        push(`Roll ${r.barcodeId || idx + 1}: length in meters is required.`);
+      }
+    });
   }
   if (!opening && process === 'slitting') {
     push('Slitted Rolls on Add Batch are opening-balance stock. Turn on Opening balance. In-process slitting stays on Consume.');
@@ -281,6 +289,10 @@ export function validateSfgFgEntry(entry = {}) {
     push(requiredNumber(entry.inkKg, 'Ink consumed (kg)'));
     push(requiredNumber(entry.plainSettingKg, 'Printing plain setting wastage (kg)', { allowZero: true }));
     push(requiredNumber(entry.printingWastageKg, 'Printing wastage (kg)', { allowZero: true }));
+    const printWasteKg = (kg(entry.plainSettingKg) || 0) + (kg(entry.printingWastageKg) || 0);
+    if (printWasteKg > 0) {
+      push(requiredNumber(entry.printingWasteMeters ?? entry.wasteMeters, 'Printing waste meters'));
+    }
     const ink = resolveConsumable({
       inventory: entry.inventory,
       inventoryRolls: entry.inventoryRolls,
@@ -335,6 +347,10 @@ export function validateSfgFgEntry(entry = {}) {
     push(requiredNumber(entry.stageMeters, `Meters for lamination ${pass}`));
     push(requiredNumber(entry.laminationPlainWastageKg, `Lamination plain substrate wastage (kg) for ${pass}`, { allowZero: true }));
     push(requiredNumber(entry.laminateWastageKg, `Laminate wastage (kg) for ${pass}`, { allowZero: true }));
+    const lamWasteKg = (kg(entry.laminationPlainWastageKg) || 0) + (kg(entry.laminateWastageKg) || 0);
+    if (lamWasteKg > 0) {
+      push(requiredNumber(entry.laminationWasteMeters ?? entry.wasteMeters, `Lamination waste meters for ${pass}`));
+    }
     const adhesive = resolveConsumable({
       inventory: entry.inventory,
       inventoryRolls: entry.inventoryRolls,
@@ -704,6 +720,7 @@ function buildRecord(entry, batch, outputs, printedLot) {
     record.qtyFirstPassL1 = lotNet;
     record.printedOutputKg = lotNet;
     record.actualMetersPrinted = kg(entry.actualMeters);
+    record.printingWasteMeters = kg(entry.printingWasteMeters ?? entry.wasteMeters);
     record.actualInkGsm = kg(entry.inkGsm);
     record.inkGsmInSpeed = kg(entry.inkGsm);
     record.printingPlainSettingWastageKg = replaceContribution(existing?.printingPlainSettingWastageKg, prior?.plainSettingKg, entry.plainSettingKg);
@@ -719,6 +736,7 @@ function buildRecord(entry, batch, outputs, printedLot) {
     record.adhesiveConsumedL1Kg = replaceContribution(existing?.adhesiveConsumedL1Kg, prior?.adhesiveKg, entry.adhesiveKg);
     record.actualAdhesiveGsm = kg(entry.adhesiveGsm);
     record.laminationMetersL1 = replaceContribution(existing?.laminationMetersL1, prior?.meters, entry.stageMeters);
+    record.laminationWasteMetersL1 = kg(entry.laminationWasteMeters ?? entry.wasteMeters);
     record.laminationPlainSubstrateWastageKg = replaceContribution(existing?.laminationPlainSubstrateWastageKg, prior?.laminationPlainWastageKg, entry.laminationPlainWastageKg);
     record.laminateWastageKg = replaceContribution(existing?.laminateWastageKg, prior?.laminateWastageKg, entry.laminateWastageKg);
   }
@@ -727,6 +745,7 @@ function buildRecord(entry, batch, outputs, printedLot) {
     record.adhesiveConsumedL2Kg = replaceContribution(existing?.adhesiveConsumedL2Kg, prior?.adhesiveKg, entry.adhesiveKg);
     record.actualAdhesiveGsmL2 = kg(entry.adhesiveGsm);
     record.laminationMetersL2 = replaceContribution(existing?.laminationMetersL2, prior?.meters, entry.stageMeters);
+    record.laminationWasteMetersL2 = kg(entry.laminationWasteMeters ?? entry.wasteMeters);
     record.laminationPlainSubstrateWastageL2Kg = replaceContribution(existing?.laminationPlainSubstrateWastageL2Kg, prior?.laminationPlainWastageKg, entry.laminationPlainWastageKg);
     record.laminateWastageKg = replaceContribution(existing?.laminateWastageKg, prior?.laminateWastageKg, entry.laminateWastageKg);
   }
@@ -759,6 +778,69 @@ function buildRecord(entry, batch, outputs, printedLot) {
   ].reduce((sum, value) => sum + (kg(value) || 0), 0);
   record.totalScrapQtyKg = roundFilmKg(scrap);
   record.totalWastageKg = record.totalScrapQtyKg;
+
+  // Backend variance cross-check (non-blocking; does not reject save)
+  let varianceCheck = null;
+  if (batch.process === 'printing') {
+    const inputs = rollLines(entry.inputRolls);
+    const filmConsumed = roundFilmKg(inputs.reduce((sum, row) => sum + (row.consumedKg > 0 ? row.consumedKg : 0), 0));
+    const expected = filmOnlyMeters({
+      kg: filmConsumed,
+      widthMm: entry.widthMm,
+      micron: entry.micron,
+      density: entry.filmDensity || 1.4
+    });
+    if (expected !== null && expected > 0) {
+      varianceCheck = checkMetersVariance({
+        enteredMeters: entry.actualMeters,
+        expectedMeters: expected,
+        tolerancePct: entry.metersVarianceTolerancePct || 8
+      });
+    }
+  } else if (batch.process === 'lamination-1' || batch.process === 'lamination-2') {
+    const parent = entry.parentLot || findRoll(entry.sfgGoods, entry.parentBarcode);
+    const parentMeters = kg(parent?.lengthMeters ?? parent?.totalMeters);
+    const parentNet = kg(parent?.totalNetKg ?? parent?.netWeightKg);
+    const consumed = kg(entry.parentConsumedKg);
+    let expected = null;
+    if (parentMeters > 0 && parentNet > 0 && consumed > 0) {
+      expected = Math.round((parentMeters * consumed) / parentNet);
+    } else if (parentMeters > 0) {
+      expected = parentMeters;
+    }
+    if (expected !== null && expected > 0) {
+      varianceCheck = checkMetersVariance({
+        enteredMeters: entry.stageMeters,
+        expectedMeters: expected,
+        tolerancePct: entry.metersVarianceTolerancePct || 8
+      });
+    }
+  }
+
+  const existingVariances = Array.isArray(existing?.meters_variance)
+    ? existing.meters_variance
+    : (existing?.meters_variance && typeof existing.meters_variance === 'object' ? [existing.meters_variance] : []);
+
+  if (varianceCheck && varianceCheck.isOutsideTolerance) {
+    const flag = {
+      stage: batch.process,
+      batchCode: batch.batchCode,
+      entered: varianceCheck.entered,
+      expected: varianceCheck.expected,
+      variancePct: varianceCheck.variancePct,
+      tolerancePct: varianceCheck.tolerancePct,
+      flaggedAt: new Date().toISOString()
+    };
+    record.meters_variance = [
+      ...existingVariances.filter((v) => v?.stage !== batch.process || v?.batchCode !== batch.batchCode),
+      flag
+    ];
+  } else if (varianceCheck && !varianceCheck.isOutsideTolerance) {
+    record.meters_variance = existingVariances.filter((v) => v?.stage !== batch.process || v?.batchCode !== batch.batchCode);
+  } else {
+    record.meters_variance = existingVariances;
+  }
+
   return record;
 }
 
@@ -969,6 +1051,14 @@ export function expectedRollMeters({ netKg, widthMm, micron, density } = {}) {
 export function rollMetreWarnings(rolls, spec = {}) {
   const warnings = [];
   (rolls || []).forEach((roll) => {
+    // Restrict 10% drift confirm strictly to unprinted raw film.
+    // Printed and laminated rolls contain ink solids, adhesive, and additional layers.
+    const isRaw = spec.isRawFilm === true ||
+      String(spec.stage || '').toLowerCase().includes('raw') ||
+      String(roll?.rollType || roll?.category || '').toLowerCase().includes('raw') ||
+      String(roll?.barcodeId || roll?.barcode || '').startsWith('RM-');
+    if (!isRaw) return;
+
     const actual = Number(roll?.lengthMeters);
     const expected = expectedRollMeters({
       netKg: roll?.netWeightKg,

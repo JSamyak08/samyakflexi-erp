@@ -417,8 +417,26 @@ export function nextScheduleCopy(schedule, order) {
   const filmType = text(print.filmType) || schedule.filmType || '';
   const micron = numberFrom(print.micron, Number(schedule.micron) || 12);
   const widthMm = numberFrom(order?.printWidthMm, numberFrom(print.widthMm, Number(schedule.widthMm) || 0));
+
+  const reqs = Array.isArray(order?.rawMaterialRequirements) ? order.rawMaterialRequirements : [];
+  const printFilmReq = reqs.find(r => r && (r.role === 'film' || r.isPrintLayer) && (Number(r.qtyKg) > 0 || Number(r.netKg) > 0));
+  let printFilmQtyKg = printFilmReq ? Number(printFilmReq.qtyKg || printFilmReq.netKg) : null;
+
+  if (!printFilmQtyKg && layers.length > 0 && (Number(order?.orderQtyKg) > 0 || Number(schedule.orderQtyKg) > 0)) {
+    const rawCalc = calculateJobRawMaterials({
+      printWidthMm: widthMm || 1000,
+      orderQtyKg: Number(order?.orderQtyKg) || Number(schedule.orderQtyKg) || 1000,
+      printType: order?.printType || 'Reverse Printing',
+      layers,
+      inkGsm: numberFrom(order?.inkGsm, 1.5),
+      adhesiveGsm: numberFrom(order?.adhesiveGsm, 1.5)
+    });
+    printFilmQtyKg = rawCalc.layerResults?.[0]?.netKg || null;
+  }
+
   const metrics = calculatePrintingScheduleMetrics({
     orderQtyKg: Number(order?.orderQtyKg) || Number(schedule.orderQtyKg) || 0,
+    printFilmQtyKg,
     widthMm: widthMm || Number(schedule.widthMm) || 0,
     micron,
     filmType: filmType || 'PET',
