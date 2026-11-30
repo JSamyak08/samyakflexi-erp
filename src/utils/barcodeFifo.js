@@ -346,7 +346,7 @@ export function eventsForRawBarcode(roll, { issues = [], ledger = [], rollsByCod
   });
   (ledger || []).forEach((entry) => {
     const kind = entry.entryKind || entry.entry_kind;
-    if (kind && kind !== 'issue') return;
+    if (kind && kind !== 'issue' && kind !== 'conversion_issue') return;
     if (String(entry.barcode || '').trim().toLowerCase() !== code) return;
     const consumedAt = eventTime(entry.occurredAt || entry.occurred_at || entry.timestamp);
     const qty = Number(entry.consumedKg ?? entry.consumed_kg ?? entry.qtyKg ?? entry.qty_kg ?? 0);

@@ -21,15 +21,36 @@ export function rollLedgerJobLink(entry) {
   return { orderId, recordId, stage, jobName, href, label };
 }
 
+export function extractConversionId(entry) {
+  if (!entry) return '';
+  const scopeKey = String(entry.scopeKey || entry.scope_key || '').trim();
+  if (scopeKey) {
+    const stripped = scopeKey.replace(/^conv:/i, '').trim();
+    if (stripped) return stripped;
+  }
+  const id = String(entry.id || '').trim();
+  if (/^conv-(?:issue|receipt|balance):/i.test(id)) {
+    const parts = id.split(':');
+    if (parts[1]) return parts[1].trim();
+  }
+  return '';
+}
+
 export function mapRollLedgerRow(row) {
   if (!row || typeof row !== 'object') return null;
   return {
     id: row.id,
     entryKind: row.entry_kind || row.entryKind || '',
+    scopeKey: row.scope_key || row.scopeKey || '',
     barcode: row.barcode || '',
     parentBarcode: row.parent_barcode || row.parentBarcode || '',
+    balanceBarcode: row.balance_barcode || row.balanceBarcode || '',
     qtyKg: Number(row.qty_kg ?? row.qtyKg) || 0,
     consumedKg: Number(row.consumed_kg ?? row.consumedKg) || 0,
+    initialKg: Number(row.initial_kg ?? row.initialKg ?? row.parent_available_before ?? row.parentAvailableBefore) || 0,
+    balanceKg: Number(row.balance_kg ?? row.balanceKg) || 0,
+    appliedStockKg: Number(row.applied_stock_kg ?? row.appliedStockKg) || 0,
+    qtySource: row.qty_source || row.qtySource || '',
     orderId: row.order_id || row.orderId || '',
     productionRecordId: row.production_record_id || row.productionRecordId || '',
     jobName: row.job_name || row.jobName || '',
@@ -68,17 +89,35 @@ export function materialCoveredByRollLedger(material, record, entries) {
 
 /** Ledger lines for one posted roll consumption. Net quantity is the consumed weight. */
 export function rollLedgerTransactions(entries, rolls = []) {
-  return (entries || []).filter(Boolean).flatMap((entry) => {
+  const list = (entries || []).filter(Boolean);
+  return list.flatMap((entry) => {
     const link = rollLedgerJobLink(entry);
+    const convId = extractConversionId(entry);
+    const isConversion = [
+      'conversion_issue',
+      'conversion_receipt',
+      'conversion_balance'
+    ].includes(entry.entryKind);
+
+    const refNo = isConversion
+      ? (convId || link.jobName || link.orderId || 'Direct Slitting')
+      : (link.jobName || link.orderId || 'Job');
+
+    const subRef = isConversion
+      ? (convId ? `Direct Slitting · ${convId}` : (link.label || 'Direct Slitting'))
+      : link.label;
+
     const common = {
       date: entry.occurredAt,
-      refNo: link.jobName || link.orderId || 'Job',
-      subRef: link.label,
+      refNo,
+      subRef,
       jobLink: link,
       orderId: link.orderId,
-      stage: link.stage,
-      partyName: link.jobName || 'Production job',
-      subParty: link.stage || 'Roll consumption',
+      stage: entry.stage || link.stage,
+      partyName: isConversion ? 'Direct Roll Slitting' : (link.jobName || 'Production job'),
+      subParty: isConversion
+        ? (link.orderId ? `Order: ${link.orderId}` : (entry.vendorName ? `Vendor: ${entry.vendorName}` : 'Roll Slitting'))
+        : (link.stage || 'Roll consumption'),
       barcode: entry.barcode || '',
       batchNo: entry.batchNo || entry.barcode || '',
       vendorName: entry.vendorName || '',
@@ -86,11 +125,12 @@ export function rollLedgerTransactions(entries, rolls = []) {
       grnNo: entry.grnNo || '',
       parentNetKg: entry.parentNetKg || 0,
       ratePerKg: entry.purchaseRate || 0,
-      unitPrice: 0,
+      unitPrice: entry.purchaseRate || 0,
       totalValue: 0,
       adjQtyKg: 0,
       legacy: false
     };
+
     if (entry.entryKind === 'balance_receipt') {
       const meters = ledgerRollMeters(
         (rolls || []).find((roll) => String(roll?.barcodeId || roll?.id || '').trim().toLowerCase() === String(entry.barcode || '').trim().toLowerCase()),
@@ -118,6 +158,110 @@ export function rollLedgerTransactions(entries, rolls = []) {
         ].filter(Boolean).join(' ')
       }];
     }
+
+    if (entry.entryKind === 'conversion_receipt') {
+      const rollMatch = (rolls || []).find((roll) => (
+        String(roll?.barcodeId || roll?.barcode || roll?.id || '').trim().toLowerCase() === String(entry.barcode || '').trim().toLowerCase()
+      ));
+      const rollMeters = Number(rollMatch?.lengthMeters ?? rollMatch?.length_meters);
+      const metersStr = Number.isFinite(rollMeters) && rollMeters > 0 ? `Length ${rollMeters} m.` : '';
+      return [{
+        ...common,
+        txId: entry.id,
+        category: 'inward',
+        type: '📥 Direct Slitting Output',
+        isPendingQC: false,
+        isRejected: false,
+        inwardQtyKg: entry.qtyKg,
+        outwardQtyKg: 0,
+        status: 'In Stock (RM)',
+        subParty: [
+          entry.vendorName ? `Vendor: ${entry.vendorName}` : '',
+          entry.batchNo ? `Batch: ${entry.batchNo}` : '',
+          link.orderId ? `Order: ${link.orderId}` : ''
+        ].filter(Boolean).join(' · ') || 'Direct Slitting Output',
+        notes: [
+          `Direct slitting output roll ${entry.barcode || ''} (${entry.qtyKg} kg).`,
+          entry.parentBarcode ? `Slit from parent roll ${entry.parentBarcode}.` : '',
+          entry.itemName ? `Item: ${entry.itemName}.` : '',
+          entry.grnNo ? `GRN ${entry.grnNo}.` : '',
+          metersStr,
+          convId ? `Slitting Ref: ${convId}.` : ''
+        ].filter(Boolean).join(' ')
+      }];
+    }
+
+    if (entry.entryKind === 'conversion_balance') {
+      const meters = ledgerRollMeters(
+        (rolls || []).find((roll) => String(roll?.barcodeId || roll?.id || '').trim().toLowerCase() === String(entry.barcode || '').trim().toLowerCase()),
+        entry.barcode
+      );
+      return [{
+        ...common,
+        txId: entry.id,
+        category: 'inward',
+        type: '📥 Slitting Balance Roll',
+        isPendingQC: false,
+        isRejected: false,
+        inwardQtyKg: entry.qtyKg,
+        outwardQtyKg: 0,
+        status: 'In Stock (RM)',
+        subParty: [
+          entry.vendorName ? `Vendor: ${entry.vendorName}` : '',
+          entry.batchNo ? `Batch: ${entry.batchNo}` : '',
+          'Balance Roll'
+        ].filter(Boolean).join(' · '),
+        notes: [
+          `Slitting balance roll ${entry.barcode || ''} returned to stock (${entry.qtyKg} kg).`,
+          entry.parentBarcode ? `Leftover from parent roll ${entry.parentBarcode}.` : '',
+          entry.itemName ? `Item: ${entry.itemName}.` : '',
+          entry.grnNo ? `GRN ${entry.grnNo}.` : '',
+          meters ? `Length ${meters} m.` : '',
+          convId ? `Slitting Ref: ${convId}.` : ''
+        ].filter(Boolean).join(' ')
+      }];
+    }
+
+    if (entry.entryKind === 'conversion_issue') {
+      const matchingBalance = list.find((b) => (
+        b.entryKind === 'conversion_balance'
+        && (
+          (entry.scopeKey && b.scopeKey && b.scopeKey === entry.scopeKey)
+          || (entry.barcode && b.parentBarcode && b.parentBarcode.toLowerCase() === entry.barcode.toLowerCase())
+          || (entry.id && b.id && b.id.replace(/^conv-balance:/i, '') === entry.id.replace(/^conv-issue:/i, ''))
+        )
+      ));
+      const balanceKg = matchingBalance ? (matchingBalance.qtyKg || matchingBalance.balanceKg || 0) : (entry.balanceKg || 0);
+      const consumedKg = entry.consumedKg || entry.qtyKg || 0;
+      const inputKg = entry.initialKg > 0
+        ? entry.initialKg
+        : (balanceKg > 0 ? Number((consumedKg + balanceKg).toFixed(4)) : consumedKg);
+
+      return [{
+        ...common,
+        txId: entry.id,
+        category: 'usage',
+        type: '📤 Direct Slitting Issue',
+        inwardQtyKg: 0,
+        outwardQtyKg: inputKg,
+        status: 'Issued to Direct Slitting',
+        subParty: [
+          entry.vendorName ? `Vendor: ${entry.vendorName}` : '',
+          entry.batchNo ? `Batch: ${entry.batchNo}` : '',
+          'Direct Slitting Issue'
+        ].filter(Boolean).join(' · '),
+        notes: [
+          `Direct slitting source roll ${entry.barcode || ''}.`,
+          `Input: ${inputKg} kg.`,
+          `Net consumed: ${consumedKg} kg.`,
+          balanceKg > 0
+            ? `Leftover balance returned: ${balanceKg} kg (${matchingBalance?.barcode || entry.balanceBarcode || 'balance roll'}).`
+            : 'Fully consumed in slitting.',
+          convId ? `Slitting Ref: ${convId}.` : ''
+        ].filter(Boolean).join(' ')
+      }];
+    }
+
     if (entry.entryKind !== 'issue') return [];
     return [{
       ...common,

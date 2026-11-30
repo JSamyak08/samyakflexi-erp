@@ -634,17 +634,55 @@ export default function InventoryManagement({
       return undefined;
     }
     let cancelled = false;
-    const ids = [...new Set([itemId, item.itemCode].filter(Boolean))];
-    supabase.from('inventory_ledger_entries').select('*').in('stock_item_id', ids)
-      .then(({ data, error }) => {
-        if (cancelled || error) return;
-        setRollLedgerEntries((data || []).map(mapRollLedgerRow).filter(Boolean));
+    const selectedKey = String(item.primaryId || item.id || '');
+    const liveGroup = (groupedInventory || []).find((group) => (
+      String(group.id) === selectedKey
+      || String(group.primaryId || '') === selectedKey
+      || (group.allInventoryIds || []).some((id) => String(id) === selectedKey)
+    ));
+    const ledgerSource = liveGroup || item;
+
+    const idCandidates = [
+      item.id,
+      item.primaryId,
+      item.itemCode,
+      ...(item.allInventoryIds || []),
+      ledgerSource.id,
+      ledgerSource.primaryId,
+      ledgerSource.itemCode,
+      ...(ledgerSource.allInventoryIds || [])
+    ].map((v) => String(v || '').trim()).filter(Boolean);
+    const ids = [...new Set(idCandidates)];
+
+    const rollCodes = (inventoryRolls || [])
+      .filter((roll) => rollBelongsOnItemLedger(roll, ledgerSource).include)
+      .map((roll) => String(roll.barcodeId || roll.barcode || roll.id || '').trim())
+      .filter(Boolean);
+
+    const queries = [
+      supabase.from('inventory_ledger_entries').select('*').in('stock_item_id', ids)
+    ];
+    if (rollCodes.length > 0 && rollCodes.length <= 150) {
+      queries.push(supabase.from('inventory_ledger_entries').select('*').in('barcode', rollCodes));
+    }
+
+    Promise.all(queries)
+      .then((results) => {
+        if (cancelled) return;
+        const combined = results.flatMap((r) => r.data || []);
+        const seen = new Set();
+        const deduped = combined.filter((row) => {
+          if (!row || !row.id || seen.has(row.id)) return false;
+          seen.add(row.id);
+          return true;
+        });
+        setRollLedgerEntries(deduped.map(mapRollLedgerRow).filter(Boolean));
       })
       .catch(() => {
         if (!cancelled) setRollLedgerEntries([]);
       });
     return () => { cancelled = true; };
-  }, [selectedItemForPurchaseHistory]);
+  }, [selectedItemForPurchaseHistory, groupedInventory, inventoryRolls]);
 
   // QC Inward Inspection Editable Parameters state
   const [qcEditFilmType, setQcEditFilmType] = useState('');
@@ -10029,19 +10067,21 @@ export default function InventoryManagement({
           });
         });
         postedIssues.forEach((line) => {
+          const rate = line.ratePerKg > 0 ? line.ratePerKg : fallbackRate;
           jobUsageLines.push({
             ...line,
-            ratePerKg: fallbackRate,
-            unitPrice: fallbackRate,
-            totalValue: line.outwardQtyKg * fallbackRate
+            ratePerKg: rate,
+            unitPrice: rate,
+            totalValue: line.outwardQtyKg * rate
           });
         });
         postedReturns.forEach((line) => {
+          const rate = line.ratePerKg > 0 ? line.ratePerKg : itemActualUnitPrice;
           inwardTxLines.push({
             ...line,
-            ratePerKg: itemActualUnitPrice,
-            unitPrice: itemActualUnitPrice,
-            totalValue: line.inwardQtyKg * itemActualUnitPrice
+            ratePerKg: rate,
+            unitPrice: rate,
+            totalValue: line.inwardQtyKg * rate
           });
         });
 
