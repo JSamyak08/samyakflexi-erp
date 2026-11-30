@@ -14,8 +14,9 @@ import {
 } from '../utils/thermalBarcodePrinter';
 import { balanceOriginView, inheritBalanceDetails } from '../utils/balanceRollDetails';
 import { rollsEligibleForBarcodeLabel } from '../utils/scrapIdentity';
+import { isInkCostItem } from '../utils/inkCostVisibility';
 
-export default function BarcodePrinterModal({ roll, rolls, inventory = [], inks = [], inventoryRolls = [], autoPrint = false, onRecordNext, onClose, variant = '' }) {
+export default function BarcodePrinterModal({ roll, rolls, inventory = [], inks = [], inventoryRolls = [], autoPrint = false, onRecordNext, onClose, variant = '', showInkCost = true }) {
   const rollList = rollsEligibleForBarcodeLabel(Array.isArray(rolls)
     ? rolls
     : (Array.isArray(roll) ? roll : (roll ? [roll] : [])));
@@ -43,7 +44,8 @@ export default function BarcodePrinterModal({ roll, rolls, inventory = [], inks 
       company: COMPANY_DETAILS,
       inventory,
       inks,
-      inventoryRolls
+      inventoryRolls,
+      showInkCost
     });
   };
 
@@ -85,7 +87,8 @@ export default function BarcodePrinterModal({ roll, rolls, inventory = [], inks 
     const titleName = (origin && origin.itemName) || r.itemName || r.jobName || '-';
     const originDate = origin?.grnDate ? formatStickerDateTime(origin.grnDate) : '';
 
-    const rateVal = resolveItemPurchaseRate(r, inventory, inks);
+    const hideInkRate = showInkCost === false && isInkCostItem(r);
+    const rateVal = hideInkRate ? 0 : resolveItemPurchaseRate(r, inventory, inks);
     const vendorStr = r.vendorName || r.supplier || r.partyName || '-';
     const batchStr = r.batchNo || r.heatNo || r.batch || '-';
     const barcodeCodeStr = catInfo.barcodeCode || stickerBarcode(r);
@@ -257,7 +260,7 @@ export default function BarcodePrinterModal({ roll, rolls, inventory = [], inks 
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span>Batch / Heat #: <strong>{batchStr}</strong></span>
-                <span style={{ color: '#047857', fontWeight: '700' }}>Rate: <strong>{rateVal > 0 ? `₹${rateVal} / ${displayUnit}` : '₹-'}</strong></span>
+                {hideInkRate ? null : <span style={{ color: '#047857', fontWeight: '700' }}>Rate: <strong>{rateVal > 0 ? `₹${rateVal} / ${displayUnit}` : '₹-'}</strong></span>}
               </div>
               {(origin?.grnNo || originDate) ? (
                 <div style={{ fontSize: '0.62rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>

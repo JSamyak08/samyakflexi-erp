@@ -166,7 +166,13 @@ function normalizeInput(roll, source) {
     widthMm: finite(roll.widthMm),
     initialWeightKg: initial || consumed,
     consumedWeightKg: consumed || initial,
-    lengthMeters: finite(roll.lengthMeters ?? roll.length_meters ?? roll.meters),
+    lengthMeters: finite(
+      (finite(roll.metersRun) > 0 ? roll.metersRun : null)
+      ?? roll.lengthMetersBefore
+      ?? roll.lengthMeters
+      ?? roll.length_meters
+      ?? roll.meters
+    ),
     source: source || roll.source || ''
   };
 }

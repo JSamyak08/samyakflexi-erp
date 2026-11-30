@@ -30,6 +30,7 @@ export default function StationWiseInksManager({
   onChange,
   onSave,
   readOnly = false,
+  showInkCost = true,
   title = "Station-wise Inks Configuration"
 }) {
   const effectiveFallbackRate = Number(fallbackInkRate) > 0 ? Number(fallbackInkRate) : 1500;
@@ -237,7 +238,9 @@ export default function StationWiseInksManager({
               {title}
             </h4>
             <div style={{ fontSize: '0.72rem', color: '#64748b' }}>
-              Fetched from Ink Master • Calculates Solid Equivalent Rates + Solvent Addition
+              {showInkCost
+                ? 'Fetched from Ink Master • Calculates Solid Equivalent Rates + Solvent Addition'
+                : 'Fetched from Ink Master • Shade, solids, and quantity only'}
             </div>
           </div>
         </div>
@@ -318,6 +321,8 @@ export default function StationWiseInksManager({
           </div>
         </div>
 
+        {showInkCost && (
+          <>
         <div>
           <div style={{ fontSize: '0.65rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase' }}>Avg 100% Solid Rate</div>
           <div style={{ fontSize: '1.05rem', fontWeight: '900', color: metrics.activeStationsCount > 0 ? '#b45309' : '#94a3b8', marginTop: '2px' }}>
@@ -345,10 +350,12 @@ export default function StationWiseInksManager({
             </span>
           )}
         </div>
+          </>
+        )}
       </div>
 
       {/* Fallback Rate Notice Banner when no station inks entered */}
-      {metrics.activeStationsCount === 0 && (
+      {showInkCost && metrics.activeStationsCount === 0 && (
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: '#fffbeb', border: '1px solid #fde68a', padding: '8px 12px', borderRadius: '8px', fontSize: '0.75rem', color: '#92400e', marginBottom: '14px' }}>
           <Info size={15} style={{ color: '#d97706', flexShrink: 0 }} />
           <span>
@@ -368,8 +375,8 @@ export default function StationWiseInksManager({
               <th>Item Code</th>
               <th>Company</th>
               <th style={{ width: '85px' }}>Solids %</th>
-              <th style={{ width: '105px' }}>Liquid Price</th>
-              <th style={{ width: '120px' }}>100% Solid Equiv</th>
+              {showInkCost && <th style={{ width: '105px' }}>Liquid Price</th>}
+              {showInkCost && <th style={{ width: '120px' }}>100% Solid Equiv</th>}
               {!readOnly && <th style={{ width: '85px', textAlign: 'center' }}>Actions</th>}
             </tr>
           </thead>
@@ -432,7 +439,7 @@ export default function StationWiseInksManager({
                         <option value="">-- Select from Ink Master --</option>
                         {(inks || []).map(ink => (
                           <option key={ink.id} value={ink.id}>
-                            {ink.shade} ({ink.productCode}) • {ink.solidContentPct}% Solid @ ₹{ink.pricePerKg}/kg [{ink.manufacturer || 'DIC'}]
+                            {ink.shade} ({ink.productCode}) • {ink.solidContentPct}% Solid{showInkCost ? ` @ ₹${ink.pricePerKg}/kg` : ''} [{ink.manufacturer || 'DIC'}]
                           </option>
                         ))}
                       </select>
@@ -481,6 +488,8 @@ export default function StationWiseInksManager({
                     />
                   </td>
 
+                  {showInkCost && (
+                    <>
                   {/* Liquid Price */}
                   <td>
                     <div style={{ position: 'relative' }}>
@@ -503,6 +512,8 @@ export default function StationWiseInksManager({
                   <td style={{ fontWeight: '800', color: st.solidEquivalentRate > 0 ? '#b45309' : '#94a3b8', textAlign: 'right' }}>
                     {st.solidEquivalentRate > 0 ? `₹ ${(st.solidEquivalentRate || 0).toFixed(2)}/kg` : '—'}
                   </td>
+                    </>
+                  )}
 
                   {!readOnly && (
                     <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>

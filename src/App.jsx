@@ -252,6 +252,7 @@ import {
 } from './utils/printingFilmIssue';
 import { planPrintingSfgLot, printingSfgLotCode } from './utils/printingSfgLot';
 import { inheritBalanceDetails } from './utils/balanceRollDetails';
+import { derivedBalanceMeters } from './utils/printRunMeters';
 import { parseOptionalKg } from './utils/productionRecordQuality';
 import { finiteNumber, printLayerSpec, resolveJobMaster } from './utils/jobMasterGuardrails';
 import { factoryCalendarDate } from './services/employeeAttendance';
@@ -5022,7 +5023,7 @@ export default function App() {
           inwardDatetime,
           productionDate: inwardDatetime.split('T')[0],
           locationBay: parent?.locationBay || 'RM Store - Substrate Rolls',
-          lengthMeters: parent?.balanceLengthMeters || null,
+          lengthMeters: derivedBalanceMeters(parent),
           metadata: { balanceRoll: true, parentBarcodeId: balance.parentBarcodeId }
         }, { rolls: inventoryRolls, inventory });
         await writeWithRetry(() => saveInventoryRollToSupabase(balanceRoll));

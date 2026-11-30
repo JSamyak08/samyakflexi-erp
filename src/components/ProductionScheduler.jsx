@@ -112,6 +112,8 @@ import {
 } from '../utils/printHold';
 import { rollsEligibleForBarcodeLabel } from '../utils/scrapIdentity';
 import { earlierRunBarcodes, validateInputFilmRolls, validateSingleInputFilmRoll } from '../utils/printingFilmIssue';
+import { derivedBalanceMeters, enteredMetersRun, metersBeforeRun, stampInputRollMeters } from '../utils/printRunMeters';
+import { canSeeInkCosting } from '../utils/inkCostVisibility';
 
 function linkInputRoll(roll, inventoryRolls, inventory) {
   const barcode = String(roll?.barcodeId || roll?.barcode || '').trim().toLowerCase();
@@ -123,11 +125,11 @@ function linkInputRoll(roll, inventoryRolls, inventory) {
     ? (inventory || []).find((item) => String(item?.id || '') === itemId || String(item?.itemCode || '') === itemId)
     : null;
   const density = finiteNumber(roll?.density) ?? finiteNumber(stock?.density);
-  return {
+  return stampInputRollMeters({
     ...roll,
     itemId,
     density: density === null ? (roll?.density || '') : String(density)
-  };
+  }, matched);
 }
 
 function scannedInputRoll(current, matched, typedId, inventory) {
@@ -148,10 +150,13 @@ function scannedInputRoll(current, matched, typedId, inventory) {
   const availableWeight = (matched.availableWeightKg !== undefined && matched.availableWeightKg !== null)
     ? String(matched.availableWeightKg)
     : initialWeight;
+  const nextBarcode = matched.barcodeId || matched.id || typedId;
+  const sameRoll = String(current?.barcodeId || '').trim().toLowerCase() === String(nextBarcode || '').trim().toLowerCase();
+  const beforeMeters = finiteNumber(matched.lengthMeters ?? matched.totalMeters ?? matched.meters);
 
-  return {
+  return stampInputRollMeters({
     ...current,
-    barcodeId: matched.barcodeId || matched.id || typedId,
+    barcodeId: nextBarcode,
     itemId: stockId || stock?.id || current?.itemId || '',
     filmType: String(matched?.filmType || stock?.filmType || '').trim(),
     micron: measure(matched?.micron, stock?.micron),
@@ -160,8 +165,11 @@ function scannedInputRoll(current, matched, typedId, inventory) {
     initialWeightKg: initialWeight,
     consumedWeightKg: (current?.consumedWeightKg && parseFloat(current.consumedWeightKg) > 0)
       ? String(current.consumedWeightKg)
-      : availableWeight
-  };
+      : availableWeight,
+    lengthMetersBefore: beforeMeters !== null && beforeMeters > 0 ? String(beforeMeters) : '',
+    metersRun: sameRoll ? (current?.metersRun || '') : '',
+    balanceLengthMeters: sameRoll ? (current?.balanceLengthMeters || '') : ''
+  });
 }
 
 // Helper: Resolve Film Density for flexible packaging substrates
@@ -320,6 +328,7 @@ export default function ProductionScheduler({
     () => userHasAnyRole(currentUser, PRESS_QUEUE_REORDER_ROLES),
     [currentUser],
   );
+  const showInkCost = canSeeInkCosting(currentUser);
 
   // Filter machines to ONLY Rotogravure printing machine types
   const rotogravureMachines = useMemo(() => {
@@ -1212,6 +1221,8 @@ export default function ProductionScheduler({
         widthMm: '',
         initialWeightKg: '',
         consumedWeightKg: '',
+        lengthMetersBefore: '',
+        metersRun: '',
         balanceLengthMeters: ''
       } : r);
     } else {
@@ -1240,6 +1251,8 @@ export default function ProductionScheduler({
           widthMm: '',
           initialWeightKg: '',
           consumedWeightKg: '',
+          lengthMetersBefore: '',
+          metersRun: '',
           balanceLengthMeters: ''
         } : r);
       }
@@ -1248,7 +1261,11 @@ export default function ProductionScheduler({
   };
 
   const handleInputRollFieldChangeActiveRun = (index, field, value) => {
-    const updatedList = inputRollsList.map((r, i) => i === index ? { ...r, [field]: value } : r);
+    const updatedList = inputRollsList.map((r, i) => {
+      if (i !== index) return r;
+      const next = { ...r, [field]: value };
+      return field === 'metersRun' ? stampInputRollMeters(next) : next;
+    });
     handleAutosaveInputRolls(updatedList);
   };
 
@@ -1311,6 +1328,8 @@ export default function ProductionScheduler({
       filmType: '',
       initialWeightKg: '',
       consumedWeightKg: '',
+      lengthMetersBefore: '',
+      metersRun: '',
       balanceLengthMeters: ''
     }]);
     setIsHoldModalOpen(true);
@@ -3097,6 +3116,7 @@ export default function ProductionScheduler({
                     inks={localInks}
                     solventPricePerKg={getMaterialCostSettings()?.solventPricePerKg || 150}
                     fallbackInkRate={getMaterialCostSettings()?.liquidInkPrice || 1500}
+                    showInkCost={showInkCost}
                     onSave={handleSaveStationInksFromRun}
                   />
                 </div>
@@ -3351,25 +3371,36 @@ export default function ProductionScheduler({
                                 Auto Balance Barcode
                               </span>
                               <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: '800' }}>
-                                Balance length (m) *
+                                Meters run *
                                 <input
                                   type="number"
                                   step="0.01"
                                   min="0.01"
-                                  data-testid={`balance-roll-meters-${index}`}
+                                  data-testid={`meters-run-${index}`}
                                   className="form-control"
                                   style={{ 
                                     width: '120px', 
                                     fontWeight: '800', 
                                     color: '#0369a1',
-                                    border: (!roll.balanceLengthMeters || parseFloat(roll.balanceLengthMeters) <= 0) ? '2px solid #ef4444' : '1px solid #cbd5e1'
+                                    border: (enteredMetersRun(roll) === null || enteredMetersRun(roll) <= 0) ? '2px solid #ef4444' : '1px solid #cbd5e1'
                                   }}
-                                  placeholder="meters"
-                                  value={roll.balanceLengthMeters || ''}
+                                  placeholder="counter m"
+                                  title="Meters this roll has run on the machine counter in this run. Balance meters are calculated."
+                                  value={roll.metersRun ?? ''}
                                   disabled={activeRunningJob.isPrintingCompleted}
-                                  onChange={e => handleInputRollFieldChangeActiveRun(index, 'balanceLengthMeters', e.target.value)}
+                                  onChange={e => handleInputRollFieldChangeActiveRun(index, 'metersRun', e.target.value)}
                                 />
                               </label>
+                              <span data-testid={`derived-balance-meters-${index}`} style={{ fontWeight: '800', color: '#0369a1' }}>
+                                {(() => {
+                                  const before = metersBeforeRun(roll);
+                                  const balance = derivedBalanceMeters(roll);
+                                  if (before === null) return 'Balance meters: not recorded (this roll has no saved length)';
+                                  if (enteredMetersRun(roll) === null) return `Roll length before this run: ${before} m`;
+                                  if (balance === null) return `Roll length before this run: ${before} m · balance meters not calculated`;
+                                  return `Balance meters: ${balance} m (from ${before} m before this run)`;
+                                })()}
+                              </span>
                             </div>
                           )}
                         </div>
@@ -3570,7 +3601,7 @@ export default function ProductionScheduler({
                   <input className="form-control" value={roll.barcodeId || ''} placeholder="Barcode" onChange={(event) => setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index ? { ...item, barcodeId: event.target.value } : item))} />
                   <input className="form-control" type="number" value={roll.initialWeightKg || ''} placeholder="Initial kg" onChange={(event) => setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index ? { ...item, initialWeightKg: event.target.value } : item))} />
                   <input className="form-control" type="number" value={roll.consumedWeightKg || ''} placeholder="Consumed kg" onChange={(event) => setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index ? { ...item, consumedWeightKg: event.target.value } : item))} />
-                  <input className="form-control" type="number" value={roll.balanceLengthMeters || ''} placeholder="Balance m" onChange={(event) => setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index ? { ...item, balanceLengthMeters: event.target.value } : item))} />
+                  <input className="form-control" type="number" value={roll.metersRun ?? ''} placeholder="Meters run" title="Meters this roll has run. Balance meters are calculated." onChange={(event) => setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index ? stampInputRollMeters({ ...item, metersRun: event.target.value }) : item))} />
                 </div>
               ))}
             </div>
@@ -4183,6 +4214,8 @@ export default function ProductionScheduler({
                           <th style={{ padding: '8px 12px' }}>Substrate & Size</th>
                           <th style={{ padding: '8px 12px', textAlign: 'right' }}>Initial Wt</th>
                           <th style={{ padding: '8px 12px', textAlign: 'right' }}>Consumed Wt</th>
+                          <th style={{ padding: '8px 12px', textAlign: 'right' }}>Meters run</th>
+                          <th style={{ padding: '8px 12px', textAlign: 'right' }}>Balance meters</th>
                           <th style={{ padding: '8px 12px', textAlign: 'right' }}>Unused Balance</th>
                         </tr>
                       </thead>
@@ -4202,6 +4235,12 @@ export default function ProductionScheduler({
                               </td>
                               <td style={{ padding: '8px 12px', textAlign: 'right', fontWeight: '700' }}>{initW.toFixed(1)} kg</td>
                               <td style={{ padding: '8px 12px', textAlign: 'right', fontWeight: '900', color: '#059669' }}>{consW.toFixed(1)} kg</td>
+                              <td style={{ padding: '8px 12px', textAlign: 'right', fontWeight: '800', color: '#0369a1' }}>
+                                {enteredMetersRun(roll) !== null ? `${enteredMetersRun(roll)} m` : '—'}
+                              </td>
+                              <td style={{ padding: '8px 12px', textAlign: 'right', fontWeight: '800', color: '#0369a1' }}>
+                                {derivedBalanceMeters(roll) ? `${derivedBalanceMeters(roll)} m` : '—'}
+                              </td>
                               <td style={{ padding: '8px 12px', textAlign: 'right', color: balW > 0 ? '#b45309' : '#64748b' }}>
                                 {balW > 0 ? (
                                   <div>
@@ -4415,6 +4454,7 @@ export default function ProductionScheduler({
           rolls={selectedRollsForAutoPrint}
           inventory={inventory}
           inventoryRolls={inventoryRolls}
+          showInkCost={showInkCost}
           onClose={() => setSelectedRollsForAutoPrint(null)} 
         />
       )}

@@ -223,7 +223,7 @@ test('validateInputFilmRolls blocks empty rolls, missing barcodes, and missing b
     balanceLengthMeters: ''
   }], stockRolls);
   assert.equal(noBalanceMeters.length, 1);
-  assert.match(noBalanceMeters[0], /Balance length \(meters\) is required/i);
+  assert.match(noBalanceMeters[0], /meters run/i);
 
   // 4. Complete and valid input roll
   const validRolls = validateInputFilmRolls([{

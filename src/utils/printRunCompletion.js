@@ -1,6 +1,7 @@
 /** Printed output an operator can label after a press run ends. */
 
 import { inheritBalanceDetails, isPlaceholderItemName } from './balanceRollDetails.js';
+import { derivedBalanceMeters, inputRollMeterErrors } from './printRunMeters.js';
 import { printingSfgLotCode } from './printingSfgLot.js';
 
 function finite(value) {
@@ -220,7 +221,7 @@ export function completionForOrder({ order, sfgGoods, inventoryRolls } = {}) {
   };
 }
 
-/** Balance stickers use the meters typed for that leftover roll. */
+/** Balance stickers use the derived leftover meters, or the length saved on an older run. */
 export function withEnteredBalanceMeters(balanceRolls, inputRolls) {
   return (Array.isArray(balanceRolls) ? balanceRolls : []).map((roll) => {
     const own = lengthForPrintedRoll(roll);
@@ -231,7 +232,7 @@ export function withEnteredBalanceMeters(balanceRolls, inputRolls) {
       const code = text(item?.barcodeId || item?.barcode).toLowerCase();
       return code && (code === parent || `${code}-bal` === barcode);
     });
-    const entered = finite(source?.balanceLengthMeters);
+    const entered = derivedBalanceMeters(source);
     return { ...roll, lengthMeters: entered !== null && entered > 0 ? entered : null };
   });
 }
@@ -260,18 +261,9 @@ export function printedRollMeterErrors(rolls) {
   return errors;
 }
 
-/** A leftover balance needs the meters measured on that balance roll, not a share of the job. */
+/** A leftover balance needs meters run. The balance length is derived, not typed. */
 export function balanceRollMeterErrors(rolls) {
-  const errors = [];
-  (Array.isArray(rolls) ? rolls : []).forEach((roll, index) => {
-    const initial = finite(roll?.initialWeightKg ?? roll?.initialKg);
-    const consumed = finite(roll?.consumedWeightKg ?? roll?.consumedKg);
-    if (initial === null || consumed === null || !(initial > consumed) || !(consumed > 0)) return;
-    if (positiveMeters(roll?.balanceLengthMeters ?? roll?.lengthMeters) === null) {
-      errors.push(`Input roll ${index + 1} has leftover film and needs the balance length in meters.`);
-    }
-  });
-  return errors;
+  return inputRollMeterErrors(rolls);
 }
 
 function measure(value, fallback) {

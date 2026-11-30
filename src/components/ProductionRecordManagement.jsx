@@ -62,6 +62,8 @@ import RollLineageSummary from './RollLineageSummary';
 import RollToRollVisualFlow from './RollToRollVisualFlow';
 import StationWiseInksManager from './StationWiseInksManager';
 import { calculateStationInksMetrics } from '../utils/inkStationCalculations';
+import { canSeeInkCosting, isInkCostItem } from '../utils/inkCostVisibility';
+import { derivedBalanceMeters, enteredMetersRun } from '../utils/printRunMeters';
 import { saveProductionRecordToSupabase } from '../services/supabaseDataService';
 import { showSuccessScreen, showErrorScreen } from '../context/SuccessModalContext';
 import {
@@ -637,6 +639,7 @@ export default function ProductionRecordManagement({
   const [searchTerm, setSearchTerm] = useState('');
   const isPlantManager = userHasAnyRole(currentUser, ['Plant Manager', 'Admin', 'Production Manager']);
   const isAdmin = userHasAnyRole(currentUser, 'Admin');
+  const showInkCost = canSeeInkCosting(currentUser);
 
   const [activeTab, setActiveTab] = useState('punched_jobs'); // 'punched_jobs', 'list', 'new_record', 'job_cards'
   const [selectedRecord, setSelectedRecord] = useState(null);
@@ -2167,6 +2170,7 @@ export default function ProductionRecordManagement({
           roll={selectedRollForBarcodeModal} 
           inventory={inventory}
           inventoryRolls={inventoryRolls}
+          showInkCost={showInkCost}
           onClose={() => setSelectedRollForBarcodeModal(null)} 
         />
       )}
@@ -2956,6 +2960,8 @@ export default function ProductionRecordManagement({
                           <th>Width (mm)</th>
                           <th>Initial Wt (kg)</th>
                           <th>Consumed Wt (kg)</th>
+                          <th>Meters run</th>
+                          <th>Balance meters</th>
                           <th>Remaining Wt (kg)</th>
                         </tr>
                       </thead>
@@ -2973,6 +2979,8 @@ export default function ProductionRecordManagement({
                               <td>{finiteNumber(r.widthMm) === null ? NOT_RECORDED : `${r.widthMm} mm`}</td>
                               <td>{initW.toFixed(1)} kg</td>
                               <td style={{ fontWeight: '800', color: '#0284c7' }}>{consW.toFixed(1)} kg</td>
+                              <td style={{ fontWeight: '800', color: '#0369a1' }}>{enteredMetersRun(r) !== null ? `${enteredMetersRun(r)} m` : '—'}</td>
+                              <td style={{ fontWeight: '800', color: '#0369a1' }}>{derivedBalanceMeters(r) ? `${derivedBalanceMeters(r)} m` : '—'}</td>
                               <td>
                                 {balW > 0 ? (
                                   <span style={{ fontWeight: '800', color: '#059669' }}>
@@ -3160,6 +3168,8 @@ export default function ProductionRecordManagement({
                     <td>{m.issueQtyKg} kg</td>
                     <td style={{ color: '#dc2626' }}>{m.returnQtyKg} kg</td>
                     <td style={{ fontWeight: '700' }}>{m.netConsumedQtyKg} kg</td>
+                    {showInkCost || !isInkCostItem(m) ? (
+                    <>
                     <td>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
                         <span style={{ fontSize: '0.78rem', color: '#64748b' }}>₹</span>
@@ -3192,6 +3202,13 @@ export default function ProductionRecordManagement({
                     <td style={{ fontWeight: '700', color: 'var(--text-primary)' }}>
                       ₹ {(m?.totalMaterialCost || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </td>
+                    </>
+                    ) : (
+                      <>
+                        <td style={{ color: '#94a3b8', fontWeight: '700' }}>—</td>
+                        <td style={{ color: '#94a3b8', fontWeight: '700' }}>—</td>
+                      </>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -3209,7 +3226,8 @@ export default function ProductionRecordManagement({
             return (
               <div style={{ marginBottom: '24px' }}>
                 <StationWiseInksManager 
-                  title="Station-wise Inks Formulation & Dilution Costing"
+                  title={showInkCost ? 'Station-wise Inks Formulation & Dilution Costing' : 'Station-wise Inks'}
+                  showInkCost={showInkCost}
                   stationWiseInks={
                     (selectedRecord.stationWiseInks && selectedRecord.stationWiseInks.length > 0)
                       ? selectedRecord.stationWiseInks
@@ -5586,6 +5604,7 @@ export default function ProductionRecordManagement({
           roll={selectedRollForBarcodeModal} 
           inventory={inventory}
           inventoryRolls={inventoryRolls}
+          showInkCost={showInkCost}
           onClose={() => setSelectedRollForBarcodeModal(null)} 
         />
       )}
