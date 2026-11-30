@@ -253,6 +253,7 @@ import {
 import { planPrintingSfgLot, printingSfgLotCode } from './utils/printingSfgLot';
 import { inheritBalanceDetails } from './utils/balanceRollDetails';
 import { derivedBalanceMeters } from './utils/printRunMeters';
+import { canSeeInkCosting, isInkCostItem } from './utils/inkCostVisibility';
 import { parseOptionalKg } from './utils/productionRecordQuality';
 import { finiteNumber, printLayerSpec, resolveJobMaster } from './utils/jobMasterGuardrails';
 import { factoryCalendarDate } from './services/employeeAttendance';
@@ -6292,6 +6293,7 @@ export default function App() {
               </div>
 
               {/* Average Ink Cost (100% Solid Equivalent) Card */}
+              {canSeeInkCosting(currentUser) && (
               <div className="glass-card stats-card" style={{ cursor: 'pointer', borderLeft: '4px solid #6366f1' }} onClick={() => handleTabChange('ink_management')}>
                 <span className="stats-title" style={{ color: '#4f46e5', fontWeight: '700' }}>Avg Ink Cost (100% Solid Eq.)</span>
                 <span className="stats-value" style={{ color: '#4f46e5', fontSize: '1.5rem', fontWeight: '800' }}>
@@ -6301,13 +6303,14 @@ export default function App() {
                   Based on solid content % across {(inks || []).length} active ink{(inks || []).length === 1 ? '' : 's'}
                 </span>
               </div>
+              )}
 
               {/* RBAC Protected Total Stock Purchase Valuation Card */}
               {(isTabAllowed('inventory') || userHasRole(currentUser, 'Admin') || userHasRole(currentUser, 'Plant Manager')) && (
                 <div className="glass-card stats-card" style={{ cursor: 'pointer', borderLeft: '4px solid #047857' }} onClick={() => handleTabChange('inventory')}>
                   <span className="stats-title" style={{ color: '#047857', fontWeight: '700' }}>Total Stock Purchase Valuation</span>
                   <span className="stats-value" style={{ color: '#047857', fontSize: '1.5rem', fontWeight: '800' }}>
-                    ₹ {(inventory || []).reduce((sum, item) => sum + ((parseFloat(item.availableQtyKg) || 0) * (parseFloat(item.unitPrice || item.purchaseRatePerKg) || 0)), 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    ₹ {(inventory || []).reduce((sum, item) => sum + ((!canSeeInkCosting(currentUser) && isInkCostItem(item)) ? 0 : ((parseFloat(item.availableQtyKg) || 0) * (parseFloat(item.unitPrice || item.purchaseRatePerKg) || 0))), 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </span>
                   <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
                     Valuation across {(inventory || []).length} active inventory items

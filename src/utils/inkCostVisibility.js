@@ -1,12 +1,13 @@
 /**
  * Ink rates, prices, and cost totals.
  * The plant calls the press user a Machine Operator. In this app that
- * account role is Printing Operator. A person who also holds another role
- * still sees ink costing, because that other role keeps it.
+ * account role is Printing Operator. Shop Floor Operator is hidden the
+ * same way. A person who also holds another role still sees ink costing,
+ * because that other role keeps it.
  */
 import { assignedRolesOf } from '../assignedRoles.js';
 
-export const INK_COST_HIDDEN_ROLES = ['Printing Operator'];
+export const INK_COST_HIDDEN_ROLES = ['Printing Operator', 'Shop Floor Operator'];
 
 export function canSeeInkCosting(user) {
   const roles = assignedRolesOf(user);
