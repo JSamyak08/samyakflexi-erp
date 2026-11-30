@@ -10,6 +10,8 @@
  * A roll's own lengthMeters is not treated as a typed balance.
  */
 
+import { filmOnlyMeters } from './filmMeters.js';
+
 function finite(value) {
   if (value === null || value === undefined || value === '') return null;
   const number = Number(value);
@@ -17,7 +19,7 @@ function finite(value) {
 }
 
 function roundMeters(value) {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
+  return Math.round(Number(value) + Number.EPSILON);
 }
 
 export function metersBeforeRun(roll) {
@@ -44,27 +46,61 @@ export function legacyBalanceMeters(roll) {
 
 /**
  * Balance length for a leftover roll.
- * New runs: length before the run minus meters run, when both are known
- * and meters run does not exceed that length.
- * Old runs: the stored balance length.
- * Unknown when the roll has no recorded length to subtract from.
+ *
+ * 1. Physical weight-proportional calculation from the mother roll's recorded
+ *    length before the run scaled by remaining plain film weight:
+ *    balanceMeters = lengthMetersBefore * (balanceKg / initialKg)
+ * 2. Physical calculation from film substrate specifications (width, micron, density).
+ * 3. Fallback: length before minus meters run when weights are not recorded.
+ * 4. Saved legacy balance length.
  */
 export function derivedBalanceMeters(roll) {
-  const run = enteredMetersRun(roll);
-  const before = metersBeforeRun(roll);
-  if (run !== null) {
-    if (before === null || run < 0 || run > before) return null;
-    const balance = before - run;
-    return balance > 0 ? roundMeters(balance) : null;
+  if (!roll || typeof roll !== 'object') return null;
+
+  if (roll.isManualBalance && finite(roll.balanceLengthMeters) !== null && Number(roll.balanceLengthMeters) > 0) {
+    return roundMeters(roll.balanceLengthMeters);
   }
+
+  const initKg = finite(roll?.initialWeightKg ?? roll?.initialKg);
+  const consKg = finite(roll?.consumedWeightKg ?? roll?.consumedKg);
+  const balKg = finite(roll?.balanceKg ?? roll?.availableWeightKg)
+    ?? (initKg !== null && consKg !== null && initKg > consKg ? initKg - consKg : null);
+  const before = metersBeforeRun(roll);
+
+  // 1. Proportional calculation from mother roll length by remaining plain film weight:
+  if (before !== null && before > 0 && initKg !== null && initKg > 0 && balKg !== null && balKg > 0) {
+    return roundMeters((before * balKg) / initKg);
+  }
+
+  // 2. Physical calculation from film substrate specifications:
+  if (balKg !== null && balKg > 0) {
+    const specMeters = filmOnlyMeters({
+      kg: balKg,
+      widthMm: roll?.widthMm,
+      micron: roll?.micron,
+      density: roll?.density,
+      filmType: roll?.filmType
+    });
+    if (specMeters !== null && specMeters > 0) {
+      return roundMeters(specMeters);
+    }
+  }
+
+  // 3. Fallback: roll length before minus meters run (when weights are missing):
+  const run = enteredMetersRun(roll);
+  if (run !== null && before !== null && run >= 0 && run <= before) {
+    const diff = before - run;
+    return diff > 0 ? roundMeters(diff) : null;
+  }
+
+  // 4. Saved / legacy balance:
   return legacyBalanceMeters(roll);
 }
 
 /**
- * Copy the inventory length onto the roll and, once meters run is entered,
- * store the derived balance on balanceLengthMeters so existing ledger
- * triggers and old readers keep a positive leftover length.
- * A legacy balance is left untouched until meters run is entered.
+ * Copy the inventory length onto the roll and populate balanceLengthMeters
+ * from the derived balance so ledger triggers, stickers, and completion
+ * records store the physical leftover length.
  */
 export function stampInputRollMeters(roll, inventoryRoll) {
   const next = { ...(roll || {}) };
@@ -75,9 +111,10 @@ export function stampInputRollMeters(roll, inventoryRoll) {
   if (fromRoll === null && fromStock !== null && fromStock > 0) {
     next.lengthMetersBefore = fromStock;
   }
-  if (enteredMetersRun(next) === null) return next;
   const balance = derivedBalanceMeters(next);
-  next.balanceLengthMeters = balance !== null ? balance : '';
+  if (balance !== null && !next.isManualBalance) {
+    next.balanceLengthMeters = balance;
+  }
   return next;
 }
 
@@ -96,26 +133,32 @@ function rollLabel(roll, index) {
 }
 
 /**
- * Leftover weight still needs a meter entry. New runs need meters run.
- * A saved legacy balance still satisfies the check.
+ * Leftover weight needs a valid balance or meter entry.
+ * If balance meters can be derived from weight proportion or film specs,
+ * the balance roll length is satisfied.
  * Meters run above the recorded roll length is rejected.
- * A roll with no recorded length is allowed: balance meters stay unknown.
  */
 export function inputRollMeterError(roll, index = 0) {
   if (!leftoverFilm(roll)) return null;
   const who = rollLabel(roll, index);
   const run = enteredMetersRun(roll);
+  const before = metersBeforeRun(roll);
+
   if (run !== null) {
-    if (run <= 0) {
-      return `${who} needs the meters run from the machine counter.`;
+    if (run < 0) {
+      return `${who}: meters run cannot be negative.`;
     }
-    const before = metersBeforeRun(roll);
     if (before !== null && run > before) {
       return `${who}: meters run (${run} m) is more than the ${before} m recorded on this roll before the run.`;
     }
     return null;
   }
-  if (legacyBalanceMeters(roll)) return null;
+
+  const balance = derivedBalanceMeters(roll) ?? legacyBalanceMeters(roll);
+  if (balance !== null && balance > 0) {
+    return null;
+  }
+
   return `${who} has leftover film. Enter the meters run from the machine counter. Balance meters are calculated from the roll length.`;
 }
 
