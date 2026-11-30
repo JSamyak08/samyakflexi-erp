@@ -52,7 +52,7 @@ test('hold reasons match the approved list and Other needs a note', () => {
   assert.equal(ok.value.usable, false);
 });
 
-test('a leftover input roll needs its own balance meters', () => {
+test('a leftover input roll needs the meters run, not a typed balance', () => {
   const result = validatePrintHold({
     reason: 'Machine Maintenance',
     meters: 10,
@@ -61,7 +61,15 @@ test('a leftover input roll needs its own balance meters', () => {
     inputRolls: [{ barcodeId: 'RM-1', initialWeightKg: 100, consumedWeightKg: 40 }]
   });
   assert.equal(result.ok, false);
-  assert.match(result.error, /balance length/i);
+  assert.match(result.error, /meters run/i);
+  const legacy = validatePrintHold({
+    reason: 'Machine Maintenance',
+    meters: 10,
+    printedKg: 2,
+    usable: true,
+    inputRolls: [{ barcodeId: 'RM-1', initialWeightKg: 100, consumedWeightKg: 40, balanceLengthMeters: 500 }]
+  });
+  assert.equal(legacy.ok, true);
 });
 
 test('usable kilograms reduce the remaining order quantity and unusable kilograms do not', () => {

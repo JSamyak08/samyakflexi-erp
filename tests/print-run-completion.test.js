@@ -81,7 +81,7 @@ test('each printed roll and each balance roll keeps its own entered meters', () 
   assert.deepEqual(balanceRollMeterErrors([
     { initialWeightKg: 20, consumedWeightKg: 20, balanceLengthMeters: '' },
     { initialWeightKg: 20, consumedWeightKg: 5 }
-  ]), ['Input roll 2 has leftover film and needs the balance length in meters.']);
+  ]), ['Input roll 2 has leftover film. Enter the meters run from the machine counter. Balance meters are calculated from the roll length.']);
   const tagged = withEnteredBalanceMeters(
     [{ barcodeId: 'RM-9-BAL', parentBarcodeId: 'RM-9', netWeightKg: 15 }],
     [{ barcodeId: 'RM-9', balanceLengthMeters: '640' }]

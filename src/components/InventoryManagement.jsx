@@ -108,6 +108,7 @@ import {
   validateCapturedLines
 } from '../services/grnDocument';
 import { displayItemName, findInventoryItemById, planManualStockSave, planReceiptStockLink, preferMasterItem } from '../services/inventoryIdentity';
+import { canSeeInkCosting, isInkCostItem } from '../utils/inkCostVisibility';
 import { canDeleteInwardQcInspection, canManageInwardGrn, cancelInwardGrn, deleteInwardQcBlockReason, grnChangeBlockReason, isGrnDeleted, receiptKg, rollsForGrn } from '../services/grnLifecycle';
 import { supabase } from '../services/supabaseClient';
 import { fetchPayloadRecords, replacePayloadRecords, describeSaveError, payloadRow } from '../services/businessRecords';
@@ -263,7 +264,7 @@ export function getInwardTimeAgo(grn) {
   return `${diffDays} days ago`;
 }
 
-function MaterialItemsCell({ items = [] }) {
+function MaterialItemsCell({ items = [], showInkCost = true }) {
   const [isExpanded, setIsExpanded] = useState(false);
 
   if (!items || items.length === 0) {
@@ -279,7 +280,7 @@ function MaterialItemsCell({ items = [] }) {
         <div key={idx} style={{ fontSize: '0.82rem', marginBottom: '4px' }}>
           • <strong>{it.itemDesc || it.description || 'Material'}</strong>
           <div style={{ fontSize: '0.72rem', color: '#64748b' }}>
-            PO Qty: <strong>{it.qtyKg || it.qty} kg</strong> @ ₹{it.rate}/kg
+            PO Qty: <strong>{it.qtyKg || it.qty} kg</strong>{showInkCost || !isInkCostItem(it) ? ` @ ₹${it.rate}/kg` : ''}
           </div>
         </div>
       ))}
@@ -1591,6 +1592,7 @@ export default function InventoryManagement({
         if (!seenBatchKeys.has(batchKey)) {
           seenBatchKeys.add(batchKey);
           const rateVal = Number(r.purchaseRatePerKg || selectedInvItem.unitPrice || 0);
+          const rateBit = concealInkMoney(selectedInvItem) ? '' : ` • Rate: ₹${rateVal}/${r.unit || 'Kg'}`;
           batches.push({
             id: batchKey,
             batchNo: r.batchNo || r.vendorRollNo || r.barcodeId,
@@ -1601,7 +1603,7 @@ export default function InventoryManagement({
             unit: r.unit || selectedInvItem.unit || 'Kg',
             date: r.inwardDatetime || r.date || '',
             barcode: r.barcodeId || r.batchNo,
-            label: `Roll ${r.barcodeId} • Batch: ${r.batchNo || r.vendorRollNo || 'N/A'} • Avail: ${rollOnHandKg(r)} ${r.unit || 'Kg'} • Rate: ₹${rateVal}/${r.unit || 'Kg'}`
+            label: `Roll ${r.barcodeId} • Batch: ${r.batchNo || r.vendorRollNo || 'N/A'} • Avail: ${rollOnHandKg(r)} ${r.unit || 'Kg'}${rateBit}`
           });
         }
       }
@@ -1614,6 +1616,7 @@ export default function InventoryManagement({
       if (!seenBatchKeys.has(batchKey)) {
         seenBatchKeys.add(batchKey);
         const rateVal = Number(g.purchaseRatePerKg || g.unitPrice || g.purchaseRate || selectedInvItem.unitPrice || 0);
+        const rateBit = concealInkMoney(selectedInvItem) ? '' : ` • Rate: ₹${rateVal}/${g.unit || 'Kg'}`;
         const matchingRolls = (inventoryRolls || []).filter(r => 
           (r.grnNo && g.grnNo && r.grnNo === g.grnNo) ||
           (r.grn_no && g.grnNo && r.grn_no === g.grnNo)
@@ -1642,7 +1645,7 @@ export default function InventoryManagement({
           unit: g.unit || selectedInvItem.unit || 'Kg',
           date: g.receivedDate || '',
           barcode: gBarcode,
-          label: `GRN #${g.grnNo} • Barcode: ${gBarcode} • Batch: ${g.batchNo || 'Main Lot'} • Supplier: ${g.vendorName || 'Vendor'} • Inward Qty: ${g.netWeightKg || 0} ${g.unit || 'Kg'} • Rate: ₹${rateVal}/${g.unit || 'Kg'}`
+          label: `GRN #${g.grnNo} • Barcode: ${gBarcode} • Batch: ${g.batchNo || 'Main Lot'} • Supplier: ${g.vendorName || 'Vendor'} • Inward Qty: ${g.netWeightKg || 0} ${g.unit || 'Kg'}${rateBit}`
         });
       }
     });
@@ -1651,6 +1654,7 @@ export default function InventoryManagement({
     const masterBatchKey = `OPENING_${selectedInvItem.id}`;
     if (!seenBatchKeys.has(masterBatchKey)) {
       const masterRate = Number(selectedInvItem.unitPrice || selectedInvItem.purchaseRatePerKg || 0);
+      const rateBit = concealInkMoney(selectedInvItem) ? '' : ` • Rate: ₹${masterRate}/${selectedInvItem.unit || 'Kg'}`;
       batches.push({
         id: masterBatchKey,
         batchNo: selectedInvItem.lastBatch || `LOT-${selectedInvItem.itemCode || selectedInvItem.id}`,
@@ -1661,7 +1665,7 @@ export default function InventoryManagement({
         unit: selectedInvItem.unit || 'Kg',
         date: selectedInvItem.lastUpdated || '',
         barcode: selectedInvItem.lastBatch || `BAR-LOT-${selectedInvItem.id}`,
-        label: `Stock Balance: ${selectedInvItem.lastBatch || 'Lot ' + selectedInvItem.id} • Avail: ${selectedInvItem.availableQtyKg || 0} ${selectedInvItem.unit || 'Kg'} • Rate: ₹${masterRate}/${selectedInvItem.unit || 'Kg'}`
+        label: `Stock Balance: ${selectedInvItem.lastBatch || 'Lot ' + selectedInvItem.id} • Avail: ${selectedInvItem.availableQtyKg || 0} ${selectedInvItem.unit || 'Kg'}${rateBit}`
       });
     }
 
@@ -1675,6 +1679,8 @@ export default function InventoryManagement({
 
 
   const isAdmin = !currentUser || anyAssignedRole(currentUser, (_role, lower) => lower === 'admin' || lower === 'superadmin');
+  const showInkCost = canSeeInkCosting(currentUser);
+  const concealInkMoney = (item) => !showInkCost && isInkCostItem(item);
 
   // PO Directory State
   const [selectedPOForPDF, setSelectedPOForPDF] = useState(null);
@@ -4607,7 +4613,7 @@ export default function InventoryManagement({
       const reorder = item.reorderLevelKg !== undefined ? item.reorderLevelKg : (item.reorderLevel || 1000);
       const vendor = item.lastVendor || item.vendor || '';
       const batch = item.lastBatch || '';
-      const cost = item.unitPrice !== undefined ? item.unitPrice : (item.purchaseRatePerKg || 0);
+      const cost = concealInkMoney(item) ? '' : (item.unitPrice !== undefined ? item.unitPrice : (item.purchaseRatePerKg || 0));
       return [item.id || item.itemCode || '', cat, name, sub, micron, width, qty, uom, loc, reorder, vendor, batch, cost];
     });
     const csvContent = `\uFEFF${[headers.join(','), ...rows.map(row => row.map(cell => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(','))].join('\n')}`;
@@ -5194,6 +5200,7 @@ export default function InventoryManagement({
           inventory={inventory}
           inventoryRolls={inventoryRolls}
           inks={inks}
+          showInkCost={showInkCost}
           onClose={() => setSelectedRollForBarcodeModal(null)} 
         />
       )}
@@ -5529,7 +5536,7 @@ export default function InventoryManagement({
                       </td>
 
                       <td>
-                        <MaterialItemsCell items={po.items || []} />
+                        <MaterialItemsCell items={po.items || []} showInkCost={showInkCost} />
                       </td>
 
                       <td>
@@ -5873,7 +5880,7 @@ export default function InventoryManagement({
               <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginLeft: '12px', display: 'flex', alignItems: 'center', gap: '12px' }}>
                 <span>Total Items: <b>{filteredInventory.length} Listed</b></span>
                 <span style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', padding: '4px 10px', borderRadius: '6px', fontWeight: '700', fontSize: '0.82rem' }}>
-                  💰 Total Stock Valuation: ₹ {safeInventory.reduce((sum, i) => sum + ((parseFloat(i.availableQtyKg) || 0) * (parseFloat(i.unitPrice || i.purchaseRatePerKg) || 0)), 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  💰 Total Stock Valuation: ₹ {safeInventory.reduce((sum, i) => sum + (concealInkMoney(i) ? 0 : ((parseFloat(i.availableQtyKg) || 0) * (parseFloat(i.unitPrice || i.purchaseRatePerKg) || 0))), 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </span>
               </div>
             </div>
@@ -6015,10 +6022,10 @@ export default function InventoryManagement({
                         )}
                       </td>
                       <td style={{ fontWeight: '700', color: '#1e293b' }}>
-                        ₹{rate > 0 ? (rate || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '-'} / {unitStr}
+                        {concealInkMoney(item) ? '—' : `₹${rate > 0 ? (rate || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '-'} / ${unitStr}`}
                       </td>
                       <td style={{ fontWeight: '800', color: '#047857' }}>
-                        ₹{itemValuation > 0 ? (itemValuation || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '0.00'}
+                        {concealInkMoney(item) ? '—' : `₹${itemValuation > 0 ? (itemValuation || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '0.00'}`}
                       </td>
                       <td style={{ color: 'var(--text-secondary)' }}>
                         {(effectiveAllocated ?? 0).toLocaleString()} {unitStr}
@@ -7254,8 +7261,12 @@ export default function InventoryManagement({
                     </div>
                     <span style={{ fontSize: '0.78rem', color: '#334155' }}>{view.rollsCount} {view.unitLabel}</span>
                     <span style={{ fontSize: '0.78rem', color: '#334155', fontWeight: '700' }}>{Number(view.net || 0).toFixed(2)} kg</span>
+                    {concealInkMoney({ itemName: view.name, category: view.category, filmType: view.spec }) ? null : (
+                      <>
                     <span style={{ fontSize: '0.78rem', color: '#334155' }}>₹{Number(view.rate || 0).toLocaleString('en-IN')}</span>
                     <span style={{ fontSize: '0.82rem', color: '#0f172a', fontWeight: '800' }}>₹{Number(view.amount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+                      </>
+                    )}
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginLeft: 'auto' }}>
                       <button type="button" className="btn-secondary" style={{ padding: '5px 10px', fontSize: '0.75rem' }} onClick={() => handleSwitchGrnLine(view.id)} aria-label={`Edit item ${index + 1}`}>
                         <Edit3 size={14} /> Edit
@@ -7575,6 +7586,7 @@ export default function InventoryManagement({
                         <input type="number" className="form-control" placeholder="e.g. 1000" value={grnWidthMm} onChange={e => handleWidthChange(e.target.value)} />
                       </div>
 
+                      {!concealInkMoney({ category: grnCategory, itemName: grnItemName, filmType: grnFilmType }) && (
                       <div className="form-group">
                         <label style={{ fontWeight: '600', fontSize: '0.83rem', color: '#334155' }}>
                           Purchase Rate (₹ / Kg) <span style={{ color: '#ef4444' }}>*</span>
@@ -7589,6 +7601,7 @@ export default function InventoryManagement({
                           onChange={e => setGrnPurchaseRate(e.target.value)} 
                         />
                       </div>
+                      )}
                     </>
                   ) : (
                     <>
@@ -7623,6 +7636,7 @@ export default function InventoryManagement({
                         </SearchableSelect>
                       </div>
 
+                      {!concealInkMoney({ category: grnCategory, itemName: grnItemName, filmType: grnItemName }) && (
                       <div className="form-group">
                         <label style={{ fontWeight: '600', fontSize: '0.83rem', color: '#334155' }}>
                           Purchase Rate (₹ / {grnUnit}) <span style={{ color: '#ef4444' }}>*</span>
@@ -7637,6 +7651,7 @@ export default function InventoryManagement({
                           onChange={e => setGrnPurchaseRate(e.target.value)} 
                         />
                       </div>
+                      )}
                     </>
                   )}
                 </div>
@@ -7953,7 +7968,7 @@ export default function InventoryManagement({
                       </strong>
                     </div>
 
-                    {parseFloat(grnPurchaseRate) > 0 && (
+                    {parseFloat(grnPurchaseRate) > 0 && !concealInkMoney({ category: grnCategory, itemName: grnItemName, filmType: grnFilmType }) && (
                       <div style={{ fontSize: '0.82rem', borderLeft: '1px solid #334155', paddingLeft: '14px', color: '#38bdf8' }}>
                         Inward Value: <strong>₹{((grnCalculatedTotals.totalNet || 0) * (parseFloat(grnPurchaseRate) || 0)).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
                       </div>
@@ -8111,15 +8126,19 @@ export default function InventoryManagement({
                       {Array.isArray(p.newGRN.lineItems) && p.newGRN.lineItems.length > 1 && (
                         <div style={{ marginTop: '6px', fontSize: '0.78rem', color: '#334155' }}>
                           {p.newGRN.lineItems.map((line) => (
-                            <div key={line.id}>Item {line.lineNo}: {line.itemName} — {line.netWeightKg} kg @ ₹{line.purchaseRate}</div>
+                            <div key={line.id}>Item {line.lineNo}: {line.itemName} — {line.netWeightKg} kg{concealInkMoney({ ...line, itemName: line.itemName, category: line.category || p.newGRN.category }) ? '' : ` @ ₹${line.purchaseRate}`}</div>
                           ))}
                         </div>
                       )}
                     </div>
                     <div><span style={{ color: '#64748b', fontSize: '0.78rem', display: 'block' }}>Individual Units / Barcodes</span><strong style={{ color: '#059669', fontWeight: '800' }}>{p.unitCount} Unit(s) (Separate Barcodes)</strong></div>
                     <div><span style={{ color: '#64748b', fontSize: '0.78rem', display: 'block' }}>Total Inward Net Qty</span><strong style={{ color: '#0f172a', fontWeight: '800' }}>{(p.totalNetQty ?? 0).toLocaleString()} {p.newGRN.unit || 'Kg'}</strong></div>
+                    {!concealInkMoney({ category: p.newGRN.category, itemName: p.itemName, filmType: p.newGRN.filmType }) && (
+                      <>
                     <div><span style={{ color: '#64748b', fontSize: '0.78rem', display: 'block' }}>Purchase Rate</span><strong style={{ color: '#0f172a', fontWeight: '700' }}>₹{p.rateVal} / {p.newGRN.unit || 'Kg'}</strong></div>
                     <div><span style={{ color: '#64748b', fontSize: '0.78rem', display: 'block' }}>Total Purchase Valuation</span><strong style={{ color: '#2563eb', fontWeight: '800' }}>₹{(p.totalAmountVal ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></div>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -9035,7 +9054,7 @@ export default function InventoryManagement({
                     return filmType.includes(s) || itemName.includes(s) || id.includes(s) || loc.includes(s);
                   }).map(i => (
                     <option key={i.id} value={i.id}>
-                      {i.id} - {i.itemName || `${i.filmType} ${i.micron}µ`} | Avail: {i.availableQtyKg} {i.unit || 'Kg'} | Rate: ₹{i.unitPrice || 0}
+                      {i.id} - {i.itemName || `${i.filmType} ${i.micron}µ`} | Avail: {i.availableQtyKg} {i.unit || 'Kg'}{concealInkMoney(i) ? '' : ` | Rate: ₹${i.unitPrice || 0}`}
                     </option>
                   ))}
                 </SearchableSelect>
@@ -9614,6 +9633,7 @@ export default function InventoryManagement({
                     />
                   </div>
 
+                  {!concealInkMoney({ category: editCategory, itemName: editItemName }) && (
                   <div className="form-group">
                     <label style={{ fontWeight: '700', color: '#047857' }}>Purchase Rate (₹ / {editUnit}) *</label>
                     <input 
@@ -9625,6 +9645,7 @@ export default function InventoryManagement({
                       onChange={e => setEditUnitPrice(e.target.value)}
                     />
                   </div>
+                  )}
 
                   <div className="form-group">
                     <label>Low Stock Warning ({editUnit})</label>
@@ -10585,9 +10606,11 @@ export default function InventoryManagement({
                   <div data-testid="ledger-net-usable" style={{ fontSize: '1.25rem', fontWeight: '800', color: '#0f172a', marginTop: '4px' }}>
                     {(netAvailableBalance ?? 0).toLocaleString()} {unitStr}
                   </div>
+                  {!concealInkMoney(item) && (
                   <div style={{ fontSize: '0.75rem', color: '#2563eb', fontWeight: '600' }}>
                     Avg Rate: ₹ {avgPurchaseRate.toFixed(2)}/{unitStr}
                   </div>
+                  )}
                   {totalReservedOrdersQty > 0 && (
                     <div data-testid="ledger-reserved-for-orders" style={{ fontSize: '0.72rem', color: '#166534', fontWeight: '700', marginTop: '4px', background: '#dcfce7', padding: '2px 6px', borderRadius: '4px', border: '1px solid #86efac' }}>
                       🔒 {(totalReservedOrdersQty ?? 0).toLocaleString()} {unitStr} Reserved for Active Orders
@@ -11055,8 +11078,12 @@ export default function InventoryManagement({
 
                             {/* Rate & Total Value */}
                             <td>
+                              {concealInkMoney(item) ? '—' : (
+                                <>
                               <div style={{ fontWeight: '700', color: tx.isPendingQC ? '#b45309' : '#047857' }}>₹ {((tx.totalValue ?? 0)).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
                               <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>₹ {((tx.ratePerKg ?? 0)).toFixed(2)}/{unitStr}</div>
+                                </>
+                              )}
                             </td>
                           </tr>
                         );

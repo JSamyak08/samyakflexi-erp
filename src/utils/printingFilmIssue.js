@@ -1,5 +1,7 @@
 /** Printing and lamination film issues for the raw-material stock ledger. */
 
+import { inputRollMeterError } from './printRunMeters.js';
+
 export const PRINTING_FILM_SOURCE = 'printing-input-roll';
 export const LAMINATION_FILM_SOURCE = 'lamination-substrate';
 
@@ -440,15 +442,8 @@ export function validateInputFilmRolls(inputRolls = [], inventoryRolls = [], opt
       return;
     }
 
-    const initW = result.initWeight;
-    const consW = result.consumedWeight;
-    const balW = (initW > consW) ? initW - consW : 0;
-    if (balW > 0.05) {
-      const balMeters = finite(roll?.balanceLengthMeters);
-      if (balMeters === null || balMeters <= 0) {
-        errors.push(`Roll #${num} (${barcode}): Unused balance is ${balW.toFixed(2)} kg. Balance length (meters) is required for the balance roll tag.`);
-      }
-    }
+    const meterError = inputRollMeterError(roll, idx);
+    if (meterError) errors.push(meterError);
   });
 
   return errors;

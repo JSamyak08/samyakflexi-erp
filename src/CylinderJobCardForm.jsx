@@ -16,6 +16,7 @@ import SearchableSelect from './components/SearchableSelect';
 import { applySavedJobCardSpec, buildCylinderJobCardDraft, findMatchingJobMaster, parseStructureToLayers } from './utils/cylinderJobCardDraft';
 import { planCylinderJobCardRecords } from './utils/cylinderJobCardSave';
 import { DEFAULT_CYLINDER_RATE_PER_SQ_CM, storedEngravingRate } from './utils/cylinderCost';
+import { canSeeInkCosting } from './utils/inkCostVisibility';
 import { rawRoleNames, userHasAnyRole } from './assignedRoles';
 import { formatPlantDate } from './utils/dbDates';
 import { PDF_DOCUMENT_TITLES, pdfFileBase, printFrameWithPdfName, printWithPdfName } from './utils/pdfFileName';
@@ -1010,6 +1011,7 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
             inks={inks}
             solventPricePerKg={getMaterialCostSettings()?.solventPricePerKg || 150}
             fallbackInkRate={getMaterialCostSettings()?.liquidInkPrice || 1500}
+            showInkCost={canSeeInkCosting(currentUser)}
             onSave={(updatedStations) => {
               setStationWiseInks(updatedStations);
               setFormData(prev => ({ ...prev, numberOfCylinders: `${updatedStations.length}` }));

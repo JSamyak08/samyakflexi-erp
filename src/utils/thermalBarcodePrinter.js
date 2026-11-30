@@ -2,6 +2,7 @@ import QRCode from 'qrcode';
 import { codeKey, codeStartsWith, textFrom } from './barcodeCode.js';
 import { balanceOriginView, inheritBalanceDetails } from './balanceRollDetails.js';
 import { generateSyncQrSvg } from './qrCodeSvg.js';
+import { isInkCostItem } from './inkCostVisibility.js';
 import { rollsEligibleForBarcodeLabel } from './scrapIdentity.js';
 import { barcodeSheetFileBase, printFrameWithPdfName, printWithPdfName } from './pdfFileName.js';
 import { isFinishedGoodsStock } from './finishedGoods.js';
@@ -453,14 +454,15 @@ function balanceOriginHtml(view, displayDateFormatter) {
   return lines.join('\n');
 }
 
-export function generateSingleStickerHtml(r, company = {}, { inventory = [], inks = [], dateStr = '', inventoryRolls = [] } = {}) {
+export function generateSingleStickerHtml(r, company = {}, { inventory = [], inks = [], dateStr = '', inventoryRolls = [], showInkCost = true } = {}) {
   r = inheritBalanceDetails(r, { rolls: inventoryRolls, inventory });
   const catInfo = getStickerCategoryInfo(r);
   const { isSFG, isFG, isFilmItem, isQCHold, isBalance, displayUnit, displayQty, tagLabel, barcodeCode, grossKg, showLength, lengthLabel } = catInfo;
   const origin = balanceOriginView(r);
   const titleName = (origin && origin.itemName) || r.itemName || r.jobName || '-';
 
-  const rateVal = resolveItemPurchaseRate(r, inventory, inks);
+  const hideInkRate = showInkCost === false && isInkCostItem(r);
+  const rateVal = hideInkRate ? 0 : resolveItemPurchaseRate(r, inventory, inks);
   const vendorStr = r.vendorName || r.supplier || r.partyName || '-';
   const batchStr = r.batchNo || r.heatNo || r.batch || '-';
   const barcodeCodeStr = barcodeCode || stickerBarcode(r);
@@ -552,7 +554,7 @@ export function generateSingleStickerHtml(r, company = {}, { inventory = [], ink
             </div>
             <div class="meta-row">
               <span>Batch / Heat #: <strong>${escapeHtml(batchStr)}</strong></span>
-              <span style="color: #047857; font-weight: 700;">Rate: <strong>${rateVal > 0 ? `₹${rateVal} / ${escapeHtml(displayUnit)}` : '₹-'}</strong></span>
+              ${hideInkRate ? '' : `<span style="color: #047857; font-weight: 700;">Rate: <strong>${rateVal > 0 ? `₹${rateVal} / ${escapeHtml(displayUnit)}` : '₹-'}</strong></span>`}
             </div>
           `}
           ${originHtml}
@@ -584,9 +586,9 @@ export function thermalLabelFileBase(rolls, when = new Date()) {
 /**
  * Generates the full HTML document for isolated thermal label printing
  */
-export function generateThermalLabelsHtml(rollList = [], company = {}, { inventory = [], inks = [], inventoryRolls = [], documentTitle } = {}) {
+export function generateThermalLabelsHtml(rollList = [], company = {}, { inventory = [], inks = [], inventoryRolls = [], documentTitle, showInkCost = true } = {}) {
   const eligible = rollsEligibleForBarcodeLabel(rollList);
-  const stickersHtml = eligible.map(r => generateSingleStickerHtml(r, company, { inventory, inks, inventoryRolls })).join('\n');
+  const stickersHtml = eligible.map(r => generateSingleStickerHtml(r, company, { inventory, inks, inventoryRolls, showInkCost })).join('\n');
   const title = documentTitle || thermalLabelFileBase(eligible);
 
   return `<!DOCTYPE html>
@@ -976,12 +978,12 @@ export function generateThermalLabelsHtml(rollList = [], company = {}, { invento
  * Completely isolates the thermal print layout from parent DOM, global stylesheets,
  * modals, and tables, ensuring zero text overlapping, crisp QR codes, and exact 4x4 inch bounds.
  */
-export function printThermalBarcodeLabels({ rolls = [], company = {}, inventory = [], inks = [], inventoryRolls = [], onComplete } = {}) {
+export function printThermalBarcodeLabels({ rolls = [], company = {}, inventory = [], inks = [], inventoryRolls = [], showInkCost = true, onComplete } = {}) {
   const rollList = rollsEligibleForBarcodeLabel(rolls);
   if (rollList.length === 0) return;
 
   const fileBase = thermalLabelFileBase(rollList);
-  const html = generateThermalLabelsHtml(rollList, company, { inventory, inks, inventoryRolls, documentTitle: fileBase });
+  const html = generateThermalLabelsHtml(rollList, company, { inventory, inks, inventoryRolls, documentTitle: fileBase, showInkCost });
 
   if (typeof document === 'undefined') return;
 

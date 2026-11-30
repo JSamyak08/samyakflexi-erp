@@ -47,6 +47,7 @@ import { FILM_DENSITIES, isLDFilm, getFilmSlitWidth, isMetalloceneEligibleFilm, 
 import CylinderJobCardForm from '../CylinderJobCardForm';
 import StationWiseInksManager from './StationWiseInksManager';
 import { getMaterialCostSettings } from '../services/settingsService';
+import { canSeeInkCosting } from '../utils/inkCostVisibility';
 import { saveJobMasterToSupabase, saveCylinderToSupabase } from '../services/supabaseDataService';
 import { showSuccessScreen, showErrorScreen } from '../context/SuccessModalContext';
 import { openArtworkViewer } from '../services/supabaseStorageService';
@@ -1913,6 +1914,7 @@ export default function JobMasterDirectory({
                     inks={inks}
                     solventPricePerKg={getMaterialCostSettings()?.solventPricePerKg || 150}
                     fallbackInkRate={getMaterialCostSettings()?.liquidInkPrice || 1500}
+                    showInkCost={canSeeInkCosting(currentUser)}
                     onSave={(updatedStations) => {
                       setStationWiseInks(updatedStations);
                       setColorsCount(updatedStations.length);
@@ -2735,6 +2737,7 @@ export default function JobMasterDirectory({
             inks={inks}
             solventPricePerKg={getMaterialCostSettings()?.solventPricePerKg || 150}
             fallbackInkRate={getMaterialCostSettings()?.liquidInkPrice || 1500}
+            showInkCost={canSeeInkCosting(currentUser)}
             onSave={async (updatedStations) => {
               const colorNames = (updatedStations || [])
                 .map(s => String(s.shade || s.shadeName || '').trim())
