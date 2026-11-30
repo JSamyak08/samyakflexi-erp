@@ -35,7 +35,7 @@ export function ExtraPrintTargetFigure({ plan, testId = 'extra-print-target' }) 
   );
 }
 
-export function ExtraPrintShortfallNote({ shortfall, testId = 'extra-print-shortfall' }) {
+export function ExtraPrintShortfallNote({ shortfall, testId = 'extra-print-shortfall', style }) {
   if (!shortfall?.below) return null;
   return (
     <div
@@ -47,7 +47,8 @@ export function ExtraPrintShortfallNote({ shortfall, testId = 'extra-print-short
         border: '1px solid #fcd34d',
         borderRadius: '8px',
         padding: '10px 12px',
-        color: '#92400e'
+        color: '#92400e',
+        ...style
       }}
     >
       <div style={{ fontSize: '0.82rem', fontWeight: 800 }}>

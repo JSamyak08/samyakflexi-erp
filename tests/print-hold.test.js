@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { applyPrintRunResult } from '../src/utils/printRun.js';
 import {
   PRINT_HOLD_REASONS,
@@ -141,4 +142,25 @@ test('hold and restart follow the role list and combined roles', () => {
     role: 'Sales Manager',
     roles: ['Sales Manager', 'Printing Operator']
   }, matrix), true);
+});
+
+test('scheduler queue card keeps shortfall warning inside specifications column so action buttons stay in column 4', () => {
+  const scheduler = fs.readFileSync(
+    new URL('../src/components/ProductionScheduler.jsx', import.meta.url),
+    'utf8'
+  );
+  // ExtraPrintShortfallNote must be grouped with the specs grid inside a wrapper div,
+  // not as an uncontained sibling in the 4-column scheduler-queue-card grid.
+  const specsSection = scheduler.match(/scheduler-specs-grid[\s\S]*?ExtraPrintShortfallNote[\s\S]*?Machine Assignment/);
+  assert.ok(specsSection, 'Specs grid and ExtraPrintShortfallNote must appear before Machine Assignment');
+  assert.match(
+    scheduler,
+    /<ExtraPrintShortfallNote\s+shortfall=\{order\.extraPrintShortfall\}[^>]*\/>\s*<\/div>\s*\{\/\*\s*Machine Assignment/,
+    'ExtraPrintShortfallNote must be closed inside the specifications container before the Machine Assignment column'
+  );
+  assert.match(
+    scheduler,
+    /const selected = activeMachineSelection\[order\.id\];/,
+    'openRestartModal should consider activeMachineSelection for preselecting restart machine'
+  );
 });

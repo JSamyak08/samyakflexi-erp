@@ -1402,7 +1402,8 @@ export default function ProductionScheduler({
   };
 
   const openRestartModal = (order) => {
-    const same = order.machineId || rotogravureMachines[0]?.id || '';
+    const selected = activeMachineSelection[order.id];
+    const same = selected || order.machineId || rotogravureMachines[0]?.id || '';
     const sameFree = !findActivePrintConflict(orders, { orderId: order.id, machineId: same });
     const fallback = rotogravureMachines.find((machine) => !findActivePrintConflict(orders, { orderId: order.id, machineId: machine.id }));
     setRestartTargetOrder(order);
@@ -2412,44 +2413,46 @@ export default function ProductionScheduler({
                       </div>
                     </div>
 
-                    {/* Technical Specifications Grid */}
-                    <div className="scheduler-specs-grid" style={{ background: '#f8fafc', padding: '10px 14px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
-                      <div>
-                        <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase', display: 'block' }}>Printing Width</span>
-                        <strong style={{ fontSize: '0.92rem', color: '#0f172a' }}>{order.widthMm} mm</strong>
-                      </div>
+                    {/* Technical Specifications Grid & Shortfall */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0, width: '100%' }}>
+                      <div className="scheduler-specs-grid" style={{ background: '#f8fafc', padding: '10px 14px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                        <div>
+                          <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase', display: 'block' }}>Printing Width</span>
+                          <strong style={{ fontSize: '0.92rem', color: '#0f172a' }}>{order.widthMm} mm</strong>
+                        </div>
 
-                      <div>
-                        <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase', display: 'block' }}>Order Qty</span>
-                        <strong style={{ fontSize: '0.92rem', color: '#0f172a' }}>{order.printQtyKg} kg</strong>
-                        {order.printLayerNetKg > 0 && (
-                          <span style={{ fontSize: '0.68rem', color: '#64748b', display: 'block' }}>({order.printLayerNetKg} kg film)</span>
-                        )}
-                      </div>
+                        <div>
+                          <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase', display: 'block' }}>Order Qty</span>
+                          <strong style={{ fontSize: '0.92rem', color: '#0f172a' }}>{order.printQtyKg} kg</strong>
+                          {order.printLayerNetKg > 0 && (
+                            <span style={{ fontSize: '0.68rem', color: '#64748b', display: 'block' }}>({order.printLayerNetKg} kg film)</span>
+                          )}
+                        </div>
 
-                      <div>
-                        <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase', display: 'block' }}>Planned print</span>
-                        <strong data-testid="planned-print-kg" style={{ fontSize: '0.92rem', color: '#0f172a' }}>{order.extraPrint?.hasPrintLine ? order.plannedPrintKg : order.printQtyKg} kg</strong>
-                        <span data-testid="planned-print-m" style={{ fontSize: '0.68rem', color: '#0369a1', fontWeight: '700', display: 'block' }}>
-                          {(order.extraPrint?.hasPrintLine ? order.plannedPrintMeters : order.targetMeters || 0).toLocaleString()} m
-                          {order.extraPrint?.hasPrintLine && <> <ExtraPrintIncludedNote percent={order.extraPrint.percent} /></>}
-                        </span>
-                      </div>
+                        <div>
+                          <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase', display: 'block' }}>Planned print</span>
+                          <strong data-testid="planned-print-kg" style={{ fontSize: '0.92rem', color: '#0f172a' }}>{order.extraPrint?.hasPrintLine ? order.plannedPrintKg : order.printQtyKg} kg</strong>
+                          <span data-testid="planned-print-m" style={{ fontSize: '0.68rem', color: '#0369a1', fontWeight: '700', display: 'block' }}>
+                            {(order.extraPrint?.hasPrintLine ? order.plannedPrintMeters : order.targetMeters || 0).toLocaleString()} m
+                            {order.extraPrint?.hasPrintLine && <> <ExtraPrintIncludedNote percent={order.extraPrint.percent} /></>}
+                          </span>
+                        </div>
 
-                      <div>
-                        <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase', display: 'block' }}>Target Print Length</span>
-                        <strong style={{ fontSize: '0.92rem', color: '#0284c7' }}>{(order.extraPrint?.hasPrintLine && order.plannedPrintMeters != null ? order.plannedPrintMeters : (order.targetMeters || 0)).toLocaleString()} m</strong>
-                        <span style={{ fontSize: '0.68rem', color: '#0369a1', fontWeight: '700', display: 'block' }}>
-                          {order.printLayerGsm} GSM ({order.printFilmType} {order.micron}µ)
-                        </span>
-                      </div>
+                        <div>
+                          <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase', display: 'block' }}>Target Print Length</span>
+                          <strong style={{ fontSize: '0.92rem', color: '#0284c7' }}>{(order.extraPrint?.hasPrintLine && order.plannedPrintMeters != null ? order.plannedPrintMeters : (order.targetMeters || 0)).toLocaleString()} m</strong>
+                          <span style={{ fontSize: '0.68rem', color: '#0369a1', fontWeight: '700', display: 'block' }}>
+                            {order.printLayerGsm} GSM ({order.printFilmType} {order.micron}µ)
+                          </span>
+                        </div>
 
-                      <div>
-                        <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase', display: 'block' }}>Colors</span>
-                        <strong style={{ fontSize: '0.92rem', color: '#0f172a' }}>{order.colorsCount} Col</strong>
+                        <div>
+                          <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase', display: 'block' }}>Colors</span>
+                          <strong style={{ fontSize: '0.92rem', color: '#0f172a' }}>{order.colorsCount} Col</strong>
+                        </div>
                       </div>
+                      <ExtraPrintShortfallNote shortfall={order.extraPrintShortfall} style={{ marginTop: 0 }} />
                     </div>
-                    <ExtraPrintShortfallNote shortfall={order.extraPrintShortfall} />
 
                     {/* Machine Assignment & Execution Action Buttons */}
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'flex-end' }}>
