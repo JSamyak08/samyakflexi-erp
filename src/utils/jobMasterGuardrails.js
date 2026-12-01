@@ -136,6 +136,9 @@ export function measureColumnsForSave(record = {}) {
   MEASURE_COLUMN_FIELDS.forEach(([column, field]) => {
     columns[column] = finiteNumber(record[field]);
   });
+  if (columns.qty_pouching_pcs === null) {
+    columns.qty_pouching_pcs = finiteNumber(record.pouchCount);
+  }
   const printing = finiteNumber(record.qtyPrinting);
   columns.qty_printing = printing !== null ? printing : finiteNumber(record.qtyFirstPassL1);
   return columns;

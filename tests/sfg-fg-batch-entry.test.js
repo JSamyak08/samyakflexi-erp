@@ -70,6 +70,7 @@ function base(overrides = {}) {
     inkItemId: 'ITEM-INK',
     plainSettingKg: 0,
     printingWastageKg: 1.2,
+    printingWasteMeters: 60,
     inventory: [inkItem, adhesiveItem, { id: 'ITEM-FILM', itemCode: 'PET-10-910', itemName: 'PET 10', category: 'Film Substrates' }],
     inventoryRolls: [filmRoll, substrateRoll],
     sfgGoods: [],
@@ -274,7 +275,8 @@ test('lamination reduces the parent lot once, keeps the retry from stacking, and
     adhesiveItemId: 'ITEM-ADH',
     stageMeters: 5000,
     laminationPlainWastageKg: 0.5,
-    laminateWastageKg: 0
+    laminateWastageKg: 0,
+    laminationWasteMeters: 30
   });
   const plan = buildSfgFgBatchPlan(entry);
   assert.equal(plan.ok, true, plan.errors?.join('\n'));
@@ -362,7 +364,8 @@ test('pass 2 adhesive GSM is stored on its own field and the ledger line is pass
     adhesiveItemId: 'ITEM-ADH',
     stageMeters: 1800,
     laminationPlainWastageKg: 0,
-    laminateWastageKg: 0.2
+    laminateWastageKg: 0.2,
+    laminationWasteMeters: 10
   }));
   assert.equal(plan.ok, true, plan.errors?.join('\n'));
   assert.equal(plan.productionRecord.qtySecondPassL2, 30);
@@ -732,7 +735,7 @@ test('Slitted Rolls are an FG opening-balance type and are eligible for dispatch
   const plan = buildSfgFgBatchPlan(openingEntry({
     mode: 'FG',
     stageType: SLITTED_FG_TYPE,
-    outputRolls: [{ barcodeId: 'FG-SLT-CYL-R01', grossWeightKg: 22, tareWeightKg: 0, netWeightKg: 22 }]
+    outputRolls: [{ barcodeId: 'FG-SLT-CYL-R01', grossWeightKg: 22, tareWeightKg: 0, netWeightKg: 22, lengthMeters: 900 }]
   }));
   assert.equal(plan.ok, true, plan.errors?.join('\n'));
   assert.match(plan.outputBatch.sfgBatchCode, /^FG-/);

@@ -69,7 +69,13 @@ const PROCESS_MEASURE_FIELDS = [
   'laminationMetersL2',
   'slittingMeters',
   'pouchingMeters',
-  'actualAdhesiveGsmL2'
+  'printingWasteMeters',
+  'laminationWasteMetersL1',
+  'laminationWasteMetersL2',
+  'slittingWasteMeters',
+  'pouchingWasteMeters',
+  'actualAdhesiveGsmL2',
+  'meters_variance'
 ];
 
 export function processKindForType(stageType) {
@@ -720,7 +726,10 @@ function buildRecord(entry, batch, outputs, printedLot) {
     record.qtyFirstPassL1 = lotNet;
     record.printedOutputKg = lotNet;
     record.actualMetersPrinted = kg(entry.actualMeters);
-    record.printingWasteMeters = kg(entry.printingWasteMeters ?? entry.wasteMeters);
+    const nextPrintWaste = kg(entry.printingWasteMeters ?? entry.wasteMeters);
+    if (nextPrintWaste !== null || prior?.wasteMeters != null || existing?.printingWasteMeters != null) {
+      record.printingWasteMeters = replaceContribution(existing?.printingWasteMeters, prior?.wasteMeters, nextPrintWaste);
+    }
     record.actualInkGsm = kg(entry.inkGsm);
     record.inkGsmInSpeed = kg(entry.inkGsm);
     record.printingPlainSettingWastageKg = replaceContribution(existing?.printingPlainSettingWastageKg, prior?.plainSettingKg, entry.plainSettingKg);
@@ -736,7 +745,10 @@ function buildRecord(entry, batch, outputs, printedLot) {
     record.adhesiveConsumedL1Kg = replaceContribution(existing?.adhesiveConsumedL1Kg, prior?.adhesiveKg, entry.adhesiveKg);
     record.actualAdhesiveGsm = kg(entry.adhesiveGsm);
     record.laminationMetersL1 = replaceContribution(existing?.laminationMetersL1, prior?.meters, entry.stageMeters);
-    record.laminationWasteMetersL1 = kg(entry.laminationWasteMeters ?? entry.wasteMeters);
+    const nextLam1Waste = kg(entry.laminationWasteMeters ?? entry.wasteMeters);
+    if (nextLam1Waste !== null || prior?.wasteMeters != null || existing?.laminationWasteMetersL1 != null) {
+      record.laminationWasteMetersL1 = replaceContribution(existing?.laminationWasteMetersL1, prior?.wasteMeters, nextLam1Waste);
+    }
     record.laminationPlainSubstrateWastageKg = replaceContribution(existing?.laminationPlainSubstrateWastageKg, prior?.laminationPlainWastageKg, entry.laminationPlainWastageKg);
     record.laminateWastageKg = replaceContribution(existing?.laminateWastageKg, prior?.laminateWastageKg, entry.laminateWastageKg);
   }
@@ -745,7 +757,10 @@ function buildRecord(entry, batch, outputs, printedLot) {
     record.adhesiveConsumedL2Kg = replaceContribution(existing?.adhesiveConsumedL2Kg, prior?.adhesiveKg, entry.adhesiveKg);
     record.actualAdhesiveGsmL2 = kg(entry.adhesiveGsm);
     record.laminationMetersL2 = replaceContribution(existing?.laminationMetersL2, prior?.meters, entry.stageMeters);
-    record.laminationWasteMetersL2 = kg(entry.laminationWasteMeters ?? entry.wasteMeters);
+    const nextLam2Waste = kg(entry.laminationWasteMeters ?? entry.wasteMeters);
+    if (nextLam2Waste !== null || prior?.wasteMeters != null || existing?.laminationWasteMetersL2 != null) {
+      record.laminationWasteMetersL2 = replaceContribution(existing?.laminationWasteMetersL2, prior?.wasteMeters, nextLam2Waste);
+    }
     record.laminationPlainSubstrateWastageL2Kg = replaceContribution(existing?.laminationPlainSubstrateWastageL2Kg, prior?.laminationPlainWastageKg, entry.laminationPlainWastageKg);
     record.laminateWastageKg = replaceContribution(existing?.laminateWastageKg, prior?.laminateWastageKg, entry.laminateWastageKg);
   }
@@ -788,7 +803,8 @@ function buildRecord(entry, batch, outputs, printedLot) {
       kg: filmConsumed,
       widthMm: entry.widthMm,
       micron: entry.micron,
-      density: entry.filmDensity || 1.4
+      density: entry.filmDensity || (!entry.filmType ? 1.4 : undefined),
+      filmType: entry.filmType
     });
     if (expected !== null && expected > 0) {
       varianceCheck = checkMetersVariance({
@@ -1251,6 +1267,9 @@ export function buildSfgFgBatchPlan(entry = {}) {
     netKg: net,
     grossKg: gross,
     meters: process === 'printing' ? (kg(entry.actualMeters) || 0) : (kg(entry.stageMeters) || 0),
+    wasteMeters: process === 'printing'
+      ? kg(entry.printingWasteMeters ?? entry.wasteMeters)
+      : kg(entry.laminationWasteMeters ?? entry.wasteMeters),
     plainSettingKg: kg(entry.plainSettingKg) || 0,
     printingWastageKg: kg(entry.printingWastageKg) || 0,
     laminationPlainWastageKg: kg(entry.laminationPlainWastageKg) || 0,

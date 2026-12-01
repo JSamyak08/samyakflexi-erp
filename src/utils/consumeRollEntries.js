@@ -36,7 +36,7 @@ export function buildLegacySubstrateInfo(barcode, filmType, initialKg, consumedK
 
 export function buildLegacyOutputRoll(fields) {
   const outputType = fields.outputType;
-  return {
+  const roll = {
     barcode: fields.barcode || legacyOutputBarcode(outputType, fields.orderId, fields.nowMs),
     outputType,
     grossWeightKg: fields.grossWeightKg,
@@ -47,6 +47,11 @@ export function buildLegacyOutputRoll(fields) {
     pouchCount: fields.pouchCount,
     timestamp: fields.timestamp
   };
+  const lengthMeters = recordedPositive(fields.lengthMeters);
+  if (lengthMeters !== null) {
+    roll.lengthMeters = lengthMeters;
+  }
+  return roll;
 }
 
 export function outputEntryNet(gross, tare) {
@@ -237,11 +242,12 @@ export function buildChildOutputRoll({
   storageBay,
   stage,
   pouchCount,
+  lengthMeters,
   timestamp,
   parentSfgBatchCode
 }) {
   const netWeightKg = parseFloat(Math.max(0, (Number(grossWeightKg) || 0) - (Number(tareWeightKg) || 0)).toFixed(2));
-  return {
+  const roll = {
     barcode,
     outputType,
     grossWeightKg,
@@ -254,6 +260,19 @@ export function buildChildOutputRoll({
     parentSfgBatchCode,
     parentBarcode: parentSfgBatchCode
   };
+  const parsedMeters = recordedPositive(lengthMeters);
+  if (parsedMeters !== null) {
+    roll.lengthMeters = parsedMeters;
+  }
+  return roll;
+}
+
+export function consumptionOutputPouchCount(log) {
+  if (Array.isArray(log?.outputRolls) && log.outputRolls.length > 0) {
+    const sum = log.outputRolls.reduce((acc, roll) => acc + (Math.round(Number(roll?.pouchCount) || 0)), 0);
+    return sum > 0 ? sum : Math.round(Number(log?.pouchCount) || 0);
+  }
+  return Math.round(Number(log?.pouchCount) || Number(log?.outputRoll?.pouchCount) || 0);
 }
 
 export function substrate2RollsFromLog(log) {
