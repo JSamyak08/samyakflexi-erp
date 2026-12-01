@@ -20,6 +20,16 @@ export function buildChildStockRecords({ parentItem, logEntry, outputRolls, nowI
   const slitMeters = proc === 'Slitting & Rewinding'
     ? (parentMetersForConsume(parentItem, [], { consumedKg: logEntry?.consumedKg, fallbackStageMeters: logEntry?.stageMeters }) || 0)
     : 0;
+  const parsedStageMeters = logEntry?.stageMeters === '' || logEntry?.stageMeters === null || logEntry?.stageMeters === undefined
+    ? null
+    : Number(logEntry.stageMeters);
+  const parsedWasteMeters = logEntry?.wasteMeters === '' || logEntry?.wasteMeters === null || logEntry?.wasteMeters === undefined
+    ? null
+    : Number(logEntry.wasteMeters);
+  const stageMetersVal = Number.isFinite(parsedStageMeters) ? parsedStageMeters : null;
+  const wasteMetersVal = Number.isFinite(parsedWasteMeters) ? parsedWasteMeters : null;
+  const isOpeningBalance = logEntry?.isOpeningBalance === true || parentItem?.isOpeningBalance === true;
+
   return (outputRolls || []).map((outRoll) => {
     const isFG = childIsFg(outRoll, logEntry);
     const barcode = outRoll.barcode;
@@ -110,7 +120,14 @@ export function buildChildStockRecords({ parentItem, logEntry, outputRolls, nowI
       itemName: `${parentItem?.jobName || 'Untitled Job'} child roll`
     };
 
-    return { sfg, roll };
+    return {
+      sfg,
+      roll,
+      targetProcess: proc,
+      stageMeters: stageMetersVal,
+      wasteMeters: wasteMetersVal,
+      isOpeningBalance
+    };
   });
 }
 
