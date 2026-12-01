@@ -2641,9 +2641,12 @@ export default function App() {
 
   const handleSaveProductionRecord = async (newRecord) => {
     requireDatabaseConnection('save production record');
-    await saveProductionRecordToSupabase(newRecord);
+    const saveResult = await saveProductionRecordToSupabase(newRecord);
+    const savedRecord = saveResult?.serverChecks
+      ? { ...newRecord, serverChecks: saveResult.serverChecks }
+      : newRecord;
 
-    setProductionRecords(prev => [newRecord, ...prev.filter(r => r.orderId !== newRecord.orderId)]);
+    setProductionRecords(prev => [savedRecord, ...prev.filter(r => r.orderId !== savedRecord.orderId)]);
     logAudit('CREATE', 'Production Records', `Logged production record ${newRecord.id} for "${newRecord.jobName}" (Usable: ${newRecord.netUsableKg} kg, Wastage: ${newRecord.totalWastageKg} kg)`, newRecord.id);
     await syncRecordedWastage(newRecord);
 
@@ -2701,7 +2704,7 @@ export default function App() {
       fetchRecordBalanceRolls(newRecord.id),
       fetchRollConsumptionExceptions({ recordId: newRecord.id })
     ]);
-    return { balanceRolls, consumptionWarnings };
+    return { balanceRolls, consumptionWarnings, serverChecks: savedRecord.serverChecks || null };
   };
 
   const handleApproveProductionRecord = async (recordId, adminName) => {
@@ -2714,8 +2717,11 @@ export default function App() {
       approvedBy: adminName,
       approvalDate: new Date().toISOString()
     };
-    await saveProductionRecordToSupabase(updated);
-    setProductionRecords(prev => prev.map(r => r.id === recordId ? updated : r));
+    const saveResult = await saveProductionRecordToSupabase(updated);
+    const updatedWithFlags = saveResult?.serverChecks
+      ? { ...updated, serverChecks: saveResult.serverChecks }
+      : updated;
+    setProductionRecords(prev => prev.map(r => r.id === recordId ? updatedWithFlags : r));
     logAudit('UPDATE', 'Production Records', `Plant manager approval granted for production record ${recordId} by ${adminName}`, recordId);
   };
 

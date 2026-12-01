@@ -95,6 +95,7 @@ import { factoryCalendarDate } from '../services/employeeAttendance';
 import { fetchSystemSetting, fetchRollConsumptionExceptions, resolveRollConsumptionException } from '../services/supabaseDataService';
 import { openRollConsumptionWarnings } from '../utils/rollLedger';
 import { buildYieldReconciliation, YIELD_BAND_SETTING_KEY } from '../utils/yieldReconciliation';
+import { canSeeServerCheckFlags, getServerChecksForRecord, isRecordFlagged } from '../utils/serverValidationRules';
 import { userHasAnyRole } from '../assignedRoles';
 
 function measureInputValue(value, fallback) {
@@ -639,13 +640,24 @@ export default function ProductionRecordManagement({
   const [searchTerm, setSearchTerm] = useState('');
   const isPlantManager = userHasAnyRole(currentUser, ['Plant Manager', 'Admin', 'Production Manager']);
   const isAdmin = userHasAnyRole(currentUser, 'Admin');
+  const canViewFlags = canSeeServerCheckFlags(currentUser);
   const showInkCost = canSeeInkCosting(currentUser);
 
   const [activeTab, setActiveTab] = useState('punched_jobs'); // 'punched_jobs', 'list', 'new_record', 'job_cards'
   const [selectedRecord, setSelectedRecord] = useState(null);
+  const [showAllServerRules, setShowAllServerRules] = useState(false);
   const [rollWarnings, setRollWarnings] = useState([]);
   const [activeJobCardData, setActiveJobCardData] = useState(null);
   const [filterStatus, setFilterStatus] = useState('all');
+
+  React.useEffect(() => {
+    setShowAllServerRules(false);
+  }, [selectedRecord?.id]);
+
+  const flaggedRecordsCount = useMemo(() => {
+    if (!canViewFlags) return 0;
+    return (productionRecords || []).filter(r => r && isRecordFlagged(r)).length;
+  }, [canViewFlags, productionRecords]);
 
   // Form State for creating/editing a Production Record
   const [selectedOrder, setSelectedOrder] = useState(orders[0] || null);
@@ -2104,10 +2116,14 @@ export default function ProductionRecordManagement({
                           String(r.jobName || '').toLowerCase().includes(q) || 
                           String(r.orderId || '').toLowerCase().includes(q) ||
                           String(r.clientName || '').toLowerCase().includes(q);
-    const hasVariance = Array.isArray(r.meters_variance)
+    const hasVariance = canViewFlags && (Array.isArray(r.meters_variance)
       ? r.meters_variance.length > 0
-      : (r.meters_variance && typeof r.meters_variance === 'object' && Object.keys(r.meters_variance).length > 0);
-    const matchesFilter = filterStatus === 'all' || (filterStatus === 'variance' ? hasVariance : r.status === filterStatus);
+      : (r.meters_variance && typeof r.meters_variance === 'object' && Object.keys(r.meters_variance).length > 0));
+    const hasFlags = canViewFlags && isRecordFlagged(r);
+    const matchesFilter = filterStatus === 'all'
+      || (filterStatus === 'flagged'
+        ? (canViewFlags ? hasFlags : true)
+        : (filterStatus === 'variance' ? (canViewFlags ? hasVariance : true) : r.status === filterStatus));
     return matchesSearch && matchesFilter;
   });
 
@@ -2554,11 +2570,35 @@ export default function ProductionRecordManagement({
                 onChange={e => setFilterStatus(e.target.value)}
               >
                 <option value="all">All Approval Statuses</option>
-                {isPlantManager && <option value="variance">⚠️ Flagged Meters Variance</option>}
+                {canViewFlags && <option value="flagged">🚩 Flagged ({flaggedRecordsCount})</option>}
+                {canViewFlags && <option value="variance">⚠️ Flagged Meters Variance</option>}
                 <option value="Filled by Plant Manager">Pending Admin Approval</option>
                 <option value="Approved by Admin">Approved by Admin</option>
                 <option value="Draft">Draft Records</option>
               </SearchableSelect>
+
+              {canViewFlags && (
+                <button
+                  type="button"
+                  onClick={() => setFilterStatus(filterStatus === 'flagged' ? 'all' : 'flagged')}
+                  style={{
+                    padding: '8px 14px',
+                    borderRadius: '8px',
+                    border: filterStatus === 'flagged' ? '1px solid #dc2626' : '1px solid #fecaca',
+                    background: filterStatus === 'flagged' ? '#dc2626' : '#fef2f2',
+                    color: filterStatus === 'flagged' ? '#ffffff' : '#b91c1c',
+                    fontSize: '0.82rem',
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    whiteSpace: 'nowrap'
+                  }}
+                >
+                  🚩 Flagged ({flaggedRecordsCount})
+                </button>
+              )}
             </div>
 
             <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
@@ -2657,7 +2697,31 @@ export default function ProductionRecordManagement({
                               🎨 {(rec.variants || linkedOrder?.variants || []).length} Variants
                             </span>
                           )}
-                          {isPlantManager && (() => {
+                          {canViewFlags && (() => {
+                            const checks = getServerChecksForRecord(rec);
+                            const failedFlags = checks ? (checks.flags || []).filter(f => f.status === 'fail') : [];
+                            if (failedFlags.length > 0) {
+                              return (
+                                <div style={{ marginTop: '3px', display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                                  <span
+                                    className="badge"
+                                    title={failedFlags.map(f => `${f.code}: ${f.message}`).join('\n')}
+                                    style={{
+                                      background: '#fef2f2',
+                                      color: '#b91c1c',
+                                      border: '1px solid #fecaca',
+                                      fontSize: '0.7rem',
+                                      fontWeight: '800',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '3px'
+                                    }}
+                                  >
+                                    🚩 {failedFlags.length} {failedFlags.length === 1 ? 'Flag' : 'Flags'} ({failedFlags.slice(0, 3).map(f => f.code).join(', ')}{failedFlags.length > 3 ? '…' : ''})
+                                  </span>
+                                </div>
+                              );
+                            }
                             const flags = Array.isArray(rec.meters_variance)
                               ? rec.meters_variance
                               : (rec.meters_variance && typeof rec.meters_variance === 'object' ? [rec.meters_variance] : []);
@@ -2839,6 +2903,119 @@ export default function ProductionRecordManagement({
               ) : null}
             </div>
           </div>
+
+          {/* Server Validation Flags Panel (Admin & Plant Manager Only) */}
+          {canViewFlags && (() => {
+            const checks = getServerChecksForRecord(selectedRecord);
+            if (!checks) return null;
+            const allFlags = Array.isArray(checks.flags) ? checks.flags : [];
+            const failedFlags = allFlags.filter(f => f.status === 'fail');
+            const isFlagged = failedFlags.length > 0;
+            return (
+              <div
+                style={{
+                  marginBottom: '20px',
+                  padding: '16px 20px',
+                  borderRadius: '12px',
+                  border: isFlagged ? '1.5px solid #fecaca' : '1px solid #bbf7d0',
+                  background: isFlagged ? '#fef2f2' : '#f0fdf4'
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                  <div>
+                    <div style={{ fontWeight: '800', fontSize: '0.95rem', color: isFlagged ? '#991b1b' : '#166534' }}>
+                      {isFlagged
+                        ? `🚩 Server Check Flags (${failedFlags.length} Flagged • ${checks.passedCount || 0} Passed • ${checks.naCount || 0} N/A of ${checks.totalRules || 20} Rules)`
+                        : `✅ Server Checks Passed (${checks.passedCount || 0} Passed • ${checks.naCount || 0} N/A of ${checks.totalRules || 20} Rules)`}
+                    </div>
+                    <div style={{ fontSize: '0.76rem', color: isFlagged ? '#7f1d1d' : '#15803d', marginTop: '2px' }}>
+                      Visible to Admin &amp; Plant Manager only{checks.evaluatedAt ? ` • Evaluated ${formatPlantDateTime(checks.evaluatedAt)}` : ''}
+                    </div>
+                  </div>
+                  {allFlags.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: '0.76rem', padding: '5px 12px' }}
+                      onClick={() => setShowAllServerRules(v => !v)}
+                    >
+                      {showAllServerRules ? 'Hide All 20 Rules' : `Inspect All ${allFlags.length} Rules`}
+                    </button>
+                  )}
+                </div>
+
+                {failedFlags.length > 0 && (
+                  <div style={{ marginTop: '12px', display: 'grid', gap: '8px' }}>
+                    {failedFlags.map((flag, idx) => (
+                      <div
+                        key={flag.code || idx}
+                        style={{
+                          background: '#ffffff',
+                          border: '1px solid #fecaca',
+                          borderRadius: '8px',
+                          padding: '10px 12px',
+                          fontSize: '0.82rem',
+                          color: '#7f1d1d'
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <span style={{ fontWeight: '800' }}>
+                            {flag.code} • {flag.stage}: {flag.title}
+                          </span>
+                          {(flag.actual !== null && flag.actual !== undefined) || (flag.expected !== null && flag.expected !== undefined) ? (
+                            <span style={{ fontSize: '0.74rem', fontWeight: '700', background: '#fee2e2', padding: '2px 8px', borderRadius: '999px' }}>
+                              {flag.actual !== null && flag.actual !== undefined ? `Actual: ${flag.actual}` : ''}
+                              {flag.actual !== null && flag.actual !== undefined && flag.expected !== null && flag.expected !== undefined ? ' | ' : ''}
+                              {flag.expected !== null && flag.expected !== undefined ? `Allowed/Expected: ${flag.expected}` : ''}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div style={{ marginTop: '4px', color: '#991b1b' }}>{flag.message}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {showAllServerRules && allFlags.length > 0 && (
+                  <div style={{ marginTop: '12px', maxHeight: '320px', overflowY: 'auto', border: '1px solid #e2e8f0', borderRadius: '8px', background: '#ffffff' }}>
+                    <table className="data-table" style={{ fontSize: '0.78rem', margin: 0 }}>
+                      <thead>
+                        <tr>
+                          <th>Rule</th>
+                          <th>Stage</th>
+                          <th>Status</th>
+                          <th>Check Detail</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {allFlags.map((flag, idx) => {
+                          const badgeStyle = flag.status === 'fail'
+                            ? { background: '#fee2e2', color: '#b91c1c' }
+                            : (flag.status === 'pass'
+                              ? { background: '#dcfce7', color: '#166534' }
+                              : { background: '#f1f5f9', color: '#475569' });
+                          return (
+                            <tr key={flag.code || idx}>
+                              <td style={{ fontWeight: '700', whiteSpace: 'nowrap' }}>{flag.code}</td>
+                              <td style={{ whiteSpace: 'nowrap' }}>{flag.stage}</td>
+                              <td>
+                                <span className="badge" style={{ ...badgeStyle, fontSize: '0.7rem', textTransform: 'uppercase' }}>
+                                  {flag.status}
+                                </span>
+                              </td>
+                              <td>
+                                <b>{flag.title}</b> — {flag.message}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Substrate Input Rolls & Actual Ink GSM Technical Analysis */}
           {(() => {
