@@ -1940,6 +1940,46 @@ const GUARDRAIL_RECORD_COLUMNS = [
   'zipper_consumed_m'
 ];
 
+function mapProductionRecordFlagRow(row) {
+  if (!row) return null;
+  return {
+    recordId: row.record_id,
+    orderId: row.order_id,
+    jobCode: row.job_code,
+    jobName: row.job_name,
+    totalRules: Number(row.total_rules) || 20,
+    evaluatedCount: Number(row.evaluated_count) || 0,
+    passedCount: Number(row.passed_count) || 0,
+    failedCount: Number(row.failed_count) || 0,
+    naCount: Number(row.na_count) || 0,
+    isFlagged: Boolean(row.is_flagged),
+    flags: Array.isArray(row.flags) ? row.flags : [],
+    evaluatedAt: row.evaluated_at || null
+  };
+}
+
+export async function fetchProductionRecordFlags(recordIds = null) {
+  if (!isSupabaseConfigured()) return {};
+  if (Array.isArray(recordIds) && recordIds.length === 0) return {};
+  try {
+    let query = supabase.from('production_record_flags').select('*');
+    if (Array.isArray(recordIds) && recordIds.length > 0) {
+      query = query.in('record_id', recordIds.map((id) => String(id)));
+    }
+    const { data, error } = await query;
+    if (error || !Array.isArray(data)) return {};
+    const flagsByRecordId = {};
+    data.forEach((row) => {
+      if (row?.record_id) {
+        flagsByRecordId[String(row.record_id)] = mapProductionRecordFlagRow(row);
+      }
+    });
+    return flagsByRecordId;
+  } catch {
+    return {};
+  }
+}
+
 export async function fetchProductionRecords() {
   if (!isSupabaseConfigured()) {
     throw new Error("Supabase is not configured.");
@@ -1950,6 +1990,8 @@ export async function fetchProductionRecords() {
       handleSupabaseError(error, 'production_records');
     }
     if (!data) return [];
+
+    const flagsByRecordId = await fetchProductionRecordFlags();
 
     return data.map(r => {
       const extra = readProcessLogsJson(r.process_logs);
@@ -2040,7 +2082,8 @@ export async function fetchProductionRecords() {
         notes: r.notes || extra.notes || '',
         recordedAt: r.recorded_at,
         sfgConsumptions: Array.isArray(extra.sfgConsumptions) ? extra.sfgConsumptions : (Array.isArray(r.sfg_consumptions) ? r.sfg_consumptions : []),
-        processLogs: extra
+        processLogs: extra,
+        serverChecks: flagsByRecordId[String(r.id)] || null
       };
     });
   } catch (err) {
@@ -2242,9 +2285,14 @@ export async function saveProductionRecordToSupabase(record) {
     console.warn('[production_records] Order foreign key rejected; saving the full record with order_id cleared.');
     const { error: unlinkedErr } = await supabase.from('production_records').upsert({ ...payload, order_id: null }, { onConflict: 'id' });
     if (unlinkedErr) handleSupabaseError(unlinkedErr, 'production_records');
-    return;
+  } else if (fullErr) {
+    handleSupabaseError(fullErr, 'production_records');
   }
-  if (fullErr) handleSupabaseError(fullErr, 'production_records');
+
+  const flagsById = record?.id ? await fetchProductionRecordFlags([String(record.id)]) : {};
+  return {
+    serverChecks: flagsById[String(record?.id || '')] || null
+  };
 }
 
 // ============================================================================
