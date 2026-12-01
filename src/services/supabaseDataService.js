@@ -1693,7 +1693,7 @@ export async function fetchCylinders() {
         .select('*')
         .order('created_at', { ascending: false, nullsFirst: false })
         .order('id', { ascending: true }),
-      { pageSize: 1000, maxRows: 50000, onError: (error) => handleSupabaseError(error, 'cylinders') }
+      { pageSize: 1000, onError: (error) => handleSupabaseError(error, 'cylinders') }
     );
     if (data.length === 0) return [];
 
@@ -4015,19 +4015,15 @@ export async function fetchEmployeeAttendanceFromSupabase() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    let tableRecords = [];
-    try {
-      const { data, error } = await supabase.from('employee_attendance').select('*').order('date', { ascending: false });
-      if (!error && Array.isArray(data)) {
-        tableRecords = data.map(mapEmployeeAttendanceRow).filter(Boolean);
-      } else if (error) {
-        handleSupabaseError(error, 'employee_attendance');
-      }
-    } catch (err) {
-      handleSupabaseError(err, 'employee_attendance');
-    }
-
-    return tableRecords;
+    const data = await paginateQuery(
+      () => supabase
+        .from('employee_attendance')
+        .select('*')
+        .order('date', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'employee_attendance') }
+    );
+    return (data || []).map(mapEmployeeAttendanceRow).filter(Boolean);
   } catch (e) {
     console.error("Error fetching employee attendance from Supabase:", e);
     throw e;
