@@ -13,12 +13,19 @@ function childIsFg(outRoll, logEntry) {
 export function buildChildStockRecords({ parentItem, logEntry, outputRolls, nowIso }) {
   const parentBatch = parentItem?.sfgBatchCode || parentItem?.id || '';
   const producedAt = nowIso || new Date().toISOString();
+  const totalCount = Array.isArray(outputRolls) ? outputRolls.length : 0;
   return (outputRolls || []).map((outRoll) => {
     const isFG = childIsFg(outRoll, logEntry);
     const barcode = outRoll.barcode;
     const outputNetKg = Number(outRoll.netWeightKg) || 0;
     const outputGrossKg = Number(outRoll.grossWeightKg) || outputNetKg;
     const outputTareKg = Number(outRoll.tareWeightKg) || 0;
+    const outputLengthMeters = Number(outRoll.lengthMeters) > 0
+      ? Number(outRoll.lengthMeters)
+      : (totalCount === 1 && Number(logEntry?.stageMeters) > 0 ? Number(logEntry.stageMeters) : 0);
+    const outputPouchCount = Number(outRoll.pouchCount) > 0
+      ? Math.round(Number(outRoll.pouchCount))
+      : (totalCount === 1 ? Math.round(Number(logEntry?.pouchCount) || 0) : 0);
     const note = isFG
       ? `Finished Goods derived from ${logEntry.targetProcess} of ${parentBatch}`
       : `Produced from ${logEntry.targetProcess} of ${parentBatch}`;
@@ -43,7 +50,8 @@ export function buildChildStockRecords({ parentItem, logEntry, outputRolls, nowI
       consumedKg: 0,
       availableKg: outputNetKg,
       dispatchedKg: 0,
-      pouchCount: Number(logEntry?.pouchCount) || Number(outRoll.pouchCount) || 0,
+      totalMeters: outputLengthMeters,
+      pouchCount: outputPouchCount,
       rollsCount: 1,
       machineName: logEntry?.targetMachine || '',
       operatorName: logEntry?.operatorName || '',
@@ -75,6 +83,7 @@ export function buildChildStockRecords({ parentItem, logEntry, outputRolls, nowI
       netWeightKg: outputNetKg,
       availableWeightKg: outputNetKg,
       dispatchedKg: 0,
+      lengthMeters: outputLengthMeters,
       pouchCount: sfg.pouchCount,
       machineName: logEntry?.targetMachine || '',
       operatorName: logEntry?.operatorName || '',

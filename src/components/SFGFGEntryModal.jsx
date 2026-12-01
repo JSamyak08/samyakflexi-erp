@@ -36,7 +36,7 @@ import {
   validateProductionEntry
 } from '../utils/jobMasterGuardrails';
 import { factoryCalendarDate } from '../services/employeeAttendance';
-import { fetchOrders } from '../services/supabaseDataService';
+import { fetchOrders, fetchSystemSetting } from '../services/supabaseDataService';
 import { buildSfgFgBatchPlan, OPENING_BALANCE_TOGGLE_LABEL, processKindForType, processRecordBlockVisible, rollMetreWarnings, shareMetersByWeight } from '../utils/sfgFgBatchEntry';
 import { useModalDismiss } from './useModalDismiss';
 
@@ -187,6 +187,19 @@ export default function SFGFGEntryModal({
   const [laminationWasteMeters, setLaminationWasteMeters] = useState('');
   const [isOpeningBalance, setIsOpeningBalance] = useState(false);
   const [confirmMetreDrift, setConfirmMetreDrift] = useState(false);
+  const [metersVarianceTolerancePct, setMetersVarianceTolerancePct] = useState(8);
+
+  useEffect(() => {
+    let active = true;
+    fetchSystemSetting('meters_variance_tolerance_pct')
+      .then((val) => {
+        if (!active) return;
+        const parsed = Number(val);
+        if (Number.isFinite(parsed) && parsed > 0) setMetersVarianceTolerancePct(parsed);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
 
   // Filtered Job List from Orders & Job Masters (Strictly real data only, zero dummy fallbacks)
   const activeJobsList = useMemo(() => {
@@ -648,6 +661,7 @@ export default function SFGFGEntryModal({
     laminateWastageKg: isOpeningBalance ? '' : laminateWastageKg,
     laminationWasteMeters: isOpeningBalance ? '' : laminationWasteMeters,
     wasteMeters: isOpeningBalance ? '' : (processKind === 'printing' ? printingWasteMeters : laminationWasteMeters),
+    metersVarianceTolerancePct,
     inventory,
     inventoryRolls,
     sfgGoods,

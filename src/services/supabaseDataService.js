@@ -17,6 +17,15 @@ import { isFinishedGoodsStock } from '../utils/finishedGoods';
 import { storedEngravingRate, withReconciledCosts } from '../utils/cylinderCost';
 import { clientEmailForSave } from '../utils/clientEmail';
 import { ordersOrDispatchJobs, withStoredShipmentNames } from '../utils/dispatchProductionJobs';
+import {
+  PROCESS_METER_COLUMNS,
+  VARIANCE_RECORD_COLUMNS,
+  applyProcessMeterAndVarianceColumns,
+  mapMeterAndVarianceFields,
+  readProcessLogsJson,
+  storedMeasure,
+  stripMissingOptionalColumns
+} from '../utils/productionRecordPersistence';
 export { uploadArtworkFile, uploadDocumentFile, openArtworkViewer, fileToDataUrl };
 
 /**
@@ -1917,15 +1926,6 @@ export async function deleteCylinderFromSupabase(cylinderId) {
 // 6. PRODUCTION RECORDS
 // ============================================================================
 
-function storedMeasure(...values) {
-  for (const value of values) {
-    if (value === null || value === undefined || value === '') continue;
-    const number = Number(value);
-    if (Number.isFinite(number)) return number;
-  }
-  return null;
-}
-
 const GUARDRAIL_RECORD_COLUMNS = [
   'job_master_id',
   'print_film_type',
@@ -1951,14 +1951,8 @@ export async function fetchProductionRecords() {
     if (!data) return [];
 
     return data.map(r => {
-      let extra = {};
-      if (r.process_logs) {
-        if (typeof r.process_logs === 'object') {
-          extra = r.process_logs;
-        } else if (typeof r.process_logs === 'string') {
-          try { extra = JSON.parse(r.process_logs); } catch (e) {}
-        }
-      }
+      const extra = readProcessLogsJson(r.process_logs);
+      const meterAndVariance = mapMeterAndVarianceFields(r, extra);
       return {
         id: r.id,
         orderId: r.order_id || extra.orderId,
@@ -1977,7 +1971,7 @@ export async function fetchProductionRecords() {
         guardrailWarnings: extra.guardrailWarnings || [],
         filmTypeOverrideReason: r.film_type_override_reason || extra.filmTypeOverrideReason || '',
         filmTypeOverrideBy: r.film_type_override_by || extra.filmTypeOverrideBy || '',
-        qtyPouchingPcs: storedMeasure(r.qty_pouching_pcs, extra.qtyPouchingPcs),
+        ...meterAndVariance,
         zipperConsumedM: storedMeasure(r.zipper_consumed_m, extra.zipperConsumedM),
         materialsList: (Array.isArray(r.materials_list) && r.materials_list.length > 0) ? r.materials_list : (Array.isArray(extra.materialsList) ? extra.materialsList : []),
         qtyFirstPassL1: storedMeasure(extra.qtyFirstPassL1, extra.qtyPrinting, r.qty_first_pass_l1),
@@ -1998,14 +1992,9 @@ export async function fetchProductionRecords() {
         excessFilmWastagePct: Number(extra.excessFilmWastagePct) || 0,
         actualInkGsm: Number(r.actual_ink_gsm ?? extra.actualInkGsm ?? 0),
         actualAdhesiveGsm: Number(r.actual_adhesive_gsm ?? extra.actualAdhesiveGsm ?? 0),
-        actualAdhesiveGsmL2: storedMeasure(r.actual_adhesive_gsm_l2, extra.actualAdhesiveGsmL2),
-        laminationMetersL1: storedMeasure(r.lamination_meters_l1, extra.laminationMetersL1),
-        laminationMetersL2: storedMeasure(r.lamination_meters_l2, extra.laminationMetersL2),
-        slittingMeters: storedMeasure(r.slitting_meters, extra.slittingMeters),
-        pouchingMeters: storedMeasure(r.pouching_meters, extra.pouchingMeters),
-        sfgFgBatches: Array.isArray(extra.sfgFgBatches) ? extra.sfgFgBatches : [],
         targetInkGsm: Number(r.target_ink_gsm ?? extra.targetInkGsm ?? 1.5),
         targetAdhesiveGsm: Number(r.target_adhesive_gsm ?? extra.targetAdhesiveGsm ?? 1.5),
+        sfgFgBatches: Array.isArray(extra.sfgFgBatches) ? extra.sfgFgBatches : [],
         qtyDispatch: storedMeasure(extra.qtyDispatch, r.qty_dispatch),
         totalProductionQtyKg: Number(r.gross_production_kg) || Number(extra.totalProductionQtyKg) || 0,
         grossProductionKg: Number(r.gross_production_kg) || Number(extra.totalProductionQtyKg) || 0,
@@ -2227,25 +2216,24 @@ export async function saveProductionRecordToSupabase(record) {
     process_logs: extra
   };
 
-  const PROCESS_METER_COLUMNS = [
-    ['lamination_meters_l1', 'laminationMetersL1'],
-    ['lamination_meters_l2', 'laminationMetersL2'],
-    ['slitting_meters', 'slittingMeters'],
-    ['pouching_meters', 'pouchingMeters'],
-    ['actual_adhesive_gsm_l2', 'actualAdhesiveGsmL2']
-  ];
-  PROCESS_METER_COLUMNS.forEach(([column, field]) => {
-    if (Object.prototype.hasOwnProperty.call(record, field) && record[field] !== undefined && record[field] !== null && record[field] !== '') {
-      fullPayload[column] = finiteNumber(record[field]);
-    }
-  });
+  const baseOptionalFieldsApplied = applyProcessMeterAndVarianceColumns(record, extra, fullPayload, measures);
+  baseOptionalFieldsApplied.fullPayload.process_logs = baseOptionalFieldsApplied.extra;
 
-  const OPTIONAL_RECORD_COLUMNS = GUARDRAIL_RECORD_COLUMNS.concat(PROCESS_METER_COLUMNS.map(([column]) => column));
-  let payload = fullPayload;
+  const OPTIONAL_RECORD_COLUMNS = GUARDRAIL_RECORD_COLUMNS
+    .concat(PROCESS_METER_COLUMNS.map(([column]) => column))
+    .concat(VARIANCE_RECORD_COLUMNS);
+  let payload = baseOptionalFieldsApplied.fullPayload;
   let { error: fullErr } = await supabase.from('production_records').upsert(payload, { onConflict: 'id' });
-  if (fullErr && OPTIONAL_RECORD_COLUMNS.some((column) => String(fullErr.message || '').includes(column))) {
-    payload = { ...payload };
-    OPTIONAL_RECORD_COLUMNS.forEach((column) => { delete payload[column]; });
+  let retries = 0;
+  while (
+    fullErr
+    && retries < OPTIONAL_RECORD_COLUMNS.length
+    && OPTIONAL_RECORD_COLUMNS.some((column) => Object.prototype.hasOwnProperty.call(payload, column) && String(fullErr.message || '').includes(column))
+  ) {
+    const strippedResult = stripMissingOptionalColumns(payload, fullErr.message, OPTIONAL_RECORD_COLUMNS);
+    if (!strippedResult.stripped.length) break;
+    payload = strippedResult.payload;
+    retries += 1;
     ({ error: fullErr } = await supabase.from('production_records').upsert(payload, { onConflict: 'id' }));
   }
   const fkFailed = fullErr && (fullErr.code === '23503' || String(fullErr.message || '').toLowerCase().includes('foreign key'));

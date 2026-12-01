@@ -252,7 +252,7 @@ import {
 } from './utils/printingFilmIssue';
 import { planPrintingSfgLot, printingSfgLotCode } from './utils/printingSfgLot';
 import { inheritBalanceDetails } from './utils/balanceRollDetails';
-import { derivedBalanceMeters } from './utils/printRunMeters';
+import { buildConsumeStageUpdates, substrateBalanceLengthMeters } from './utils/consumeProductionSync';
 import { canSeeInkCosting, isInkCostItem } from './utils/inkCostVisibility';
 import { parseOptionalKg } from './utils/productionRecordQuality';
 import { finiteNumber, printLayerSpec, resolveJobMaster } from './utils/jobMasterGuardrails';
@@ -591,6 +591,7 @@ export default function App() {
   const [printingLeadDays, setPrintingLeadDays] = useState(DEFAULT_PRINTING_LEAD_DAYS);
   const [extraPrintPercent, setExtraPrintPercent] = useState(DEFAULT_EXTRA_PRINT_PERCENT);
   const [stockReservationEnabled, setStockReservationEnabled] = useState(DEFAULT_STOCK_RESERVATION_ENABLED);
+  const [metersVarianceTolerancePct, setMetersVarianceTolerancePct] = useState(8);
   const [deadlineSummary, setDeadlineSummary] = useState(null);
   const [deadlineDigestReady, setDeadlineDigestReady] = useState(false);
   const deadlineDigestKeyRef = useRef('');
@@ -1861,6 +1862,8 @@ export default function App() {
           setPrintingLeadDays(normalizePrintingLeadDays(allSettings[PRINTING_LEAD_DAYS_SETTING]));
           setExtraPrintPercent(normalizeExtraPrintPercent(allSettings[EXTRA_PRINT_PERCENT_SETTING]));
           setStockReservationEnabled(normalizeStockReservationEnabled(allSettings[STOCK_RESERVATION_SETTING]));
+          const tol = Number(allSettings.meters_variance_tolerance_pct);
+          if (Number.isFinite(tol) && tol > 0) setMetersVarianceTolerancePct(tol);
         }
 
         const [indentRows, issueRows, consumableRows, storeRows, pressBoard] = await Promise.all([
@@ -5024,12 +5027,7 @@ export default function App() {
           inwardDatetime,
           productionDate: inwardDatetime.split('T')[0],
           locationBay: parent?.locationBay || 'RM Store - Substrate Rolls',
-          locationBay: parent?.locationBay || 'RM Store - Substrate Rolls',
-          lengthMeters: derivedBalanceMeters(parent) ?? (
-            parent?.lengthMeters && Number(parent.initialWeightKg || parent.netWeightKg) > 0 && Number(balance.balanceKg) > 0
-              ? Math.round(Number(parent.lengthMeters) * (Number(balance.balanceKg) / Number(parent.initialWeightKg || parent.netWeightKg)))
-              : null
-          ),
+          lengthMeters: substrateBalanceLengthMeters(balance, parent),
           metadata: { balanceRoll: true, parentBarcodeId: balance.parentBarcodeId }
         }, { rolls: inventoryRolls, inventory });
         await writeWithRetry(() => saveInventoryRollToSupabase(balanceRoll));
@@ -5061,7 +5059,6 @@ export default function App() {
       (r.jobName && (r.jobName || '').trim().toLowerCase() === targetJobName)
     );
 
-    const scrap = logEntry.scrapBreakdown || {};
     const stage = logEntry.targetProcess;
     const outNetKg = multiOutputs
       ? multiOutputs.reduce((sum, roll) => sum + (Number(roll.netWeightKg) || 0), 0)
@@ -5070,46 +5067,13 @@ export default function App() {
     const outTareKg = Number(logEntry.outputRoll?.tareWeightKg) || 0;
     const finalOutBarcode = createdOutputBarcode || logEntry.outputRoll?.barcode;
 
-    const round2 = (v) => parseFloat((Number(v) || 0).toFixed(2));
-
-    let stageUpdates = {};
-    if (stage === 'Lamination (Pass 1)') {
-      stageUpdates = {
-        qtyLaminationL1: round2((Number(matchedRec?.qtyLaminationL1) || 0) + outNetKg),
-        adhesiveConsumedL1Kg: round2((Number(matchedRec?.adhesiveConsumedL1Kg) || 0) + (Number(scrap.adhesiveConsumedL1Kg) || 0)),
-        laminationPlainSubstrateWastageKg: round2((Number(matchedRec?.laminationPlainSubstrateWastageKg) || 0) + (Number(scrap.laminationPlainSubstrateWastageKg) || 0)),
-        laminateWastageKg: round2((Number(matchedRec?.laminateWastageKg) || 0) + (Number(scrap.laminateWastageKg) || 0))
-      };
-    } else if (stage === 'Lamination (Pass 2)') {
-      stageUpdates = {
-        qtySecondPassL2: round2((Number(matchedRec?.qtySecondPassL2) || 0) + outNetKg),
-        adhesiveConsumedL2Kg: round2((Number(matchedRec?.adhesiveConsumedL2Kg) || 0) + (Number(scrap.adhesiveConsumedL2Kg) || 0)),
-        laminationPlainSubstrateWastageL2Kg: round2((Number(matchedRec?.laminationPlainSubstrateWastageL2Kg) || 0) + (Number(scrap.laminationPlainSubstrateWastageL2Kg) || 0)),
-        laminateWastageKg: round2((Number(matchedRec?.laminateWastageKg) || 0) + (Number(scrap.laminateWastageKg) || 0))
-      };
-    } else if (stage === 'Printing (Pass 2)') {
-      stageUpdates = {
-        printingPlainSettingWastageKg: round2((Number(matchedRec?.printingPlainSettingWastageKg) || 0) + (Number(scrap.printingPlainSettingWastageKg) || 0)),
-        printingWastageKg: round2((Number(matchedRec?.printingWastageKg) || 0) + (Number(scrap.printingWastageKg) || 0)),
-        ...(outNetKg > 0 ? { qtyFirstPassL1: round2((Number(matchedRec?.qtyFirstPassL1) || 0) + outNetKg) } : {})
-      };
-    } else if (stage === 'Slitting & Rewinding') {
-      stageUpdates = {
-        qtySlitting: round2((Number(matchedRec?.qtySlitting) || 0) + outNetKg),
-        trimWastageKg: round2((Number(matchedRec?.trimWastageKg) || 0) + (Number(scrap.slittingTrimScrapKg) || 0)),
-        slittingSettingWastageKg: round2((Number(matchedRec?.slittingSettingWastageKg) || 0) + (Number(scrap.slittingSettingWastageKg) || 0)),
-        slittingScrapKg: round2((Number(matchedRec?.slittingScrapKg) || 0) + (Number(scrap.slittingScrapKg) || 0))
-      };
-    } else if (stage === 'Pouching / Bag Making') {
-      stageUpdates = {
-        qtyPouching: round2((Number(matchedRec?.qtyPouching) || 0) + outNetKg),
-        zipperConsumedKg: round2((Number(matchedRec?.zipperConsumedKg) || 0) + (Number(scrap.zipperConsumedKg) || 0)),
-        pouchingScrapKg: round2((Number(matchedRec?.pouchingScrapKg) || 0) + (Number(scrap.pouchingScrapKg) || 0)),
-        pouchCount: Math.round((Number(matchedRec?.pouchCount) || 0) + (multiOutputs
-          ? multiOutputs.reduce((sum, roll) => sum + (Number(roll.pouchCount) || 0), 0)
-          : (Number(logEntry.pouchCount) || Number(outRoll?.pouchCount) || 0)))
-      };
-    }
+    const stageUpdates = buildConsumeStageUpdates({
+      matchedRec,
+      updatedSfgItem,
+      logEntry,
+      outNetKg,
+      tolerancePct: metersVarianceTolerancePct
+    });
 
     const currentOutputRolls = Array.isArray(matchedRec?.outputRolls) ? matchedRec.outputRolls : [];
     let newOutputRolls = [...currentOutputRolls];
@@ -5128,6 +5092,7 @@ export default function App() {
           netWeightKg: rollNet,
           availableKg: rollNet,
           dispatchedKg: 0,
+          lengthMeters: Number(roll.lengthMeters) || 0,
           rollType: rollIsFg ? 'FG' : (roll.outputType || 'SFG'),
           status: rollIsFg ? 'Ready for Dispatch' : 'In Stock (SFG)',
           stage: stage,
@@ -5147,10 +5112,11 @@ export default function App() {
         netWeightKg: outNetKg,
         availableKg: outNetKg,
         dispatchedKg: 0,
+        lengthMeters: Number(outRoll?.lengthMeters) || (Number(logEntry.stageMeters) > 0 ? Number(logEntry.stageMeters) : 0),
         rollType: isFG ? 'FG' : (logEntry.outputRoll?.outputType || 'SFG'),
         status: isFG ? 'Ready for Dispatch' : 'In Stock (SFG)',
         stage: stage,
-        pouchCount: Number(logEntry.pouchCount) || Number(outRoll?.pouchCount) || 0,
+        pouchCount: Number(outRoll?.pouchCount) || Number(logEntry.pouchCount) || 0,
         operator: logEntry.operatorName || '',
         createdAt: new Date().toISOString()
       });

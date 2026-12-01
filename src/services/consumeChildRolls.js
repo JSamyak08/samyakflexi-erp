@@ -58,7 +58,7 @@ export function childRecordsToRpcPayload(records, nowIso) {
         tare_weight_kg: Number(roll.tareWeightKg) || 0,
         net_weight_kg: Number(roll.netWeightKg) || 0,
         available_weight_kg: Number(roll.availableWeightKg) || 0,
-        length_meters: 0,
+        length_meters: Number(roll.lengthMeters) || 0,
         joint_count: 0,
         qc_status: 'Approved',
         machine_name: roll.machineName || '',
@@ -80,7 +80,8 @@ export function childRecordsToRpcPayload(records, nowIso) {
           purchaseRatePerKg: 0,
           unitPrice: 0,
           unit: 'Kg',
-          parentSfgBatchCode: roll.parentSfgBatchCode || ''
+          parentSfgBatchCode: roll.parentSfgBatchCode || '',
+          ...(Number(roll.pouchCount) > 0 ? { pouchCount: Number(roll.pouchCount) } : {})
         }
       }
     };

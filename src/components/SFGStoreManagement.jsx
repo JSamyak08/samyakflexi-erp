@@ -56,6 +56,7 @@ import {
   buildLegacySubstrateInfo,
   buildSubstrate2RollList,
   collectKnownBarcodes,
+  consumptionOutputPouchCount,
   nextAdditionalOutputBarcode,
   outputOverReferenceWarning,
   sumOutputNet,
@@ -375,6 +376,9 @@ export default function SFGStoreManagement({
   const [pouchingScrapKg, setPouchingScrapKg] = useState('');
   const [zipperConsumedKg, setZipperConsumedKg] = useState('');
   const [pouchCount, setPouchCount] = useState('');
+  const [stageMeters, setStageMeters] = useState('');
+  const [stageWasteMeters, setStageWasteMeters] = useState('');
+  const [outputLengthMeters, setOutputLengthMeters] = useState('');
 
   // Made SFG / FG Output Roll Details
   const [isOutputMade, setIsOutputMade] = useState(true);
@@ -712,6 +716,9 @@ export default function SFGStoreManagement({
     setPouchingScrapKg('');
     setZipperConsumedKg('');
     setPouchCount('');
+    setStageMeters('');
+    setStageWasteMeters('');
+    setOutputLengthMeters('');
 
     // Reset Output Roll fields
     setIsOutputMade(true);
@@ -897,6 +904,8 @@ export default function SFGStoreManagement({
       grossKg: '',
       tareKg: outputTareKg || '0.8',
       tarePreset: tarePreset || '0.8',
+      lengthMeters: '',
+      pouchCount: '',
       storageBay: type === 'FG' ? 'FG Warehouse' : (outputStorageBay || 'Bay A')
     }]);
   };
@@ -1117,6 +1126,51 @@ export default function SFGStoreManagement({
     const outTareNum = parseFloat(outputTareKg) || 0;
     const outNetNum = Math.max(0, outGrossNum - outTareNum);
 
+    const optionalNonNegative = (raw, label) => {
+      if (raw === '' || raw === null || raw === undefined) return { ok: true, value: null };
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        return { ok: false, error: `${label} must be 0 or greater.` };
+      }
+      return { ok: true, value: parsed };
+    };
+
+    const stageMetersCheck = optionalNonNegative(stageMeters, `${targetProcess} meters run`);
+    if (!stageMetersCheck.ok) {
+      setFormError(stageMetersCheck.error);
+      return;
+    }
+    const wasteMetersCheck = optionalNonNegative(stageWasteMeters, `${targetProcess} waste meters`);
+    if (!wasteMetersCheck.ok) {
+      setFormError(wasteMetersCheck.error);
+      return;
+    }
+    const outputLengthCheck = optionalNonNegative(outputLengthMeters, 'Roll 1 length (m)');
+    if (!outputLengthCheck.ok) {
+      setFormError(outputLengthCheck.error);
+      return;
+    }
+    const firstPouchCheck = optionalNonNegative(pouchCount, 'Pouch count');
+    if (!firstPouchCheck.ok) {
+      setFormError(firstPouchCheck.error);
+      return;
+    }
+    for (let i = 0; i < extraOutputs.length; i += 1) {
+      const row = extraOutputs[i] || {};
+      const rowMetersCheck = optionalNonNegative(row.lengthMeters, `Child roll ${i + 2} length (m)`);
+      if (!rowMetersCheck.ok) {
+        setFormError(rowMetersCheck.error);
+        return;
+      }
+      if (isPouching) {
+        const rowPouchCheck = optionalNonNegative(row.pouchCount, `Child roll ${i + 2} pouch count`);
+        if (!rowPouchCheck.ok) {
+          setFormError(rowPouchCheck.error);
+          return;
+        }
+      }
+    }
+
     if (isSpecialProcess && isOutputMade && outputGrossKg !== '') {
       if (outGrossNum < outTareNum) {
         setFormError('Produced roll Gross weight cannot be less than Tare weight.');
@@ -1175,6 +1229,11 @@ export default function SFGStoreManagement({
       const finalOutputType = (isSlitting || isPouching) ? 'FG' : outputType;
       const outputTimestamp = new Date().toISOString();
       const outputNowMs = Date.now();
+      const parsedStageMeters = stageMetersCheck.value;
+      const parsedWasteMeters = wasteMetersCheck.value;
+      const parsedFirstLengthMeters = outputLengthCheck.value ?? (extraOutputs.length === 0 ? parsedStageMeters : null);
+      const parsedFirstPouchCount = isPouching ? (firstPouchCheck.value !== null ? Math.round(firstPouchCheck.value) : 0) : 0;
+
       let outputRollInfo = (isSpecialProcess && isOutputMade && outNetNum > 0) ? buildLegacyOutputRoll({
         barcode: outputBarcode,
         outputType: finalOutputType,
@@ -1185,7 +1244,8 @@ export default function SFGStoreManagement({
         netWeightKg: parseFloat(outNetNum.toFixed(2)),
         storageBay: outputStorageBay,
         stage: targetProcess,
-        pouchCount: isPouching ? (parseInt(pouchCount) || 0) : 0,
+        pouchCount: parsedFirstPouchCount,
+        lengthMeters: parsedFirstLengthMeters,
         timestamp: outputTimestamp
       }) : null;
 
@@ -1219,7 +1279,8 @@ export default function SFGStoreManagement({
             tareWeightKg: parseFloat(row.tareKg) || 0,
             storageBay: row.storageBay,
             stage: targetProcess,
-            pouchCount: 0,
+            pouchCount: isPouching ? Math.round(Number(row.pouchCount) || 0) : 0,
+            lengthMeters: row.lengthMeters,
             timestamp: outputTimestamp,
             parentSfgBatchCode: parentBatch
           }))
@@ -1253,6 +1314,13 @@ export default function SFGStoreManagement({
         targetMachine,
         operatorName,
         shift,
+        stageMeters: parsedStageMeters,
+        wasteMeters: parsedWasteMeters,
+        pouchCount: isPouching ? consumptionOutputPouchCount({
+          pouchCount: parsedFirstPouchCount,
+          outputRoll: outputRollInfo,
+          outputRolls: multiOutputRolls
+        }) : 0,
         notes: composeConsumeNotes({
           targetProcess,
           holdReason,
@@ -1440,6 +1508,8 @@ export default function SFGStoreManagement({
           grossWeightKg: roll.grossWeightKg,
           tareWeightKg: roll.tareWeightKg,
           netWeightKg: roll.netWeightKg,
+          lengthMeters: roll.lengthMeters || 0,
+          pouchCount: roll.pouchCount || 0,
           locationBay: roll.storageBay,
           storageBay: roll.storageBay,
           inputBarcodeIds: selectedItemForConsume.sfgBatchCode ? [selectedItemForConsume.sfgBatchCode] : [],
@@ -4183,6 +4253,40 @@ export default function SFGStoreManagement({
                             </div>
                           </div>
                         )}
+
+                        {/* Stage Meters & Waste Meters (Optional in PR-0) */}
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginTop: '12px', paddingTop: '12px', borderTop: '1px dashed #fcd34d' }}>
+                          <div>
+                            <label style={{ display: 'block', fontSize: '0.76rem', fontWeight: '800', color: '#0369a1', marginBottom: '4px' }}>
+                              📏 {targetProcess} — Stage Meters Run (m)
+                            </label>
+                            <input
+                              type="number"
+                              step="1"
+                              min="0"
+                              data-testid="consume-stage-meters"
+                              placeholder="Optional (e.g. 2500)"
+                              value={stageMeters}
+                              onChange={(e) => setStageMeters(e.target.value)}
+                              style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1.5px solid #bae6fd', fontSize: '0.85rem', fontWeight: '700', background: '#fff' }}
+                            />
+                          </div>
+                          <div>
+                            <label style={{ display: 'block', fontSize: '0.76rem', fontWeight: '800', color: '#92400e', marginBottom: '4px' }}>
+                              🗑️ {targetProcess} — Waste Meters (m)
+                            </label>
+                            <input
+                              type="number"
+                              step="1"
+                              min="0"
+                              data-testid="consume-waste-meters"
+                              placeholder="Optional (e.g. 45)"
+                              value={stageWasteMeters}
+                              onChange={(e) => setStageWasteMeters(e.target.value)}
+                              style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1.5px solid #fcd34d', fontSize: '0.85rem', fontWeight: '700', background: '#fff' }}
+                            />
+                          </div>
+                        </div>
                       </div>
 
                       {/* 3. OUTPUT ROLL PRODUCED (SFG or FG with Scale & Tare Selector) */}
@@ -4362,7 +4466,7 @@ export default function SFGStoreManagement({
                           flexWrap: 'wrap',
                           gap: '12px'
                         }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: 1, minWidth: '220px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flex: 1, minWidth: '260px', flexWrap: 'wrap' }}>
                             <div>
                               <label style={{ display: 'block', fontSize: '0.76rem', fontWeight: '800', color: '#15803d', marginBottom: '4px' }}>
                                 Gross Weight (kg) <span style={{ color: '#ef4444' }}>*</span>
@@ -4390,6 +4494,29 @@ export default function SFGStoreManagement({
                                 />
                               </div>
                             </div>
+                            <div>
+                              <label style={{ display: 'block', fontSize: '0.76rem', fontWeight: '800', color: '#0369a1', marginBottom: '4px' }}>
+                                Roll Length (m)
+                              </label>
+                              <input
+                                type="number"
+                                step="1"
+                                min="0"
+                                data-testid="consume-output-length-meters"
+                                placeholder="Optional m"
+                                value={outputLengthMeters}
+                                onChange={(e) => setOutputLengthMeters(e.target.value)}
+                                style={{
+                                  width: '130px',
+                                  padding: '8px 12px',
+                                  fontSize: '0.95rem',
+                                  fontWeight: '800',
+                                  borderRadius: '6px',
+                                  border: '1.5px solid #7dd3fc',
+                                  color: '#0369a1'
+                                }}
+                              />
+                            </div>
                           </div>
 
                           <div style={{ textAlign: 'right' }}>
@@ -4408,6 +4535,7 @@ export default function SFGStoreManagement({
                           rows={extraOutputs}
                           firstNetKg={outNetVal}
                           forceFg={isSlitting || isPouching}
+                          isPouching={isPouching}
                           warning={extraOutputs.length > 0 ? outputOverReferenceWarning({
                             outputNetKg: sumOutputNet(outputGrossKg, outputTareKg, extraOutputs),
                             consumedKg: parseFloat(consumedWeightKg) || 0,

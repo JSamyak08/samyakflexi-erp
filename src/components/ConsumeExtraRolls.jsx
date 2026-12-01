@@ -136,6 +136,7 @@ export function OutputExtraRolls({
   rows,
   firstNetKg,
   forceFg,
+  isPouching = false,
   warning,
   onAdd,
   onRemove,
@@ -248,7 +249,33 @@ export function OutputExtraRolls({
               ))}
             </div>
 
-            <div style={{ marginTop: '8px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', alignItems: 'end' }}>
+            <div style={{ marginTop: '8px', display: 'grid', gridTemplateColumns: isPouching ? '1fr 1fr 1fr auto' : '1fr 1fr auto', gap: '10px', alignItems: 'end' }}>
+              <label style={{ fontSize: '0.76rem', fontWeight: '700', color: '#14532d' }}>
+                Roll Length (m)
+                <input
+                  type="number"
+                  step="1"
+                  min="0"
+                  placeholder="Optional"
+                  value={row.lengthMeters ?? ''}
+                  onChange={(e) => onChange(row.key, { lengthMeters: e.target.value })}
+                  style={{ ...fieldStyle, fontWeight: '700', marginTop: '4px' }}
+                />
+              </label>
+              {isPouching && (
+                <label style={{ fontSize: '0.76rem', fontWeight: '700', color: '#047857' }}>
+                  Pouch Count (pcs)
+                  <input
+                    type="number"
+                    step="1"
+                    min="0"
+                    placeholder="e.g. 5000"
+                    value={row.pouchCount ?? ''}
+                    onChange={(e) => onChange(row.key, { pouchCount: e.target.value })}
+                    style={{ ...fieldStyle, border: '1.5px solid #86efac', fontWeight: '700', marginTop: '4px' }}
+                  />
+                </label>
+              )}
               <label style={{ fontSize: '0.76rem', fontWeight: '700', color: '#14532d' }}>
                 Storage Bay
                 <SearchableSelect
