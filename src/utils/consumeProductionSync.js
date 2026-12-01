@@ -1,4 +1,3 @@
-import { derivedBalanceMeters } from './printRunMeters.js';
 import { checkMetersVariance, filmOnlyMeters } from './filmMeters.js';
 import { consumptionOutputPouchCount } from './consumeRollEntries.js';
 
@@ -24,7 +23,8 @@ const STAGE_METER_KEY = {
 };
 
 /**
- * Calculates balance roll meters for a lamination substrate leftover roll:
+ * Calculates balance roll meters for Slitting & Lamination leftover substrate rolls
+ * separately from Printing Scheduler's subtraction rule:
  * 1. Proportional to remaining weight from parent's stored lengthMeters
  * 2. Plain film formula fallback if parent had no stored lengthMeters
  */
@@ -36,17 +36,9 @@ export function substrateBalanceLengthMeters(balance = {}, parent = null) {
     || 0;
   const beforeMeters = Number(parent?.lengthMeters ?? parent?.totalMeters ?? parent?.meters) || 0;
 
-  const derived = derivedBalanceMeters({
-    ...(parent || {}),
-    filmType: balance?.filmType || parent?.filmType || '',
-    micron: balance?.micron ?? parent?.micron ?? null,
-    widthMm: balance?.widthMm ?? parent?.widthMm ?? null,
-    density: parent?.density ?? null,
-    initialWeightKg: initialKg > 0 ? initialKg : null,
-    balanceKg: balKg,
-    lengthMetersBefore: beforeMeters > 0 ? beforeMeters : null
-  });
-  if (derived !== null && derived > 0) return derived;
+  if (beforeMeters > 0 && initialKg > 0) {
+    return Math.round(((beforeMeters * balKg) / initialKg) + Number.EPSILON);
+  }
 
   return filmOnlyMeters({
     kg: balKg,

@@ -215,12 +215,23 @@ test('validateInputFilmRolls blocks empty rolls, missing barcodes, and missing b
   assert.equal(noBarcode.length, 1);
   assert.match(noBarcode[0], /Roll #1: Barcode ID is mandatory/i);
 
-  // 3. Unused balance without balance length
+  // 3a. Unused balance without starting length on leftover roll
+  const noStartLength = validateInputFilmRolls([{
+    barcodeId: 'RM-PET-100',
+    initialWeightKg: 100,
+    consumedWeightKg: 80,
+    metersRun: 200
+  }], stockRolls);
+  assert.equal(noStartLength.length, 1);
+  assert.match(noStartLength[0], /starting length/i);
+
+  // 3b. Unused balance with starting length but missing meters run
   const noBalanceMeters = validateInputFilmRolls([{
     barcodeId: 'RM-PET-100',
     initialWeightKg: 100,
     consumedWeightKg: 80,
-    balanceLengthMeters: ''
+    lengthMetersBefore: 1000,
+    balanceLengthMeters: 550
   }], stockRolls);
   assert.equal(noBalanceMeters.length, 1);
   assert.match(noBalanceMeters[0], /meters run/i);
@@ -230,7 +241,8 @@ test('validateInputFilmRolls blocks empty rolls, missing barcodes, and missing b
     barcodeId: 'RM-PET-100',
     initialWeightKg: 100,
     consumedWeightKg: 80,
-    balanceLengthMeters: 550
+    lengthMetersBefore: 1000,
+    metersRun: 450
   }], stockRolls);
   assert.equal(validRolls.length, 0);
 

@@ -19,7 +19,8 @@ const rolls = [{
   barcodeId: 'RM-1',
   initialWeightKg: 100,
   consumedWeightKg: 40,
-  balanceLengthMeters: 500
+  lengthMetersBefore: 1000,
+  metersRun: 500
 }];
 
 test('hold reasons match the approved list and Other needs a note', () => {
@@ -53,24 +54,44 @@ test('hold reasons match the approved list and Other needs a note', () => {
   assert.equal(ok.value.usable, false);
 });
 
-test('a leftover input roll needs the meters run, not a typed balance', () => {
-  const result = validatePrintHold({
+test('a leftover input roll needs starting length and meters run, not a typed balance', () => {
+  const missingStart = validatePrintHold({
     reason: 'Machine Maintenance',
     meters: 10,
     printedKg: 2,
     usable: true,
     inputRolls: [{ barcodeId: 'RM-1', initialWeightKg: 100, consumedWeightKg: 40 }]
   });
-  assert.equal(result.ok, false);
-  assert.match(result.error, /meters run/i);
-  const legacy = validatePrintHold({
+  assert.equal(missingStart.ok, false);
+  assert.match(missingStart.error, /starting length/i);
+
+  const missingRun = validatePrintHold({
+    reason: 'Machine Maintenance',
+    meters: 10,
+    printedKg: 2,
+    usable: true,
+    inputRolls: [{ barcodeId: 'RM-1', initialWeightKg: 100, consumedWeightKg: 40, lengthMetersBefore: 1000 }]
+  });
+  assert.equal(missingRun.ok, false);
+  assert.match(missingRun.error, /meters run/i);
+
+  const typedOnly = validatePrintHold({
     reason: 'Machine Maintenance',
     meters: 10,
     printedKg: 2,
     usable: true,
     inputRolls: [{ barcodeId: 'RM-1', initialWeightKg: 100, consumedWeightKg: 40, balanceLengthMeters: 500 }]
   });
-  assert.equal(legacy.ok, true);
+  assert.equal(typedOnly.ok, false);
+
+  const valid = validatePrintHold({
+    reason: 'Machine Maintenance',
+    meters: 10,
+    printedKg: 2,
+    usable: true,
+    inputRolls: [{ barcodeId: 'RM-1', initialWeightKg: 100, consumedWeightKg: 40, lengthMetersBefore: 1000, metersRun: 250 }]
+  });
+  assert.equal(valid.ok, true);
 });
 
 test('usable kilograms reduce the remaining order quantity and unusable kilograms do not', () => {

@@ -221,20 +221,32 @@ export function completionForOrder({ order, sfgGoods, inventoryRolls } = {}) {
   };
 }
 
-/** Balance stickers use the derived leftover meters, or the length saved on an older run. */
+/** Balance stickers use lengthMetersBefore - metersRun (omitting 0m balance rolls), or legacy saved balance. */
 export function withEnteredBalanceMeters(balanceRolls, inputRolls) {
-  return (Array.isArray(balanceRolls) ? balanceRolls : []).map((roll) => {
-    const own = lengthForPrintedRoll(roll);
-    if (own) return { ...roll, lengthMeters: own };
+  const findSource = (roll) => {
     const barcode = text(roll?.barcodeId || roll?.id).toLowerCase();
     const parent = text(roll?.parentBarcodeId || roll?.parentBarcode).toLowerCase();
-    const source = (Array.isArray(inputRolls) ? inputRolls : []).find((item) => {
+    return (Array.isArray(inputRolls) ? inputRolls : []).find((item) => {
       const code = text(item?.barcodeId || item?.barcode).toLowerCase();
       return code && (code === parent || `${code}-bal` === barcode);
     });
-    const entered = derivedBalanceMeters(source);
-    return { ...roll, lengthMeters: entered !== null && entered > 0 ? entered : null };
-  });
+  };
+  return (Array.isArray(balanceRolls) ? balanceRolls : [])
+    .filter((roll) => {
+      const source = findSource(roll);
+      if (source && derivedBalanceMeters(source) === 0) return false;
+      return true;
+    })
+    .map((roll) => {
+      const source = findSource(roll);
+      const entered = source ? derivedBalanceMeters(source) : null;
+      if (entered !== null && entered > 0) {
+        return { ...roll, lengthMeters: entered };
+      }
+      const own = lengthForPrintedRoll(roll);
+      if (own) return { ...roll, lengthMeters: own };
+      return { ...roll, lengthMeters: null };
+    });
 }
 
 /** Length the operator typed for this roll. A job total is never copied onto a roll. */

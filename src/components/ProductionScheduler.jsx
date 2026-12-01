@@ -1260,15 +1260,14 @@ export default function ProductionScheduler({
   };
 
   const handleInputRollFieldChangeActiveRun = (index, field, value) => {
+    if (field === 'balanceLengthMeters' || field === 'isManualBalance') return;
     const updatedList = inputRollsList.map((r, i) => {
       if (i !== index) return r;
-      const isManual = field === 'balanceLengthMeters';
       const next = {
         ...r,
-        [field]: value,
-        ...(isManual ? { isManualBalance: true } : {})
+        [field]: value
       };
-      return (field === 'metersRun' || field === 'consumedWeightKg' || field === 'balanceLengthMeters')
+      return (field === 'metersRun' || field === 'consumedWeightKg' || field === 'lengthMetersBefore')
         ? stampInputRollMeters(next)
         : next;
     });
@@ -3381,74 +3380,86 @@ export default function ProductionScheduler({
                             </div>
                           </div>
 
-                          {balW > 0 && (
-                            <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', padding: '8px 12px', borderRadius: '8px', fontSize: '0.75rem', color: '#047857', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
-                                <span>
-                                  ⚖️ <strong>Unused Balance: {balW.toFixed(1)} kg</strong> (Barcode Tag <code>RM-BAL-{(roll.barcodeId || 'ROLL').slice(-8)}</code>)
-                                </span>
-                                <span className="badge badge-success" style={{ fontSize: '0.65rem', background: '#dcfce7', color: '#15803d', padding: '2px 8px' }}>
-                                  Auto Balance Barcode
-                                </span>
+                          {(balW > 0 || metersBeforeRun(roll) !== null) && (() => {
+                            const before = metersBeforeRun(roll);
+                            const run = enteredMetersRun(roll);
+                            const balance = derivedBalanceMeters(roll);
+                            const hasOverrun = before !== null && run !== null && (run < 0 || run > before);
+                            const needsStartingLength = balW > 0.05 && before === null;
+                            const willMakeBalanceRoll = balW > 0.05 && balance !== 0;
+
+                            return (
+                              <div style={{ background: hasOverrun || needsStartingLength ? '#fef2f2' : '#ecfdf5', border: `1px solid ${hasOverrun || needsStartingLength ? '#fecaca' : '#a7f3d0'}`, padding: '8px 12px', borderRadius: '8px', fontSize: '0.75rem', color: hasOverrun || needsStartingLength ? '#991b1b' : '#047857', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                                  <span>
+                                    ⚖️ <strong>Unused Balance: {balW.toFixed(1)} kg</strong>
+                                    {willMakeBalanceRoll
+                                      ? <> (Barcode Tag <code>{(roll.barcodeId || 'ROLL')}-BAL</code>)</>
+                                      : (balance === 0 ? ' (Balance is 0 m — no -BAL roll created)' : '')}
+                                  </span>
+                                  <span className="badge badge-success" style={{ fontSize: '0.65rem', background: willMakeBalanceRoll ? '#dcfce7' : '#e2e8f0', color: willMakeBalanceRoll ? '#15803d' : '#475569', padding: '2px 8px' }}>
+                                    {willMakeBalanceRoll ? 'Auto Balance Barcode' : 'No Balance Roll'}
+                                  </span>
+                                </div>
+                                <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
+                                  <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: '800' }}>
+                                    Meters run{balW > 0.05 ? ' *' : ''}
+                                    <input
+                                      type="number"
+                                      step="1"
+                                      min="0"
+                                      required={balW > 0.05}
+                                      data-testid={`meters-run-${index}`}
+                                      className="form-control"
+                                      style={{ 
+                                        width: '120px', 
+                                        fontWeight: '800', 
+                                        color: hasOverrun ? '#b91c1c' : '#0369a1',
+                                        border: hasOverrun ? '1.5px solid #ef4444' : '1px solid #cbd5e1'
+                                      }}
+                                      placeholder="counter m"
+                                      title="Meters this roll has run on the press counter (0 or more)."
+                                      value={roll.metersRun ?? ''}
+                                      disabled={activeRunningJob.isPrintingCompleted}
+                                      onChange={e => handleInputRollFieldChangeActiveRun(index, 'metersRun', e.target.value)}
+                                    />
+                                  </label>
+                                  <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: '800' }}>
+                                    Balance meters
+                                    <input
+                                      type="number"
+                                      data-testid={`balance-meters-${index}`}
+                                      className="form-control"
+                                      style={{ 
+                                        width: '120px', 
+                                        fontWeight: '800', 
+                                        color: '#047857',
+                                        border: '1px solid #cbd5e1',
+                                        background: '#f8fafc',
+                                        cursor: 'not-allowed'
+                                      }}
+                                      placeholder={before === null ? 'No roll length' : 'Auto'}
+                                      title="Calculated automatically (display-only): Starting length - Meters run."
+                                      value={balance !== null ? balance : ''}
+                                      readOnly
+                                      disabled
+                                      tabIndex={-1}
+                                    />
+                                  </label>
+                                  <span data-testid={`derived-balance-meters-${index}`} style={{ fontWeight: '700', color: hasOverrun || needsStartingLength ? '#b91c1c' : '#0369a1', fontSize: '0.72rem' }}>
+                                    {(() => {
+                                      if (before === null) return '⚠️ Starting length missing on roll — required before End Job or Hold.';
+                                      if (run !== null && run < 0) return '⚠️ Meters run cannot be negative.';
+                                      if (run !== null && run > before) return `⚠️ Meters run (${run} m) exceeds starting length (${before} m).`;
+                                      if (balance === 0) return `Balance: 0 m (${before} m start − ${run} m run — no -BAL roll created)`;
+                                      if (balance !== null) return `Auto: ${balance} m (${before} m start − ${run ?? 0} m run)`;
+                                      return `Start: ${before} m — enter Meters run`;
+                                    })()}
+                                  </span>
+                                </div>
                               </div>
-                              <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
-                                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: '800' }}>
-                                  Meters run
-                                  <input
-                                    type="number"
-                                    step="0.01"
-                                    min="0.01"
-                                    data-testid={`meters-run-${index}`}
-                                    className="form-control"
-                                    style={{ 
-                                      width: '120px', 
-                                      fontWeight: '800', 
-                                      color: '#0369a1',
-                                      border: '1px solid #cbd5e1'
-                                    }}
-                                    placeholder="counter m"
-                                    title="Meters this roll has run on the machine counter."
-                                    value={roll.metersRun ?? ''}
-                                    disabled={activeRunningJob.isPrintingCompleted}
-                                    onChange={e => handleInputRollFieldChangeActiveRun(index, 'metersRun', e.target.value)}
-                                  />
-                                </label>
-                                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: '800' }}>
-                                  Balance meters *
-                                  <input
-                                    type="number"
-                                    step="1"
-                                    min="1"
-                                    data-testid={`balance-meters-${index}`}
-                                    className="form-control"
-                                    style={{ 
-                                      width: '120px', 
-                                      fontWeight: '800', 
-                                      color: '#047857',
-                                      border: '1.5px solid #10b981',
-                                      background: '#f0fdf4'
-                                    }}
-                                    placeholder="e.g. 9385"
-                                    title="Balance meters (proportional to balance weight, or adjust manually)."
-                                    value={roll.balanceLengthMeters ?? derivedBalanceMeters(roll) ?? ''}
-                                    disabled={activeRunningJob.isPrintingCompleted}
-                                    onChange={e => handleInputRollFieldChangeActiveRun(index, 'balanceLengthMeters', e.target.value)}
-                                  />
-                                </label>
-                                <span data-testid={`derived-balance-meters-${index}`} style={{ fontWeight: '700', color: '#0369a1', fontSize: '0.72rem' }}>
-                                  {(() => {
-                                    const before = metersBeforeRun(roll);
-                                    const balance = derivedBalanceMeters(roll);
-                                    if (before === null && balance === null) return 'Balance meters: not recorded (roll has no saved length)';
-                                    if (before !== null && balance !== null) {
-                                      return `Auto: ${balance} m (proportional to ${balW.toFixed(1)} kg from ${before} m initial)`;
-                                    }
-                                    return `Balance meters: ${balance ?? '—'} m`;
-                                  })()}
-                                </span>
-                              </div>
-                            </div>
-                          )}
+                            );
+                          })()}
                         </div>
                       );
                     })}
@@ -3642,14 +3653,30 @@ export default function ProductionScheduler({
             </div>
             <div style={{ marginTop: '12px' }}>
               <span style={{ fontSize: '0.8rem', fontWeight: '800' }}>Input rolls consumed before the stop</span>
-              {holdRolls.map((roll, index) => (
-                <div key={roll.id || index} style={{ display: 'grid', gridTemplateColumns: '1.4fr 0.7fr 0.7fr 0.8fr', gap: '6px', marginTop: '6px' }}>
-                  <input className="form-control" value={roll.barcodeId || ''} placeholder="Barcode" onChange={(event) => setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index ? { ...item, barcodeId: event.target.value } : item))} />
-                  <input className="form-control" type="number" value={roll.initialWeightKg || ''} placeholder="Initial kg" onChange={(event) => setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index ? { ...item, initialWeightKg: event.target.value } : item))} />
-                  <input className="form-control" type="number" value={roll.consumedWeightKg || ''} placeholder="Consumed kg" onChange={(event) => setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index ? { ...item, consumedWeightKg: event.target.value } : item))} />
-                  <input className="form-control" type="number" value={roll.metersRun ?? ''} placeholder="Meters run" title="Meters this roll has run. Balance meters are calculated." onChange={(event) => setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index ? stampInputRollMeters({ ...item, metersRun: event.target.value }) : item))} />
-                </div>
-              ))}
+              {holdRolls.map((roll, index) => {
+                const balM = derivedBalanceMeters(roll);
+                const startM = metersBeforeRun(roll);
+                return (
+                  <div key={roll.id || index} style={{ display: 'grid', gridTemplateColumns: '1.3fr 0.65fr 0.65fr 0.75fr 0.75fr', gap: '6px', marginTop: '6px', alignItems: 'center' }}>
+                    <input
+                      className="form-control"
+                      value={roll.barcodeId || ''}
+                      placeholder="Barcode"
+                      onChange={(event) => {
+                        const code = event.target.value;
+                        const matched = (inventoryRolls || []).find((r) => String(r?.barcodeId || r?.id || '').trim().toLowerCase() === code.trim().toLowerCase());
+                        setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index
+                          ? (matched ? scannedInputRoll(item, matched, code, inventory) : { ...item, barcodeId: code })
+                          : item));
+                      }}
+                    />
+                    <input className="form-control" type="number" min="0" step="0.01" value={roll.initialWeightKg || ''} placeholder="Initial kg" onChange={(event) => setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index ? { ...item, initialWeightKg: event.target.value } : item))} />
+                    <input className="form-control" type="number" min="0" step="0.01" value={roll.consumedWeightKg || ''} placeholder="Consumed kg" onChange={(event) => setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index ? stampInputRollMeters({ ...item, consumedWeightKg: event.target.value }) : item))} />
+                    <input className="form-control" data-testid={`hold-meters-run-${index}`} type="number" min="0" step="1" value={roll.metersRun ?? ''} placeholder="Meters run" title={startM ? `Starting length: ${startM} m` : 'Starting length missing on roll'} onChange={(event) => setHoldRolls((prev) => prev.map((item, itemIndex) => itemIndex === index ? stampInputRollMeters({ ...item, metersRun: event.target.value }) : item))} />
+                    <input className="form-control" data-testid={`hold-balance-meters-${index}`} type="number" readOnly disabled tabIndex={-1} style={{ background: '#f8fafc', cursor: 'not-allowed' }} value={balM !== null ? balM : ''} placeholder="Bal m" title="Calculated balance meters (display-only)" />
+                  </div>
+                );
+              })}
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '16px' }}>
               <button type="button" className="btn-secondary" disabled={isSubmittingHold} onClick={() => setIsHoldModalOpen(false)}>Cancel</button>
@@ -4314,16 +4341,16 @@ export default function ProductionScheduler({
                                 {enteredMetersRun(roll) !== null ? `${enteredMetersRun(roll)} m` : '—'}
                               </td>
                               <td style={{ padding: '8px 12px', textAlign: 'right', fontWeight: '800', color: '#0369a1' }}>
-                                {derivedBalanceMeters(roll) ? `${derivedBalanceMeters(roll)} m` : '—'}
+                                {derivedBalanceMeters(roll) !== null ? `${derivedBalanceMeters(roll)} m` : '—'}
                               </td>
-                              <td style={{ padding: '8px 12px', textAlign: 'right', color: balW > 0 ? '#b45309' : '#64748b' }}>
-                                {balW > 0 ? (
+                              <td style={{ padding: '8px 12px', textAlign: 'right', color: balW > 0 && derivedBalanceMeters(roll) !== 0 ? '#b45309' : '#64748b' }}>
+                                {balW > 0 && derivedBalanceMeters(roll) !== 0 ? (
                                   <div>
                                     <strong style={{ color: '#b45309' }}>{balW.toFixed(1)} kg</strong>
                                     <div style={{ fontSize: '0.68rem', color: '#64748b' }}>Tag: {balBarcodeId}</div>
                                   </div>
                                 ) : (
-                                  '0.0 kg (Fully Consumed)'
+                                  derivedBalanceMeters(roll) === 0 ? '0 m (No -BAL roll)' : '0.0 kg (Fully Consumed)'
                                 )}
                               </td>
                             </tr>
