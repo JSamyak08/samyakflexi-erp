@@ -380,6 +380,7 @@ export function collectBarcodes(sources = {}) {
   });
 
   (sources.stockAdjustments || []).forEach((row) => {
+    if (String(row?.recordType || '').toLowerCase() === 'reconciliation_session') return;
     remember(map, {
       barcode: row?.barcode,
       sourceModule: BARCODE_SOURCE.adjust,

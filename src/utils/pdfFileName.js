@@ -39,6 +39,7 @@ export const PDF_DOCUMENT_TITLES = {
   barcodeLabel: 'Barcode Label',
   barcodeLabels: 'Barcode Labels',
   printUtilization: 'Printing Machine Run And Idle',
+  reconciliationSummary: 'Physical Stock Reconciliation Summary',
 };
 
 const MAX_PDF_FILE_BASE = 180;

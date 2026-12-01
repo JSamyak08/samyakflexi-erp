@@ -40,11 +40,14 @@ import {
   ShieldCheck,
   RotateCcw,
   Info,
-  X
+  X,
+  Eye,
+  ClipboardList
 } from 'lucide-react';
 import QRCode2D from './QRCode2D';
 import GRNPDF from './GRNPDF';
 import PurchaseOrderPDF from './PurchaseOrderPDF';
+import ReconciliationSummaryPDF from './ReconciliationSummaryPDF';
 import WeighingScaleInput from './WeighingScaleInput';
 import WeighingScaleCaptureButton from './WeighingScaleCaptureButton';
 import BarcodePrinterModal from './BarcodePrinterModal';
@@ -147,6 +150,23 @@ import {
   parseStandardDate
 } from '../factoryStore';
 import { codeKey, codeKeyFrom, codeStartsWith, codesEqual, textFrom } from '../utils/barcodeCode';
+import {
+  RECONCILIATION_ADDED_LABEL,
+  RECONCILIATION_DEDUCTED_LABEL,
+  isReconciliationSessionRecord,
+  isReconciliationAddedAdjustment,
+  isReconciliationDeductedAdjustment,
+  buildReconciliationRollRows,
+  getRowPhysicalCount,
+  classifyRowVariance,
+  filterReconciliationRows,
+  summarizeReconciliationRows,
+  generateUniqueReconciliationBarcode,
+  planBarcodeReconciliationCommit,
+  applyReconciliationPurchaseDetailsUpdate,
+  buildBarcodeReconciliationCsv,
+  parseBarcodeReconciliationCsv
+} from '../utils/physicalReconciliation';
 import {
   blankPoFilledGrnFields,
   describePoForSuggestion,
@@ -2753,17 +2773,70 @@ export default function InventoryManagement({
     }
   };
 
-  // Stock Reconciliation State
-  const [physicalCounts, setPhysicalCounts] = useState(
-    inventory.reduce((acc, item) => ({ ...acc, [item.id]: item.availableQtyKg }), {})
-  );
+  // Barcode Physical Stock Reconciliation State
+  const [physicalCounts, setPhysicalCounts] = useState({});
+  const [rollRateEdits, setRollRateEdits] = useState({});
+  const [pendingAddedRolls, setPendingAddedRolls] = useState([]);
+  const [recIncludeZeroAndHold, setRecIncludeZeroAndHold] = useState(false);
+  const [recRollKindFilter, setRecRollKindFilter] = useState('ALL'); // 'ALL', 'RM', 'BAL'
+  const [recNotes, setRecNotes] = useState('');
+  const [recCommitting, setRecCommitting] = useState(false);
+  const [recCommitError, setRecCommitError] = useState('');
+
+  // Add New Roll Barcode Modal State inside Reconciliation
+  const [isAddRecRollModalOpen, setIsAddRecRollModalOpen] = useState(false);
+  const [newRecRollDraft, setNewRecRollDraft] = useState({
+    selectedItemId: '',
+    filmType: 'PET',
+    micron: '',
+    widthMm: '',
+    netWeightKg: '',
+    lengthMeters: '',
+    vendorName: '',
+    purchaseRatePerKg: '',
+    invoiceNo: '',
+    batchNo: '',
+    locationBay: 'Store Bay',
+    barcode: '',
+    notes: ''
+  });
+  const [newRecRollError, setNewRecRollError] = useState('');
+
+  // Reconciliation Summary PDF & Records History State
+  const [selectedRecSessionForPDF, setSelectedRecSessionForPDF] = useState(null);
+  const [selectedRecSessionForDetail, setSelectedRecSessionForDetail] = useState(null);
+  const [lastCommittedRecSession, setLastCommittedRecSession] = useState(null);
+  const [recRecordsSearch, setRecRecordsSearch] = useState('');
+  const [recRecordsDateFrom, setRecRecordsDateFrom] = useState('');
+  const [recRecordsDateTo, setRecRecordsDateTo] = useState('');
+
+  // Item Ledger: Edit Rate / Vendor / Invoice on 'Added in Physical Reconciliation' row
+  const [editingRecLedgerAdj, setEditingRecLedgerAdj] = useState(null);
+  const [recLedgerPurchaseDraft, setRecLedgerPurchaseDraft] = useState({
+    vendorName: '',
+    purchaseRatePerKg: '',
+    invoiceNo: '',
+    batchNo: '',
+    saving: false,
+    error: ''
+  });
 
   // Physical Stock Reconciliation Search & Filter States
   const [recSearchTerm, setRecSearchTerm] = useState('');
-  const [recStatusFilter, setRecStatusFilter] = useState('ALL'); // 'ALL', 'DISCREPANCY', 'SHORTAGE', 'SURPLUS', 'MATCHED'
+  const [recStatusFilter, setRecStatusFilter] = useState('ALL'); // 'ALL', 'DISCREPANCY', 'SHORTAGE', 'SURPLUS', 'REMOVED', 'MATCHED'
   const [recSubstrateFilter, setRecSubstrateFilter] = useState('ALL');
 
-  const lastRecDateStr = (stockLedgerAdjustments && stockLedgerAdjustments[0]?.date) || new Date().toISOString().split('T')[0];
+  const reconciliationSessions = useMemo(() => {
+    return (stockLedgerAdjustments || [])
+      .filter(isReconciliationSessionRecord)
+      .sort((a, b) => new Date(b.committedAt || b.date || 0) - new Date(a.committedAt || a.date || 0));
+  }, [stockLedgerAdjustments]);
+
+  const lastRecDateStr =
+    reconciliationSessions[0]?.committedAt ||
+    reconciliationSessions[0]?.date ||
+    (stockLedgerAdjustments && stockLedgerAdjustments[0]?.date) ||
+    new Date().toISOString().split('T')[0];
   const isRecDue = isReconciliationDue(lastRecDateStr);
 
   const captureCurrentGrnLine = () => ({
@@ -4519,97 +4592,352 @@ export default function InventoryManagement({
     alert(`Successfully recorded ${issueType === 'issue' ? 'Material Issue' : 'Material Return'} of ${qty} ${unitStr} for Job "${chosenJobName}"!\n\nProduction Record material consumed list and total costing have been updated.`);
   };
 
-  // Download Physical Stock CSV Template
+  // Download Physical Stock CSV Template (per individual film roll barcode)
   const downloadReconciliationTemplate = () => {
-    const csvHeader = "Inventory ID,Film Type,Micron (um),Width (mm),System Stock (Kg),Physical Count (Kg),Variance (Kg),Notes\n";
-    const csvRows = inventory.map(item => 
-      `"${item.id}","${item.filmType}",${item.micron},${item.widthMm},${item.availableQtyKg},${item.availableQtyKg},0,""`
-    ).join("\n");
-
-    const blob = new Blob([csvHeader + csvRows], { type: 'text/csv' });
+    const csvContent = buildBarcodeReconciliationCsv(visibleReconciliationRollRows, physicalCounts, rollRateEdits);
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Physical_Stock_Reconciliation_Template_${new Date().toISOString().split('T')[0]}.csv`;
+    a.download = `Barcode_Stock_Reconciliation_${new Date().toISOString().split('T')[0]}.csv`;
     a.click();
+    URL.revokeObjectURL(url);
   };
 
-  // Handle Excel/CSV File Upload for Reconciliation
+  // Handle Excel/CSV File Upload for Barcode Stock Reconciliation
   const handleFileUpload = (e) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
     if (!file) return;
 
     const reader = new FileReader();
     reader.onload = (event) => {
-      const text = event.target.result;
-      const lines = text.split('\n').slice(1); // skip header
-      const updatedCounts = { ...physicalCounts };
-
-      lines.forEach(line => {
-        const cols = line.split(',');
-        if (cols.length >= 6) {
-          const invId = cols[0].replace(/"/g, '').trim();
-          const physicalQty = parseFloat(cols[5].replace(/"/g, '').trim());
-          if (invId && !isNaN(physicalQty)) {
-            updatedCounts[invId] = physicalQty;
-          }
-        }
-      });
-
-      setPhysicalCounts(updatedCounts);
-      alert(`Physical stock sheet imported successfully! Variances calculated below.`);
-    };
-    reader.readAsText(file);
-  };
-
-  // Commit Reconciliation Variances to System Stock & Stock Ledger
-  const handleCommitReconciliation = async () => {
-    const newAdjustments = [];
-    let updatedInv = inventory.map(item => {
-      const physicalQty = physicalCounts[item.id];
-      if (physicalQty !== undefined && !isNaN(physicalQty)) {
-        const variance = parseFloat(physicalQty) - item.availableQtyKg;
-        if (Math.abs(variance) > 0.001) {
-          newAdjustments.push({
-            id: `ADJ-REC-${Date.now()}-${item.id}`,
-            itemId: item.id,
-            itemCode: item.itemCode,
-            itemName: item.itemName || `${item.filmType} ${item.micron}µ`,
-            category: item.category || 'Film Substrates',
-            filmType: item.filmType,
-            micron: item.micron,
-            widthMm: item.widthMm,
-            date: new Date().toISOString(),
-            type: variance > 0 ? 'Physical Audit (+)' : 'Physical Audit (-)',
-            qtyKg: variance,
-            barcode: `BAR-AUDIT-${item.id}-${Math.floor(100 + Math.random() * 900)}`,
-            reason: 'Monthly Physical Stock Audit Reconciliation',
-            adjustedBy: loggedInActorLabel(currentUser)
-          });
-        }
-        return {
-          ...item,
-          availableQtyKg: parseFloat(physicalQty)
-        };
-      }
-      return item;
-    });
-
-    if (newAdjustments.length > 0) {
-      const updatedAdj = [...newAdjustments, ...stockLedgerAdjustments];
-      try {
-        await replacePayloadRecords(supabase, 'stock_adjustments', updatedAdj);
-        setStockLedgerAdjustments(updatedAdj);
-      } catch (err) {
-        alert(`The reconciliation ledger was not saved: ${describeSaveError(err)}`);
+      const text = event.target?.result || '';
+      const parsed = parseBarcodeReconciliationCsv(text, allReconciliationRollRows);
+      if (parsed.matchedCount === 0) {
+        alert('No matching roll barcodes were found in the uploaded CSV. Ensure column 1 contains valid Roll Barcodes.');
         return;
       }
+      setPhysicalCounts((prev) => ({ ...prev, ...parsed.counts }));
+      if (Object.keys(parsed.rateEdits).length > 0) {
+        setRollRateEdits((prev) => ({ ...prev, ...parsed.rateEdits }));
+      }
+      const unmatchedMsg = parsed.unmatchedBarcodes.length > 0
+        ? ` (${parsed.unmatchedBarcodes.length} unrecognized barcode(s) skipped: ${parsed.unmatchedBarcodes.slice(0, 3).join(', ')})`
+        : '';
+      alert(`Imported physical counts for ${parsed.matchedCount} roll barcode(s)!${unmatchedMsg}`);
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleOpenAddRecRollModal = (preselectedItem = null) => {
+    const firstFilmItem =
+      preselectedItem ||
+      (safeInventory || []).find((i) => (i.category || 'Film Substrates') === 'Film Substrates') ||
+      null;
+    const generatedBarcode = generateUniqueReconciliationBarcode(
+      inventoryRolls,
+      pendingAddedRolls,
+      deletedBarcodes,
+      generateBarcodeId
+    );
+    setNewRecRollDraft({
+      selectedItemId: firstFilmItem ? String(firstFilmItem.id) : '',
+      filmType: firstFilmItem?.filmType || 'PET',
+      micron: firstFilmItem?.micron && firstFilmItem.micron !== '-' ? String(firstFilmItem.micron) : '',
+      widthMm: firstFilmItem?.widthMm && firstFilmItem.widthMm !== '-' ? String(firstFilmItem.widthMm) : '',
+      netWeightKg: '',
+      lengthMeters: '',
+      vendorName: firstFilmItem?.lastVendor || '',
+      purchaseRatePerKg:
+        Number(firstFilmItem?.unitPrice || firstFilmItem?.purchaseRatePerKg || 0) > 0
+          ? String(firstFilmItem.unitPrice || firstFilmItem.purchaseRatePerKg)
+          : '',
+      invoiceNo: '',
+      batchNo: '',
+      locationBay: firstFilmItem?.location || 'Store Bay',
+      barcode: generatedBarcode,
+      notes: ''
+    });
+    setNewRecRollError('');
+    setIsAddRecRollModalOpen(true);
+  };
+
+  const handleSaveNewRecRoll = (e) => {
+    if (e) e.preventDefault();
+    const weight = parseFloat(newRecRollDraft.netWeightKg);
+    const micron = parseFloat(newRecRollDraft.micron);
+    const widthMm = parseFloat(newRecRollDraft.widthMm);
+    const filmType = String(newRecRollDraft.filmType || '').trim();
+    if (!filmType) {
+      setNewRecRollError('Please enter or select the Film Substrate type.');
+      return;
+    }
+    if (!(micron > 0) || !(widthMm > 0)) {
+      setNewRecRollError('Please enter valid Micron (µm) and Width (mm).');
+      return;
+    }
+    if (!(weight > 0)) {
+      setNewRecRollError('Net Weight (Kg) must be greater than 0.');
+      return;
+    }
+    const matchedItem = (safeInventory || []).find(
+      (i) => String(i.id) === String(newRecRollDraft.selectedItemId)
+    );
+    const computedLength =
+      parseFloat(newRecRollDraft.lengthMeters) > 0
+        ? Math.round(parseFloat(newRecRollDraft.lengthMeters))
+        : calculateFilmRollLength(weight, widthMm, micron, filmType);
+    const rate =
+      newRecRollDraft.purchaseRatePerKg !== '' && !isNaN(parseFloat(newRecRollDraft.purchaseRatePerKg))
+        ? Math.max(0, parseFloat(newRecRollDraft.purchaseRatePerKg))
+        : '';
+
+    const draftRoll = {
+      draftId: `DRAFT-ROLL-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      itemId: matchedItem ? String(matchedItem.id) : '',
+      itemName: matchedItem?.itemName || formatFilmItemName(filmType, widthMm, micron, ''),
+      filmType,
+      micron,
+      widthMm,
+      netWeightKg: Number(weight.toFixed(2)),
+      availableWeightKg: Number(weight.toFixed(2)),
+      lengthMeters: computedLength,
+      vendorName: String(newRecRollDraft.vendorName || '').trim(),
+      purchaseRatePerKg: rate,
+      invoiceNo: String(newRecRollDraft.invoiceNo || '').trim(),
+      batchNo: String(newRecRollDraft.batchNo || '').trim(),
+      locationBay: String(newRecRollDraft.locationBay || 'Store Bay').trim(),
+      barcode:
+        String(newRecRollDraft.barcode || '').trim() ||
+        generateUniqueReconciliationBarcode(inventoryRolls, pendingAddedRolls, deletedBarcodes, generateBarcodeId),
+      notes: String(newRecRollDraft.notes || '').trim()
+    };
+
+    setPendingAddedRolls((prev) => [draftRoll, ...prev]);
+    setIsAddRecRollModalOpen(false);
+    setNewRecRollError('');
+  };
+
+  const handleRemovePendingAddedRoll = (draftId) => {
+    setPendingAddedRolls((prev) => prev.filter((r) => r.draftId !== draftId));
+  };
+
+  const handleMakeRollZero = (barcode) => {
+    setPhysicalCounts((prev) => ({ ...prev, [barcode]: 0 }));
+  };
+
+  // Commit Barcode-Level Physical Stock Reconciliation -> Update Rolls, Inventory, Valuation, Item Ledgers & Generate Summary PDF
+  const handleCommitReconciliation = async () => {
+    if (recCommitting) return;
+    setRecCommitError('');
+    const actor = loggedInActorLabel(currentUser);
+    const actorRole = anyAssignedRole(currentUser)?.[0] || currentUser?.role || '';
+    const rowsForCommit = recIncludeZeroAndHold
+      ? allReconciliationRollRows
+      : allReconciliationRollRows.filter((r) => !r.isHoldOrZero || physicalCounts[r.barcode] !== undefined);
+    const plan = planBarcodeReconciliationCommit({
+      rollRows: rowsForCommit,
+      physicalCounts,
+      rollRateEdits,
+      pendingAddedRolls,
+      inventory,
+      inventoryRolls,
+      notes: recNotes,
+      actor,
+      actorRole,
+      now: new Date(),
+      deletedBarcodes,
+      generateBarcodeFn: generateBarcodeId
+    });
+
+    if (!plan.ok) {
+      setRecCommitError((plan.errors || ['Could not validate reconciliation changes.']).join(' '));
+      return;
     }
 
-    if (onUpdateInventory) {
-      await onUpdateInventory(updatedInv);
+    setRecCommitting(true);
+    try {
+      // 1. Save patched existing rolls (including any made 0)
+      if (plan.rollPatches.length > 0) {
+        const patchedRollObjects = plan.rollPatches.map((p) => p.roll);
+        if (onUpdateInventoryRolls) {
+          await onUpdateInventoryRolls(patchedRollObjects);
+        } else if (onPatchInventoryRoll) {
+          for (const p of plan.rollPatches) {
+            await onPatchInventoryRoll(p.barcode, p.patch);
+          }
+        } else {
+          for (const p of plan.rollPatches) {
+            await setInventoryRollAvailability(p.barcode, p.patch);
+          }
+        }
+      }
+
+      // 2. Save newly added film rolls
+      for (const addedRoll of plan.newRolls) {
+        if (onAddRoll) {
+          await onAddRoll(addedRoll);
+        }
+      }
+
+      // 3. Persist updated Inventory items & Purchase Valuations (plus any synthesized SKU items)
+      if (onUpdateInventory) {
+        await onUpdateInventory(plan.nextInventoryList);
+      } else if (onSaveInventoryItem) {
+        for (const itemObj of [...plan.updatedInventoryItems, ...plan.newInventoryItems]) {
+          await onSaveInventoryItem(itemObj);
+        }
+      }
+
+      // 4. Persist per-barcode Item Ledger Adjustments + Reconciliation Session Record
+      const recordsToSave = [...plan.newAdjustments, plan.sessionRecord];
+      const rowsForDb = recordsToSave.map((rec) => ({
+        ...payloadRow(rec, 'stock_adjustments'),
+        updated_at: new Date().toISOString()
+      }));
+      const { error: adjError } = await supabase
+        .from('stock_adjustments')
+        .upsert(rowsForDb, { onConflict: 'id' });
+      if (adjError) throw adjError;
+
+      setStockLedgerAdjustments((prev) => [
+        plan.sessionRecord,
+        ...plan.newAdjustments,
+        ...(prev || []).filter((existing) => !recordsToSave.some((r) => r.id === existing.id))
+      ]);
+
+      // Reset draft state & surface Summary PDF + Reconciliation Record link
+      setPhysicalCounts({});
+      setRollRateEdits({});
+      setPendingAddedRolls([]);
+      setRecNotes('');
+      setLastCommittedRecSession({
+        ...plan.sessionRecord,
+        createdRolls: plan.newRolls
+      });
+      setSelectedRecSessionForPDF(plan.sessionRecord);
+    } catch (err) {
+      console.error(err);
+      setRecCommitError(`Reconciliation commit failed: ${describeSaveError(err)}`);
+    } finally {
+      setRecCommitting(false);
     }
-    alert("Monthly Physical Stock Reconciliation completed successfully! System available stock and audit ledger updated.");
+  };
+
+  const handleOpenEditRecLedgerDetails = (tx, ownerItem) => {
+    const adj = tx?.rawAdjustment || (stockLedgerAdjustments || []).find((a) => `ADJ_${a.id}` === tx?.txId);
+    if (!adj) return;
+    setEditingRecLedgerAdj({ adjustment: adj, item: ownerItem });
+    setRecLedgerPurchaseDraft({
+      vendorName: adj.vendorName || ownerItem?.lastVendor || '',
+      purchaseRatePerKg:
+        Number(adj.purchaseRatePerKg ?? adj.unitPrice ?? adj.ratePerKg ?? 0) > 0
+          ? String(adj.purchaseRatePerKg ?? adj.unitPrice ?? adj.ratePerKg)
+          : '',
+      invoiceNo: adj.invoiceNo || '',
+      batchNo: adj.batchNo || '',
+      saving: false,
+      error: ''
+    });
+  };
+
+  const handleSaveRecLedgerPurchaseDetails = async (e) => {
+    if (e) e.preventDefault();
+    if (!editingRecLedgerAdj || recLedgerPurchaseDraft.saving) return;
+    const rateNum = parseFloat(recLedgerPurchaseDraft.purchaseRatePerKg);
+    if (recLedgerPurchaseDraft.purchaseRatePerKg !== '' && (isNaN(rateNum) || rateNum < 0)) {
+      setRecLedgerPurchaseDraft((prev) => ({ ...prev, error: 'Enter a valid non-negative Purchase Rate (₹/kg).' }));
+      return;
+    }
+
+    setRecLedgerPurchaseDraft((prev) => ({ ...prev, saving: true, error: '' }));
+    try {
+      const targetRawItem =
+        (inventory || []).find((i) => String(i.id) === String(editingRecLedgerAdj.adjustment?.itemId)) ||
+        (inventory || []).find((i) => String(i.id) === String(editingRecLedgerAdj.item?.primaryId || editingRecLedgerAdj.item?.id));
+
+      const result = applyReconciliationPurchaseDetailsUpdate({
+        adjustment: editingRecLedgerAdj.adjustment,
+        item: targetRawItem,
+        inventoryRolls,
+        vendorName: recLedgerPurchaseDraft.vendorName,
+        purchaseRatePerKg: recLedgerPurchaseDraft.purchaseRatePerKg,
+        invoiceNo: recLedgerPurchaseDraft.invoiceNo,
+        batchNo: recLedgerPurchaseDraft.batchNo,
+        actor: loggedInActorLabel(currentUser),
+        now: new Date()
+      });
+
+      const parentSession = reconciliationSessions.find(
+        (s) =>
+          s.id === result.updatedAdjustment.reconciliationId ||
+          s.reconciliationNo === result.updatedAdjustment.reconciliationId
+      );
+      let updatedSession = null;
+      if (parentSession && Array.isArray(parentSession.changes)) {
+        const nextChanges = parentSession.changes.map((c) => {
+          if (c.adjustmentId !== result.updatedAdjustment.id && c.barcode !== result.updatedAdjustment.barcode) {
+            return c;
+          }
+          const afterKg = Number(c.afterQtyKg || 0);
+          const nextRate = Number(result.updatedAdjustment.purchaseRatePerKg || 0);
+          const nextValAfter = Number((afterKg * nextRate).toFixed(2));
+          const valBefore = Number(c.valuationBefore || 0);
+          return {
+            ...c,
+            ratePerKg: nextRate,
+            vendorName: result.updatedAdjustment.vendorName || '',
+            invoiceNo: result.updatedAdjustment.invoiceNo || '',
+            batchNo: result.updatedAdjustment.batchNo || '',
+            valuationAfter: nextValAfter,
+            valuationDelta: Number((nextValAfter - valBefore).toFixed(2))
+          };
+        });
+        updatedSession = { ...parentSession, changes: nextChanges };
+      }
+
+      const toUpsert = [result.updatedAdjustment, ...(updatedSession ? [updatedSession] : [])].map((rec) => ({
+        ...payloadRow(rec, 'stock_adjustments'),
+        updated_at: new Date().toISOString()
+      }));
+      const { error: upsertErr } = await supabase
+        .from('stock_adjustments')
+        .upsert(toUpsert, { onConflict: 'id' });
+      if (upsertErr) throw upsertErr;
+
+      if (result.updatedRoll && onUpdateRoll) {
+        await onUpdateRoll(result.updatedRoll);
+      }
+
+      if (result.updatedItem) {
+        if (onSaveInventoryItem) {
+          await onSaveInventoryItem(result.updatedItem);
+        } else if (onUpdateInventory) {
+          await onUpdateInventory(
+            (inventory || []).map((inv) =>
+              String(inv.id) === String(result.updatedItem.id) ? result.updatedItem : inv
+            )
+          );
+        }
+      }
+
+      setStockLedgerAdjustments((prev) =>
+        (prev || []).map((row) => {
+          if (row.id === result.updatedAdjustment.id) return result.updatedAdjustment;
+          if (updatedSession && row.id === updatedSession.id) return updatedSession;
+          return row;
+        })
+      );
+
+      setEditingRecLedgerAdj(null);
+    } catch (err) {
+      setRecLedgerPurchaseDraft((prev) => ({
+        ...prev,
+        saving: false,
+        error: describeSaveError(err)
+      }));
+    }
   };
 
   const downloadCsvFile = (filename, csvText) => {
@@ -4891,38 +5219,52 @@ export default function InventoryManagement({
     });
   }, [unifiedIssuedPOs, poStatusFilter, poSearchTerm]);
 
-  const filteredRecItems = useMemo(() => {
-    return (safeInventory || []).filter(item => {
-      const physicalVal = physicalCounts[item.id] !== undefined ? physicalCounts[item.id] : item.availableQtyKg;
-      const diff = physicalVal - item.availableQtyKg;
+  const allReconciliationRollRows = useMemo(() => buildReconciliationRollRows({
+    inventoryRolls,
+    inventory: safeInventory,
+    deletedBarcodes,
+    includeZeroAndHold: true
+  }), [inventoryRolls, safeInventory, deletedBarcodes]);
 
-      // 1. Search Filter
-      if (recSearchTerm && recSearchTerm.trim()) {
-        const q = recSearchTerm.toLowerCase().trim();
-        const matchId = String(item.id || '').toLowerCase().includes(q);
-        const matchFilm = (item.filmType || '').toLowerCase().includes(q);
-        const matchName = (item.itemName || '').toLowerCase().includes(q);
-        const matchCategory = (item.category || '').toLowerCase().includes(q);
-        const matchSpec = `${item.micron || ''} ${item.widthMm || ''}`.toLowerCase().includes(q);
-        const matchLoc = (item.location || '').toLowerCase().includes(q);
-        const matchBatch = (item.lastBatch || '').toLowerCase().includes(q);
-        if (!matchId && !matchFilm && !matchName && !matchCategory && !matchSpec && !matchLoc && !matchBatch) return false;
-      }
+  const visibleReconciliationRollRows = useMemo(() => buildReconciliationRollRows({
+    inventoryRolls,
+    inventory: safeInventory,
+    deletedBarcodes,
+    includeZeroAndHold: recIncludeZeroAndHold
+  }), [inventoryRolls, safeInventory, deletedBarcodes, recIncludeZeroAndHold]);
 
-      // 2. Status Filter
-      if (recStatusFilter === 'DISCREPANCY' && diff === 0) return false;
-      if (recStatusFilter === 'SHORTAGE' && diff >= 0) return false;
-      if (recStatusFilter === 'SURPLUS' && diff <= 0) return false;
-      if (recStatusFilter === 'MATCHED' && diff !== 0) return false;
+  const filteredRecItems = useMemo(() => filterReconciliationRows(visibleReconciliationRollRows, {
+    physicalCounts,
+    searchTerm: recSearchTerm,
+    statusFilter: recStatusFilter,
+    substrateFilter: recSubstrateFilter,
+    rollKindFilter: recRollKindFilter
+  }), [visibleReconciliationRollRows, physicalCounts, recSearchTerm, recStatusFilter, recSubstrateFilter, recRollKindFilter]);
 
-      // 3. Substrate Filter
-      if (recSubstrateFilter !== 'ALL') {
-        if ((item.filmType || '').toLowerCase() !== recSubstrateFilter.toLowerCase()) return false;
-      }
+  const recSummary = useMemo(() => summarizeReconciliationRows(
+    visibleReconciliationRollRows,
+    physicalCounts,
+    rollRateEdits,
+    pendingAddedRolls
+  ), [visibleReconciliationRollRows, physicalCounts, rollRateEdits, pendingAddedRolls]);
 
-      return true;
+  const filteredRecRecords = useMemo(() => {
+    const q = (recRecordsSearch || '').trim().toLowerCase();
+    const fromMs = recRecordsDateFrom ? new Date(recRecordsDateFrom).setHours(0, 0, 0, 0) : null;
+    const toMs = recRecordsDateTo ? new Date(recRecordsDateTo).setHours(23, 59, 59, 999) : null;
+
+    return (reconciliationSessions || []).filter((rec) => {
+      const stamp = new Date(rec.committedAt || rec.date || 0).getTime();
+      if (fromMs !== null && stamp < fromMs) return false;
+      if (toMs !== null && stamp > toMs) return false;
+      if (!q) return true;
+      const changesBlob = (rec.changes || [])
+        .map((c) => `${c.barcode || ''} ${c.filmType || ''} ${c.itemName || ''} ${c.vendorName || ''} ${c.invoiceNo || ''}`)
+        .join(' ');
+      const blob = `${rec.reconciliationNo || rec.id || ''} ${rec.committedBy || ''} ${rec.notes || ''} ${changesBlob}`.toLowerCase();
+      return blob.includes(q);
     });
-  }, [safeInventory, physicalCounts, recSearchTerm, recStatusFilter, recSubstrateFilter]);
+  }, [reconciliationSessions, recRecordsSearch, recRecordsDateFrom, recRecordsDateTo]);
 
   // Unique Vendors list for GRN Filter
   const uniqueGrnVendors = useMemo(() => {
@@ -5049,12 +5391,21 @@ export default function InventoryManagement({
   const poPagination = usePagination(filteredPOs, 50);
   const dispatchPagination = usePagination(dispatchShipments || [], 50);
   const recPagination = usePagination(filteredRecItems, 50);
+  const recRecordsPagination = usePagination(filteredRecRecords, 25);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
       {/* GRN PDF View Modal */}
       {selectedGRNForPDF && (
         <GRNPDF grnData={selectedGRNForPDF} onClose={() => setSelectedGRNForPDF(null)} />
+      )}
+
+      {/* Reconciliation Summary PDF Modal */}
+      {selectedRecSessionForPDF && (
+        <ReconciliationSummaryPDF
+          record={selectedRecSessionForPDF}
+          onClose={() => setSelectedRecSessionForPDF(null)}
+        />
       )}
 
       {/* Purchase Order PDF View Modal */}
@@ -5387,8 +5738,19 @@ export default function InventoryManagement({
           <button className={`tab-pill ${(pendingQCGRNs || []).length > 0 ? 'red-tab' : ''} ${activeTab === 'qc_approval' ? 'active' : ''}`} onClick={() => handleTabClick('qc_approval')}>
             🧪 QC Approval Lab ({(pendingQCGRNs || []).length} Pending)
           </button>
-          <button className={`tab-pill ${activeTab === 'reconciliation' ? 'active' : ''}`} onClick={() => handleTabClick('reconciliation')}>
+          <button
+            className={`tab-pill ${activeTab === 'reconciliation' ? 'active' : ''}`}
+            data-testid="inventory-tab-reconciliation"
+            onClick={() => handleTabClick('reconciliation')}
+          >
             <FileSpreadsheet size={16} /> Barcode Stock Reconciliation
+          </button>
+          <button
+            className={`tab-pill ${activeTab === 'reconciliation_records' ? 'active' : ''}`}
+            data-testid="inventory-tab-reconciliation-records"
+            onClick={() => handleTabClick('reconciliation_records')}
+          >
+            <ClipboardList size={16} style={{ color: '#2563eb' }} /> Reconciliation Records ({reconciliationSessions.length})
           </button>
         </div>
       </div>
@@ -6667,111 +7029,277 @@ export default function InventoryManagement({
 
 
 
-      {/* TAB 4: PHYSICAL STOCK RECONCILIATION */}
+      {/* TAB 4: BARCODE STOCK RECONCILIATION (INDIVIDUAL FILM BARCODES) */}
       {activeTab === 'reconciliation' && (() => {
-        // Unique film substrate options for filter dropdown
-        const uniqueFilmSubstrates = Array.from(new Set(inventory.map(item => item.filmType))).filter(Boolean);
-
-        // Compute audit stats across all inventory items
-        let matchedCount = 0;
-        let shortageCount = 0;
-        let surplusCount = 0;
-        let totalNetShortageKg = 0;
-        let totalNetSurplusKg = 0;
-
-        inventory.forEach(item => {
-          const physicalVal = physicalCounts[item.id] !== undefined ? physicalCounts[item.id] : item.availableQtyKg;
-          const diff = physicalVal - item.availableQtyKg;
-          if (diff === 0) matchedCount++;
-          else if (diff < 0) {
-            shortageCount++;
-            totalNetShortageKg += Math.abs(diff);
-          } else {
-            surplusCount++;
-            totalNetSurplusKg += diff;
-          }
-        });
+        const uniqueFilmSubstrates = Array.from(
+          new Set(
+            allReconciliationRollRows
+              .map((row) => row.filmType)
+              .filter(Boolean)
+          )
+        ).sort();
 
         return (
-          <div className="glass-panel" style={{ padding: '24px' }}>
+          <div className="glass-panel" style={{ padding: '24px' }} data-testid="barcode-reconciliation-panel">
             {/* Header Action Bar */}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '16px' }}>
               <div>
-                <h3 style={{ fontSize: '1.3rem', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <FileSpreadsheet size={24} style={{ color: 'var(--accent-color)' }} /> Monthly Physical Stock Reconciliation
+                <h3 style={{ fontSize: '1.3rem', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
+                  <FileSpreadsheet size={24} style={{ color: 'var(--accent-color)' }} /> Barcode Stock Reconciliation (All Film Rolls)
                 </h3>
-                <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '4px' }}>
-                  Download stock audit sheet template (Excel/CSV), input physical counts, and reconcile inventory variances.
+                <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '4px', marginBottom: 0 }}>
+                  Verify each individual roll barcode (including <strong>-BAL</strong> balance rolls). Set missing rolls to <strong>0</strong>, add newly discovered rolls with vendor &amp; purchase rate, and commit to update ledgers, inventory, valuation &amp; generate summary PDF.
                 </p>
               </div>
 
-              <div style={{ display: 'flex', gap: '12px' }}>
-                <button className="btn-secondary" onClick={downloadReconciliationTemplate}>
-                  <Download size={16} /> Download Sample Excel/CSV
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => handleTabClick('reconciliation_records')}
+                >
+                  <ClipboardList size={16} /> Reconciliation Records ({reconciliationSessions.length})
                 </button>
-
-                <label className="btn-primary" style={{ cursor: 'pointer' }}>
-                  <Upload size={16} /> Upload Filled Physical Stock Sheet (.csv)
+                <button type="button" className="btn-secondary" onClick={downloadReconciliationTemplate}>
+                  <Download size={16} /> Download Barcode CSV
+                </button>
+                <label className="btn-secondary" style={{ cursor: 'pointer', marginBottom: 0 }}>
+                  <Upload size={16} /> Upload Filled CSV
                   <input type="file" accept=".csv" style={{ display: 'none' }} onChange={handleFileUpload} />
                 </label>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ background: '#059669', borderColor: '#059669' }}
+                  data-testid="rec-add-new-roll-btn"
+                  onClick={() => handleOpenAddRecRollModal()}
+                >
+                  <Plus size={16} /> Add New Roll Barcode
+                </button>
               </div>
             </div>
+
+            {/* Post-Commit Success Banner */}
+            {lastCommittedRecSession && (
+              <div
+                style={{
+                  background: '#ecfdf5',
+                  border: '1px solid #86efac',
+                  borderRadius: '10px',
+                  padding: '12px 16px',
+                  marginBottom: '18px',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '12px'
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: '800', color: '#065f46', fontSize: '0.95rem' }}>
+                    Reconciliation Committed: {lastCommittedRecSession.reconciliationNo}
+                  </div>
+                  <div style={{ fontSize: '0.8rem', color: '#047857', marginTop: '2px' }}>
+                    {lastCommittedRecSession.summary?.changedCount || 0} barcode(s) updated · Committed by <strong>{lastCommittedRecSession.committedBy}</strong> on {formatPlantDateTime(lastCommittedRecSession.committedAt)} · Purchase Valuation: ₹{(lastCommittedRecSession.summary?.totalAfterValuation || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    style={{ background: '#047857', borderColor: '#047857', padding: '6px 12px', fontSize: '0.8rem' }}
+                    onClick={() => setSelectedRecSessionForPDF(lastCommittedRecSession)}
+                  >
+                    <Printer size={14} /> View / Print Summary PDF
+                  </button>
+                  {Array.isArray(lastCommittedRecSession.createdRolls) && lastCommittedRecSession.createdRolls.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ padding: '6px 12px', fontSize: '0.8rem' }}
+                      onClick={() => setSelectedRollForBarcodeModal(lastCommittedRecSession.createdRolls)}
+                    >
+                      <QrCode size={14} /> Print New Roll Stickers ({lastCommittedRecSession.createdRolls.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ padding: '6px 12px', fontSize: '0.8rem' }}
+                    onClick={() => handleTabClick('reconciliation_records')}
+                  >
+                    Open Reconciliation Records
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ padding: '6px 10px', fontSize: '0.8rem' }}
+                    onClick={() => setLastCommittedRecSession(null)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Reconciliation KPI Summary Cards */}
-            <div className="glass-card" style={{ background: '#f8fafc', display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '12px', padding: '14px', marginBottom: '20px' }}>
+            <div className="glass-card" style={{ background: '#f8fafc', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '12px', padding: '14px', marginBottom: '20px' }}>
               <div>
-                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Total Audit Items</span>
+                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Total Film Barcodes</span>
                 <div style={{ fontSize: '1.2rem', fontWeight: '800', color: '#0f172a', marginTop: '2px' }}>
-                  {(inventory || []).length} SKUs
+                  {recSummary.totalCount} Rolls
+                </div>
+                <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                  {recSummary.balanceRollCount} Balance (-BAL) · {recSummary.totalSystemKg.toFixed(1)} kg sys
                 </div>
               </div>
 
               <div>
-                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Matched Stocks</span>
+                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Matched Rolls</span>
                 <div style={{ fontSize: '1.2rem', fontWeight: '800', color: '#059669', marginTop: '2px' }}>
-                  {matchedCount} Items
+                  {recSummary.matchedCount} Barcodes
                 </div>
               </div>
 
               <div>
-                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Shortages / Losses</span>
+                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Deducted / Made 0</span>
                 <div style={{ fontSize: '1.2rem', fontWeight: '800', color: '#dc2626', marginTop: '2px' }}>
-                  {shortageCount} SKUs <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>(-{totalNetShortageKg.toFixed(1)}kg)</span>
+                  {recSummary.shortageCount} Rolls <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>(-{recSummary.totalShortageKg.toFixed(1)} kg)</span>
+                </div>
+                <div style={{ fontSize: '0.74rem', color: '#991b1b' }}>
+                  {recSummary.removedCount} removed (set to 0 kg)
                 </div>
               </div>
 
               <div>
-                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Surplus / Gains</span>
+                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Added / New Barcodes</span>
                 <div style={{ fontSize: '1.2rem', fontWeight: '800', color: '#2563eb', marginTop: '2px' }}>
-                  {surplusCount} SKUs <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>(+{totalNetSurplusKg.toFixed(1)}kg)</span>
+                  {recSummary.surplusCount} Rolls <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>(+{recSummary.totalSurplusKg.toFixed(1)} kg)</span>
+                </div>
+                <div style={{ fontSize: '0.74rem', color: '#1e40af' }}>
+                  {recSummary.newBarcodesCount} brand new barcode(s)
                 </div>
               </div>
 
               <div>
-                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Discrepancies Ratio</span>
-                <div style={{ fontSize: '1.2rem', fontWeight: '800', color: (shortageCount + surplusCount) > 0 ? '#d97706' : '#059669', marginTop: '2px' }}>
-                  {(inventory || []).length > 0 ? (((shortageCount + surplusCount) / (inventory || []).length) * 100).toFixed(0) : 0}% Variance
+                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Est. Valuation Change</span>
+                <div style={{ fontSize: '1.2rem', fontWeight: '800', color: recSummary.netValuationDelta >= 0 ? '#047857' : '#dc2626', marginTop: '2px' }}>
+                  {recSummary.netValuationDelta >= 0 ? '+' : '-'}₹ {Math.abs(recSummary.netValuationDelta).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+                <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                  {recSummary.changedCount} pending change(s)
                 </div>
               </div>
             </div>
+
+            {/* Draft Audit Notes + Toggle */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginBottom: '14px', background: '#f8fafc', padding: '12px 14px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+              <div style={{ flex: '1 1 320px' }}>
+                <label style={{ fontSize: '0.76rem', fontWeight: '700', color: '#475569', display: 'block', marginBottom: '4px' }}>
+                  Reconciliation Remarks / Audit Reason (saved on Ledger &amp; Summary PDF)
+                </label>
+                <input
+                  type="text"
+                  className="form-control"
+                  style={{ fontSize: '0.85rem', padding: '6px 10px' }}
+                  placeholder="e.g. Month-end physical warehouse audit across Store Bay A-C"
+                  value={recNotes}
+                  onChange={(e) => setRecNotes(e.target.value)}
+                />
+              </div>
+
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.83rem', fontWeight: '600', color: '#334155', marginTop: '18px' }}>
+                <input
+                  type="checkbox"
+                  checked={recIncludeZeroAndHold}
+                  onChange={(e) => setRecIncludeZeroAndHold(e.target.checked)}
+                />
+                Show 0-kg &amp; QC Hold rolls
+              </label>
+            </div>
+
+            {pendingAddedRolls.length > 0 && (
+              <div style={{ marginBottom: '18px', background: '#f0fdf4', border: '1px solid #86efac', borderRadius: '10px', padding: '14px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+                  <div style={{ fontWeight: '800', color: '#166534', fontSize: '0.92rem' }}>
+                    Newly Added Barcodes Pending Commit ({pendingAddedRolls.length}) — Will post &apos;Added in Physical Reconciliation&apos; to Item Ledger
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ fontSize: '0.76rem', padding: '4px 10px' }}
+                    onClick={() => handleOpenAddRecRollModal()}
+                  >
+                    + Add Another Roll
+                  </button>
+                </div>
+                <div style={{ overflowX: 'auto', borderRadius: '8px', border: '1px solid #bbf7d0', background: '#ffffff' }}>
+                  <table className="data-table" style={{ fontSize: '0.82rem' }}>
+                    <thead>
+                      <tr style={{ background: '#dcfce7' }}>
+                        <th>Generated Barcode</th>
+                        <th>Film &amp; Specs</th>
+                        <th>Added Qty (Kg)</th>
+                        <th>Vendor</th>
+                        <th>Purchase Rate (₹/Kg)</th>
+                        <th>Invoice / Batch</th>
+                        <th style={{ width: '90px' }}>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pendingAddedRolls.map((draft) => (
+                        <tr key={draft.draftId}>
+                          <td><code style={{ fontWeight: '800', color: '#065f46' }}>{draft.barcode}</code></td>
+                          <td>
+                            <div style={{ fontWeight: '700' }}>{draft.itemName || `${draft.filmType} ${draft.micron}µ × ${draft.widthMm}mm`}</div>
+                            <div style={{ fontSize: '0.73rem', color: '#64748b' }}>
+                              {draft.filmType} · {draft.micron}µ × {draft.widthMm}mm · {draft.lengthMeters ? `${draft.lengthMeters} m` : ''} · {draft.locationBay}
+                            </div>
+                          </td>
+                          <td style={{ fontWeight: '800', color: '#059669' }}>+{Number(draft.netWeightKg).toFixed(2)} kg</td>
+                          <td>{draft.vendorName || <span style={{ color: '#94a3b8' }}>Can be added in Ledger</span>}</td>
+                          <td style={{ fontWeight: '700' }}>
+                            {Number(draft.purchaseRatePerKg) > 0
+                              ? `₹ ${Number(draft.purchaseRatePerKg).toFixed(2)}/kg`
+                              : <span style={{ color: '#d97706' }}>Pending (add in Ledger)</span>}
+                          </td>
+                          <td>
+                            {[draft.invoiceNo && `Inv: ${draft.invoiceNo}`, draft.batchNo && `Batch: ${draft.batchNo}`].filter(Boolean).join(' · ') || '—'}
+                          </td>
+                          <td>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              style={{ padding: '3px 8px', fontSize: '0.75rem', color: '#dc2626', borderColor: '#fecaca' }}
+                              onClick={() => handleRemovePendingAddedRoll(draft.draftId)}
+                            >
+                              Remove
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
 
             {/* Search Bar & Filter Controls Toolbar */}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px', background: '#ffffff', padding: '12px 16px', borderRadius: '10px', border: '1px solid var(--border-color)' }}>
-              
-              {/* Search Box */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: 1, minWidth: '260px' }}>
-                <div style={{ position: 'relative', width: '100%', maxWidth: '320px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: 1, minWidth: '250px' }}>
+                <div style={{ position: 'relative', width: '100%', maxWidth: '340px' }}>
                   <Search size={15} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
                   <input
                     type="text"
                     className="form-control"
-                    style={{ paddingLeft: '32px', paddingRight: '10px', paddingTop: '6px', paddingBottom: '6px', fontSize: '0.85rem' }}
-                    placeholder="Search Inventory ID, Substrate, Micron/Width..."
+                    style={{ paddingLeft: '32px', paddingRight: '26px', paddingTop: '6px', paddingBottom: '6px', fontSize: '0.85rem' }}
+                    placeholder="Scan / search Barcode, Orig Barcode, Film, Micron, Batch..."
                     value={recSearchTerm}
-                    onChange={e => setRecSearchTerm(e.target.value)}
+                    onChange={(e) => setRecSearchTerm(e.target.value)}
                   />
                   {recSearchTerm && (
-                    <button 
+                    <button
+                      type="button"
                       onClick={() => setRecSearchTerm('')}
                       style={{ position: 'absolute', right: '8px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}
                     >
@@ -6781,121 +7309,65 @@ export default function InventoryManagement({
                 </div>
               </div>
 
-              {/* Status & Substrate Filters */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-                
-                {/* Status Filter Pills */}
-                <div style={{ display: 'flex', gap: '4px', background: '#f1f5f9', padding: '3px', borderRadius: '8px' }}>
-                  <button
-                    type="button"
-                    style={{
-                      padding: '4px 10px',
-                      fontSize: '0.78rem',
-                      borderRadius: '6px',
-                      border: 'none',
-                      cursor: 'pointer',
-                      fontWeight: recStatusFilter === 'ALL' ? '700' : '500',
-                      background: recStatusFilter === 'ALL' ? '#ffffff' : 'transparent',
-                      color: recStatusFilter === 'ALL' ? '#0f172a' : 'var(--text-secondary)',
-                      boxShadow: recStatusFilter === 'ALL' ? '0 1px 2px rgba(0,0,0,0.05)' : 'none'
-                    }}
-                    onClick={() => setRecStatusFilter('ALL')}
-                  >
-                    All ({(inventory || []).length})
-                  </button>
-
-                  <button
-                    type="button"
-                    style={{
-                      padding: '4px 10px',
-                      fontSize: '0.78rem',
-                      borderRadius: '6px',
-                      border: 'none',
-                      cursor: 'pointer',
-                      fontWeight: recStatusFilter === 'DISCREPANCY' ? '700' : '500',
-                      background: recStatusFilter === 'DISCREPANCY' ? '#ffffff' : 'transparent',
-                      color: recStatusFilter === 'DISCREPANCY' ? '#d97706' : 'var(--text-secondary)',
-                      boxShadow: recStatusFilter === 'DISCREPANCY' ? '0 1px 2px rgba(0,0,0,0.05)' : 'none'
-                    }}
-                    onClick={() => setRecStatusFilter('DISCREPANCY')}
-                  >
-                    ⚠️ Discrepancies ({shortageCount + surplusCount})
-                  </button>
-
-                  <button
-                    type="button"
-                    style={{
-                      padding: '4px 10px',
-                      fontSize: '0.78rem',
-                      borderRadius: '6px',
-                      border: 'none',
-                      cursor: 'pointer',
-                      fontWeight: recStatusFilter === 'SHORTAGE' ? '700' : '500',
-                      background: recStatusFilter === 'SHORTAGE' ? '#ffffff' : 'transparent',
-                      color: recStatusFilter === 'SHORTAGE' ? '#dc2626' : 'var(--text-secondary)',
-                      boxShadow: recStatusFilter === 'SHORTAGE' ? '0 1px 2px rgba(0,0,0,0.05)' : 'none'
-                    }}
-                    onClick={() => setRecStatusFilter('SHORTAGE')}
-                  >
-                    🔻 Shortage ({shortageCount})
-                  </button>
-
-                  <button
-                    type="button"
-                    style={{
-                      padding: '4px 10px',
-                      fontSize: '0.78rem',
-                      borderRadius: '6px',
-                      border: 'none',
-                      cursor: 'pointer',
-                      fontWeight: recStatusFilter === 'SURPLUS' ? '700' : '500',
-                      background: recStatusFilter === 'SURPLUS' ? '#ffffff' : 'transparent',
-                      color: recStatusFilter === 'SURPLUS' ? '#2563eb' : 'var(--text-secondary)',
-                      boxShadow: recStatusFilter === 'SURPLUS' ? '0 1px 2px rgba(0,0,0,0.05)' : 'none'
-                    }}
-                    onClick={() => setRecStatusFilter('SURPLUS')}
-                  >
-                    🟢 Surplus ({surplusCount})
-                  </button>
-
-                  <button
-                    type="button"
-                    style={{
-                      padding: '4px 10px',
-                      fontSize: '0.78rem',
-                      borderRadius: '6px',
-                      border: 'none',
-                      cursor: 'pointer',
-                      fontWeight: recStatusFilter === 'MATCHED' ? '700' : '500',
-                      background: recStatusFilter === 'MATCHED' ? '#ffffff' : 'transparent',
-                      color: recStatusFilter === 'MATCHED' ? '#059669' : 'var(--text-secondary)',
-                      boxShadow: recStatusFilter === 'MATCHED' ? '0 1px 2px rgba(0,0,0,0.05)' : 'none'
-                    }}
-                    onClick={() => setRecStatusFilter('MATCHED')}
-                  >
-                    ✅ Matched ({matchedCount})
-                  </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: '4px', background: '#f1f5f9', padding: '3px', borderRadius: '8px', flexWrap: 'wrap' }}>
+                  {[
+                    { key: 'ALL', label: `All (${visibleReconciliationRollRows.length})`, color: '#0f172a' },
+                    { key: 'DISCREPANCY', label: `Changed (${recSummary.shortageCount + (recSummary.surplusCount - recSummary.newBarcodesCount)})`, color: '#d97706' },
+                    { key: 'REMOVED', label: `Made 0 (${recSummary.removedCount})`, color: '#b91c1c' },
+                    { key: 'SHORTAGE', label: `Shortage (${recSummary.shortageCount})`, color: '#dc2626' },
+                    { key: 'SURPLUS', label: `Added (${recSummary.surplusCount - recSummary.newBarcodesCount})`, color: '#2563eb' },
+                    { key: 'MATCHED', label: `Matched (${recSummary.matchedCount})`, color: '#059669' }
+                  ].map((pill) => (
+                    <button
+                      key={pill.key}
+                      type="button"
+                      style={{
+                        padding: '4px 10px',
+                        fontSize: '0.78rem',
+                        borderRadius: '6px',
+                        border: 'none',
+                        cursor: 'pointer',
+                        fontWeight: recStatusFilter === pill.key ? '700' : '500',
+                        background: recStatusFilter === pill.key ? '#ffffff' : 'transparent',
+                        color: recStatusFilter === pill.key ? pill.color : 'var(--text-secondary)',
+                        boxShadow: recStatusFilter === pill.key ? '0 1px 2px rgba(0,0,0,0.05)' : 'none'
+                      }}
+                      onClick={() => setRecStatusFilter(pill.key)}
+                    >
+                      {pill.label}
+                    </button>
+                  ))}
                 </div>
 
-                {/* Substrate Dropdown Filter */}
+                <select
+                  className="form-control"
+                  style={{ width: '140px', padding: '5px 8px', fontSize: '0.8rem' }}
+                  value={recRollKindFilter}
+                  onChange={(e) => setRecRollKindFilter(e.target.value)}
+                >
+                  <option value="ALL">All Roll Types</option>
+                  <option value="RM">Master / RM Rolls</option>
+                  <option value="BAL">Balance Rolls (-BAL)</option>
+                </select>
+
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <Filter size={14} style={{ color: 'var(--text-muted)' }} />
                   <SearchableSelect
                     className="form-control"
-                    style={{ width: '160px' }}
+                    style={{ width: '155px' }}
                     triggerStyle={{ padding: '5px 10px', fontSize: '0.8rem' }}
                     value={recSubstrateFilter}
-                    onChange={e => setRecSubstrateFilter(e.target.value)}
+                    onChange={(e) => setRecSubstrateFilter(e.target.value)}
                   >
                     <option value="ALL">All Substrates</option>
-                    {uniqueFilmSubstrates.map(film => (
+                    {uniqueFilmSubstrates.map((film) => (
                       <option key={film} value={film}>{film} Film</option>
                     ))}
                   </SearchableSelect>
                 </div>
 
-                {/* Reset Filters button if any filter is active */}
-                {(recSearchTerm || recStatusFilter !== 'ALL' || recSubstrateFilter !== 'ALL') && (
+                {(recSearchTerm || recStatusFilter !== 'ALL' || recSubstrateFilter !== 'ALL' || recRollKindFilter !== 'ALL') && (
                   <button
                     type="button"
                     className="btn-secondary"
@@ -6904,41 +7376,49 @@ export default function InventoryManagement({
                       setRecSearchTerm('');
                       setRecStatusFilter('ALL');
                       setRecSubstrateFilter('ALL');
+                      setRecRollKindFilter('ALL');
                     }}
                   >
                     Clear Filters
                   </button>
                 )}
-
               </div>
             </div>
 
-            {/* Variance Table */}
+            {recCommitError && (
+              <div style={{ marginBottom: '14px', padding: '10px 14px', borderRadius: '8px', background: '#fef2f2', border: '1px solid #fca5a5', color: '#991b1b', fontSize: '0.85rem', fontWeight: '600' }}>
+                {recCommitError}
+              </div>
+            )}
+
+            {/* Barcode-Level Reconciliation Table */}
             <div style={{ overflowX: 'auto', border: '1px solid var(--border-color)', borderRadius: '8px' }}>
               <table className="data-table">
                 <thead>
                   <tr style={{ background: '#f8fafc' }}>
-                    <th>Inventory ID</th>
-                    <th>Film Substrate</th>
-                    <th>Micron & Width</th>
+                    <th>Roll Barcode</th>
+                    <th>Film &amp; Specs</th>
+                    <th>Rate &amp; Purchase Info</th>
                     <th>System Stock (Kg)</th>
-                    <th style={{ width: '170px' }}>Physical Count (Kg)</th>
+                    <th style={{ width: '215px' }}>Physical Count (Kg)</th>
                     <th>Variance (Kg)</th>
-                    <th>Variance Status</th>
+                    <th>Status &amp; Quick Action</th>
                   </tr>
                 </thead>
                 <tbody>
                   {recPagination.paginatedItems.length === 0 ? (
                     <tr>
                       <td colSpan="7" style={{ textAlign: 'center', padding: '36px', color: 'var(--text-muted)' }}>
-                        <div>No physical stock reconciliation items match your search & filter parameters.</div>
-                        <button 
-                          className="btn-secondary" 
+                        <div>No film roll barcodes match your current filters.</div>
+                        <button
+                          type="button"
+                          className="btn-secondary"
                           style={{ marginTop: '10px', fontSize: '0.8rem', padding: '4px 12px' }}
                           onClick={() => {
                             setRecSearchTerm('');
                             setRecStatusFilter('ALL');
                             setRecSubstrateFilter('ALL');
+                            setRecRollKindFilter('ALL');
                           }}
                         >
                           Reset Filters
@@ -6946,38 +7426,201 @@ export default function InventoryManagement({
                       </td>
                     </tr>
                   ) : (
-                    recPagination.paginatedItems.map(item => {
-                      const physicalVal = physicalCounts[item.id] !== undefined ? physicalCounts[item.id] : item.availableQtyKg;
-                      const diff = physicalVal - item.availableQtyKg;
-                      const isFilm = (item.category || 'Film Substrates') === 'Film Substrates';
+                    recPagination.paginatedItems.map((row) => {
+                      const physicalVal = getRowPhysicalCount(row, physicalCounts);
+                      const variance = Number((physicalVal - row.systemQtyKg).toFixed(2));
+                      const kind = classifyRowVariance(row.systemQtyKg, physicalVal);
+                      const isSurplus = kind === 'SURPLUS';
+                      const rateEdit = rollRateEdits?.[row.barcode] || {};
 
                       return (
-                        <tr key={item.id} style={{ background: diff < 0 ? '#fff5f5' : (diff > 0 ? '#f0fdf4' : 'transparent') }}>
-                          <td style={{ fontWeight: '700', color: 'var(--accent-color)' }}>{item.id}</td>
-                          <td style={{ fontWeight: '600' }}>{displayItemName(item.itemName) || (isFilm ? `${item.filmType}` : (item.category || item.filmType || 'Stock Item'))}</td>
-                          <td>{isFilm && item.micron && item.micron !== '-' ? `${item.micron}µ / ${item.widthMm}mm` : '—'}</td>
-                          <td style={{ fontWeight: '700' }}>{(item.availableQtyKg ?? 0).toLocaleString()} {item.unit || 'kg'}</td>
-                          <td style={{ width: '170px' }}>
-                            <input 
-                              type="number" 
-                              step="0.1"
-                              className="form-control" 
-                              style={{ padding: '6px', fontWeight: '600', borderColor: diff !== 0 ? (diff > 0 ? '#059669' : '#dc2626') : 'var(--border-color)' }}
-                              value={physicalVal}
-                              onChange={e => setPhysicalCounts({ ...physicalCounts, [item.id]: parseFloat(e.target.value) || 0 })}
-                            />
-                          </td>
-                          <td style={{ fontWeight: '800', color: diff === 0 ? 'var(--text-secondary)' : (diff > 0 ? '#059669' : '#dc2626') }}>
-                            {diff > 0 ? `+${diff.toFixed(1)} kg` : `${diff.toFixed(1)} kg`}
-                          </td>
+                        <tr
+                          key={row.barcode}
+                          data-testid={`rec-roll-row-${row.barcode}`}
+                          style={{
+                            background:
+                              kind === 'REMOVED'
+                                ? '#fef2f2'
+                                : kind === 'SHORTAGE'
+                                  ? '#fff7ed'
+                                  : isSurplus
+                                    ? '#f0fdf4'
+                                    : 'transparent'
+                          }}
+                        >
                           <td>
-                            {diff === 0 ? (
-                              <span className="badge badge-us" style={{ background: '#ecfdf5', color: '#047857' }}>✅ MATCHED</span>
-                            ) : diff > 0 ? (
-                              <span className="badge badge-both" style={{ background: '#dbeafe', color: '#1e40af' }}>🟢 + GAIN (SURPLUS)</span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <code style={{ fontWeight: '800', fontSize: '0.84rem', color: '#0f172a', background: '#f1f5f9', padding: '2px 7px', borderRadius: '5px', border: '1px solid #cbd5e1' }}>
+                                {row.barcode}
+                              </code>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                style={{ padding: '2px 6px', fontSize: '0.7rem' }}
+                                title={`Print barcode sticker for ${row.barcode}`}
+                                onClick={() => setSelectedRollForBarcodeModal(row.roll)}
+                              >
+                                <Printer size={11} />
+                              </button>
+                            </div>
+                            <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', marginTop: '4px' }}>
+                              {row.isBalanceRoll && (
+                                <span className="badge" style={{ fontSize: '0.68rem', background: '#e0f2fe', color: '#0369a1', fontWeight: '700' }}>
+                                  BAL ROLL{row.originalBarcode ? ` ← ${row.originalBarcode}` : ''}
+                                </span>
+                              )}
+                              {row.isHoldOrZero && (
+                                <span className="badge" style={{ fontSize: '0.68rem', background: '#fef3c7', color: '#92400e', fontWeight: '700' }}>
+                                  {row.status || row.qcStatus}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+
+                          <td>
+                            <div style={{ fontWeight: '700', color: '#0f172a' }}>{displayItemName(row.itemName)}</div>
+                            <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                              <strong>{row.filmType || 'Film'}</strong> · {row.micron || '—'}µ × {row.widthMm || '—'}mm
+                              {row.locationBay ? ` · ${row.locationBay}` : ''}
+                              {row.batchNo ? ` · Batch: ${row.batchNo}` : ''}
+                            </div>
+                          </td>
+
+                          <td style={{ minWidth: '185px' }}>
+                            {isSurplus ? (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                                  <span style={{ fontSize: '0.72rem', color: '#047857', fontWeight: '700' }}>₹/kg:</span>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0"
+                                    className="form-control"
+                                    style={{ padding: '2px 6px', fontSize: '0.78rem', width: '92px' }}
+                                    placeholder={String(row.purchaseRatePerKg || 0)}
+                                    value={rateEdit.purchaseRatePerKg ?? ''}
+                                    onChange={(e) =>
+                                      setRollRateEdits((prev) => ({
+                                        ...prev,
+                                        [row.barcode]: { ...(prev[row.barcode] || {}), purchaseRatePerKg: e.target.value }
+                                      }))
+                                    }
+                                  />
+                                </div>
+                                <input
+                                  type="text"
+                                  className="form-control"
+                                  style={{ padding: '2px 6px', fontSize: '0.74rem' }}
+                                  placeholder={row.vendorName || 'Vendor (optional)'}
+                                  value={rateEdit.vendorName ?? ''}
+                                  onChange={(e) =>
+                                    setRollRateEdits((prev) => ({
+                                      ...prev,
+                                      [row.barcode]: { ...(prev[row.barcode] || {}), vendorName: e.target.value }
+                                    }))
+                                  }
+                                />
+                                <input
+                                  type="text"
+                                  className="form-control"
+                                  style={{ padding: '2px 6px', fontSize: '0.74rem' }}
+                                  placeholder={row.invoiceNo || 'Invoice # (optional)'}
+                                  value={rateEdit.invoiceNo ?? ''}
+                                  onChange={(e) =>
+                                    setRollRateEdits((prev) => ({
+                                      ...prev,
+                                      [row.barcode]: { ...(prev[row.barcode] || {}), invoiceNo: e.target.value }
+                                    }))
+                                  }
+                                />
+                              </div>
                             ) : (
-                              <span className="badge badge-warning" style={{ background: '#fee2e2', color: '#b91c1c' }}>
-                                🔻 - SHORTAGE (LOSS)
+                              <div>
+                                <div style={{ fontWeight: '700', fontSize: '0.82rem' }}>
+                                  {row.purchaseRatePerKg > 0 ? `₹ ${row.purchaseRatePerKg.toFixed(2)}/kg` : '—'}
+                                </div>
+                                <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                                  {row.vendorName || '—'}{row.invoiceNo ? ` · Inv: ${row.invoiceNo}` : ''}
+                                </div>
+                              </div>
+                            )}
+                          </td>
+
+                          <td style={{ fontWeight: '700' }}>
+                            {row.systemQtyKg.toFixed(2)} {row.unit}
+                          </td>
+
+                          <td>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                data-testid={`rec-qty-input-${row.barcode}`}
+                                className="form-control"
+                                style={{
+                                  width: '105px',
+                                  padding: '6px 8px',
+                                  fontWeight: '700',
+                                  borderColor: variance !== 0 ? (variance > 0 ? '#059669' : '#dc2626') : 'var(--border-color)'
+                                }}
+                                value={physicalVal}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  const num = raw === '' ? 0 : Math.max(0, parseFloat(raw) || 0);
+                                  setPhysicalCounts((prev) => ({ ...prev, [row.barcode]: num }));
+                                }}
+                              />
+                              {physicalVal > 0 && (
+                                <button
+                                  type="button"
+                                  className="btn-secondary"
+                                  data-testid={`rec-zero-btn-${row.barcode}`}
+                                  style={{ padding: '5px 8px', fontSize: '0.72rem', fontWeight: '700', color: '#dc2626', borderColor: '#fecaca', background: '#fff5f5' }}
+                                  title="Roll missing / removed -> set quantity to 0"
+                                  onClick={() => handleMakeRollZero(row.barcode)}
+                                >
+                                  Make 0
+                                </button>
+                              )}
+                              {physicalCounts[row.barcode] !== undefined && variance !== 0 && (
+                                <button
+                                  type="button"
+                                  className="btn-secondary"
+                                  style={{ padding: '5px 6px', fontSize: '0.72rem' }}
+                                  title="Reset back to system stock"
+                                  onClick={() =>
+                                    setPhysicalCounts((prev) => {
+                                      const next = { ...prev };
+                                      delete next[row.barcode];
+                                      return next;
+                                    })
+                                  }
+                                >
+                                  <RotateCcw size={12} />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+
+                          <td style={{ fontWeight: '800', color: variance === 0 ? 'var(--text-secondary)' : (variance > 0 ? '#059669' : '#dc2626') }}>
+                            {variance > 0 ? `+${variance.toFixed(2)} kg` : `${variance.toFixed(2)} kg`}
+                          </td>
+
+                          <td>
+                            {kind === 'MATCHED' ? (
+                              <span className="badge badge-us" style={{ background: '#ecfdf5', color: '#047857' }}>✅ MATCHED</span>
+                            ) : kind === 'REMOVED' ? (
+                              <span className="badge badge-warning" style={{ background: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5' }}>
+                                🛑 REMOVED (MADE 0)
+                              </span>
+                            ) : kind === 'SHORTAGE' ? (
+                              <span className="badge badge-warning" style={{ background: '#ffedd5', color: '#9a3412' }}>
+                                🔻 DEDUCTED
+                              </span>
+                            ) : (
+                              <span className="badge badge-both" style={{ background: '#dbeafe', color: '#1e40af' }}>
+                                🟢 + ADDED
                               </span>
                             )}
                           </td>
@@ -6997,17 +7640,529 @@ export default function InventoryManagement({
               onPageSizeChange={recPagination.setPageSize}
             />
 
-            <div style={{ marginTop: '24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ marginTop: '24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
               <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
-                Showing <strong>{recPagination.paginatedItems.length}</strong> of <strong>{(filteredRecItems || []).length}</strong> filtered items (Total Stock Items: {(inventory || []).length})
+                Showing <strong>{recPagination.paginatedItems.length}</strong> of <strong>{filteredRecItems.length}</strong> filtered film rolls ({allReconciliationRollRows.length} total rolls in system) · Pending changes: <strong>{recSummary.changedCount}</strong>
               </div>
-              <button className="btn-primary" style={{ padding: '12px 24px', fontSize: '1rem' }} onClick={handleCommitReconciliation}>
-                <CheckCircle2 size={18} /> Commit Reconciliation & Update System Stock
+              <button
+                type="button"
+                className="btn-primary"
+                data-testid="commit-barcode-reconciliation-btn"
+                disabled={recCommitting || recSummary.changedCount === 0}
+                style={{ padding: '12px 24px', fontSize: '0.95rem', opacity: recCommitting || recSummary.changedCount === 0 ? 0.65 : 1 }}
+                onClick={handleCommitReconciliation}
+              >
+                <CheckCircle2 size={18} /> {recCommitting ? 'Committing Reconciliation…' : 'Commit Reconciliation, Update Ledgers & Generate PDF'}
               </button>
             </div>
           </div>
         );
       })()}
+
+      {/* TAB 5: RECONCILIATION RECORDS HISTORY */}
+      {activeTab === 'reconciliation_records' && (() => {
+        const totalSessions = filteredRecRecords.length;
+        const totalChangedBarcodes = filteredRecRecords.reduce((s, r) => s + Number(r.summary?.changedCount || r.changes?.length || 0), 0);
+        const totalNetKg = filteredRecRecords.reduce((s, r) => s + Number(r.summary?.netVarianceKg || 0), 0);
+        const totalNetVal = filteredRecRecords.reduce((s, r) => s + Number(r.summary?.netValuationDelta || 0), 0);
+
+        return (
+          <div className="glass-panel" style={{ padding: '24px' }} data-testid="reconciliation-records-panel">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
+              <div>
+                <h3 style={{ fontSize: '1.3rem', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
+                  <ClipboardList size={24} style={{ color: '#2563eb' }} /> Physical Stock Reconciliation Records
+                </h3>
+                <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '4px', marginBottom: 0 }}>
+                  Complete audit trail of every committed barcode reconciliation, per-barcode before/after quantities, valuation changes, and printable summary PDFs.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => handleTabClick('reconciliation')}
+              >
+                <FileSpreadsheet size={16} /> New Barcode Reconciliation
+              </button>
+            </div>
+
+            <div className="glass-card" style={{ background: '#f8fafc', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px', padding: '14px', marginBottom: '18px' }}>
+              <div>
+                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Committed Audits</span>
+                <div style={{ fontSize: '1.25rem', fontWeight: '800', color: '#0f172a', marginTop: '2px' }}>{totalSessions} Sessions</div>
+              </div>
+              <div>
+                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Barcodes Reconciled</span>
+                <div style={{ fontSize: '1.25rem', fontWeight: '800', color: '#2563eb', marginTop: '2px' }}>{totalChangedBarcodes} Rolls</div>
+              </div>
+              <div>
+                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Net Qty Impact</span>
+                <div style={{ fontSize: '1.25rem', fontWeight: '800', color: totalNetKg >= 0 ? '#059669' : '#dc2626', marginTop: '2px' }}>
+                  {totalNetKg >= 0 ? `+${totalNetKg.toFixed(2)}` : totalNetKg.toFixed(2)} kg
+                </div>
+              </div>
+              <div>
+                <span className="stats-title" style={{ fontSize: '0.75rem' }}>Net Valuation Impact</span>
+                <div style={{ fontSize: '1.25rem', fontWeight: '800', color: totalNetVal >= 0 ? '#047857' : '#dc2626', marginTop: '2px' }}>
+                  {totalNetVal >= 0 ? '+' : '-'}₹ {Math.abs(totalNetVal).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '16px', background: '#ffffff', padding: '12px 16px', borderRadius: '10px', border: '1px solid var(--border-color)' }}>
+              <div style={{ position: 'relative', flex: '1 1 260px', maxWidth: '360px' }}>
+                <Search size={15} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+                <input
+                  type="text"
+                  className="form-control"
+                  style={{ paddingLeft: '32px', fontSize: '0.85rem', paddingTop: '6px', paddingBottom: '6px' }}
+                  placeholder="Search Ref No, Committed By, Barcode, Film..."
+                  value={recRecordsSearch}
+                  onChange={(e) => setRecRecordsSearch(e.target.value)}
+                />
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.82rem' }}>
+                <span>From:</span>
+                <input
+                  type="date"
+                  className="form-control"
+                  style={{ width: '145px', padding: '5px 8px', fontSize: '0.82rem' }}
+                  value={recRecordsDateFrom}
+                  onChange={(e) => setRecRecordsDateFrom(e.target.value)}
+                />
+                <span>To:</span>
+                <input
+                  type="date"
+                  className="form-control"
+                  style={{ width: '145px', padding: '5px 8px', fontSize: '0.82rem' }}
+                  value={recRecordsDateTo}
+                  onChange={(e) => setRecRecordsDateTo(e.target.value)}
+                />
+              </div>
+              {(recRecordsSearch || recRecordsDateFrom || recRecordsDateTo) && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: '5px 10px', fontSize: '0.8rem' }}
+                  onClick={() => {
+                    setRecRecordsSearch('');
+                    setRecRecordsDateFrom('');
+                    setRecRecordsDateTo('');
+                  }}
+                >
+                  Clear Filters
+                </button>
+              )}
+            </div>
+
+            <div style={{ overflowX: 'auto', border: '1px solid var(--border-color)', borderRadius: '8px' }}>
+              <table className="data-table">
+                <thead>
+                  <tr style={{ background: '#f8fafc' }}>
+                    <th>Reconciliation Ref</th>
+                    <th>Committed Date &amp; Time</th>
+                    <th>Committed By</th>
+                    <th>Barcodes Changed</th>
+                    <th>Before → After Qty</th>
+                    <th>Valuation Impact (₹)</th>
+                    <th>Remarks</th>
+                    <th style={{ width: '190px' }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {recRecordsPagination.paginatedItems.length === 0 ? (
+                    <tr>
+                      <td colSpan="8" style={{ textAlign: 'center', padding: '36px', color: 'var(--text-muted)' }}>
+                        No committed physical stock reconciliations recorded yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    recRecordsPagination.paginatedItems.map((rec) => {
+                      const sum = rec.summary || {};
+                      const netKg = Number(sum.netVarianceKg ?? ((sum.totalAddedKg || 0) - (sum.totalDeductedKg || 0)));
+                      const netVal = Number(sum.netValuationDelta ?? 0);
+                      return (
+                        <tr key={rec.id} data-testid={`rec-record-row-${rec.reconciliationNo || rec.id}`}>
+                          <td style={{ fontWeight: '800', color: '#1e3a8a', fontFamily: 'monospace' }}>
+                            {rec.reconciliationNo || rec.id}
+                          </td>
+                          <td style={{ fontSize: '0.84rem', whiteSpace: 'nowrap' }}>
+                            {formatPlantDateTime(rec.committedAt || rec.date)}
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: '700' }}>{printablePersonName(rec.committedBy) || rec.committedBy || '—'}</div>
+                            {rec.committedByRole && <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>{rec.committedByRole}</div>}
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: '700' }}>{sum.changedCount ?? (rec.changes || []).length} Roll(s)</div>
+                            <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                              <span style={{ color: '#dc2626' }}>-{sum.deductedCount || 0}</span> / <span style={{ color: '#059669' }}>+{sum.addedCount || 0}</span>
+                              {sum.removedCount ? ` (${sum.removedCount} made 0)` : ''}
+                              {sum.newBarcodesCount ? ` · ${sum.newBarcodesCount} new` : ''}
+                            </div>
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: '600' }}>
+                              {Number(sum.totalBeforeKg || 0).toFixed(2)} → <strong>{Number(sum.totalAfterKg || 0).toFixed(2)} kg</strong>
+                            </div>
+                            <div style={{ fontSize: '0.74rem', fontWeight: '700', color: netKg >= 0 ? '#059669' : '#dc2626' }}>
+                              Net: {netKg >= 0 ? `+${netKg.toFixed(2)}` : netKg.toFixed(2)} kg
+                            </div>
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: '800', color: netVal >= 0 ? '#047857' : '#dc2626' }}>
+                              {netVal >= 0 ? '+' : '-'}₹ {Math.abs(netVal).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </div>
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                              ₹{Number(sum.totalBeforeValuation || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })} → ₹{Number(sum.totalAfterValuation || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                            </div>
+                          </td>
+                          <td style={{ maxWidth: '220px', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                            {rec.notes || '—'}
+                          </td>
+                          <td>
+                            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                style={{ padding: '4px 9px', fontSize: '0.76rem' }}
+                                onClick={() => setSelectedRecSessionForDetail(rec)}
+                              >
+                                <Eye size={13} /> Details
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-primary"
+                                style={{ padding: '4px 9px', fontSize: '0.76rem' }}
+                                onClick={() => setSelectedRecSessionForPDF(rec)}
+                              >
+                                <Printer size={13} /> Summary PDF
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            <TablePagination
+              currentPage={recRecordsPagination.currentPage}
+              totalItems={recRecordsPagination.totalItems}
+              pageSize={recRecordsPagination.pageSize}
+              onPageChange={recRecordsPagination.setCurrentPage}
+              onPageSizeChange={recRecordsPagination.setPageSize}
+            />
+          </div>
+        );
+      })()}
+
+      {/* Modal: Add New Roll Barcode during Physical Stock Reconciliation */}
+      {isAddRecRollModalOpen && (
+        <ModalOverlay onClose={() => setIsAddRecRollModalOpen(false)}>
+          <div className="glass-card modal-content" style={{ width: '680px', maxWidth: '96vw', padding: '24px' }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', paddingBottom: '10px', borderBottom: '1px solid var(--border-color)' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: '800', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Plus size={18} style={{ color: '#059669' }} /> Add New Roll Barcode in Reconciliation
+                </h3>
+                <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                  Auto-generates an RM-BC barcode and posts &apos;Added in Physical Reconciliation&apos; to the Item Ledger. Vendor, Purchase Rate &amp; Invoice can also be updated in Item Ledger anytime.
+                </p>
+              </div>
+              <button type="button" className="btn-secondary" style={{ padding: '4px 10px' }} onClick={() => setIsAddRecRollModalOpen(false)}>
+                ✕
+              </button>
+            </div>
+
+            {newRecRollError && (
+              <div style={{ marginBottom: '12px', padding: '8px 12px', borderRadius: '8px', background: '#fef2f2', border: '1px solid #fca5a5', color: '#991b1b', fontSize: '0.83rem', fontWeight: '600' }}>
+                {newRecRollError}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveNewRecRoll}>
+              <div className="form-grid" style={{ gap: '12px' }}>
+                <div className="form-group" style={{ gridColumn: 'span 2' }}>
+                  <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Link to Existing Film Stock Item (Optional — prefills specs &amp; posts to its Item Ledger)</label>
+                  <select
+                    className="form-control"
+                    value={newRecRollDraft.selectedItemId}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const picked = (safeInventory || []).find((i) => String(i.id) === String(val));
+                      setNewRecRollDraft((prev) => ({
+                        ...prev,
+                        selectedItemId: val,
+                        filmType: picked?.filmType || prev.filmType,
+                        micron: picked?.micron && picked.micron !== '-' ? String(picked.micron) : prev.micron,
+                        widthMm: picked?.widthMm && picked.widthMm !== '-' ? String(picked.widthMm) : prev.widthMm,
+                        vendorName: picked?.lastVendor || prev.vendorName,
+                        purchaseRatePerKg:
+                          Number(picked?.unitPrice || picked?.purchaseRatePerKg || 0) > 0
+                            ? String(picked.unitPrice || picked.purchaseRatePerKg)
+                            : prev.purchaseRatePerKg,
+                        locationBay: picked?.location || prev.locationBay
+                      }));
+                    }}
+                  >
+                    <option value="">-- Create / Auto-match by Film Specs below --</option>
+                    {(safeInventory || [])
+                      .filter((i) => (i.category || 'Film Substrates') === 'Film Substrates')
+                      .map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {displayItemName(item.itemName) || `${item.filmType} ${item.micron}µ × ${item.widthMm}mm`} ({item.itemCode || item.id})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                <div className="form-group">
+                  <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Generated Barcode *</label>
+                  <input
+                    type="text"
+                    className="form-control"
+                    required
+                    value={newRecRollDraft.barcode}
+                    onChange={(e) => setNewRecRollDraft((p) => ({ ...p, barcode: e.target.value }))}
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Film Substrate *</label>
+                  <input
+                    type="text"
+                    className="form-control"
+                    required
+                    placeholder="e.g. PET, BOPP, CPP, LDPE, METPET"
+                    value={newRecRollDraft.filmType}
+                    onChange={(e) => setNewRecRollDraft((p) => ({ ...p, filmType: e.target.value }))}
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Micron (µm) *</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0.1"
+                    className="form-control"
+                    required
+                    value={newRecRollDraft.micron}
+                    onChange={(e) => setNewRecRollDraft((p) => ({ ...p, micron: e.target.value }))}
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Width (mm) *</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    className="form-control"
+                    required
+                    value={newRecRollDraft.widthMm}
+                    onChange={(e) => setNewRecRollDraft((p) => ({ ...p, widthMm: e.target.value }))}
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Net Weight (Kg) *</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    className="form-control"
+                    required
+                    value={newRecRollDraft.netWeightKg}
+                    onChange={(e) => setNewRecRollDraft((p) => ({ ...p, netWeightKg: e.target.value }))}
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Length (m) (auto if blank)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="0"
+                    className="form-control"
+                    placeholder="Auto calculated"
+                    value={newRecRollDraft.lengthMeters}
+                    onChange={(e) => setNewRecRollDraft((p) => ({ ...p, lengthMeters: e.target.value }))}
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Vendor / Supplier (if available)</label>
+                  <input
+                    type="text"
+                    className="form-control"
+                    list="rec-vendor-datalist"
+                    placeholder="e.g. SRF Limited"
+                    value={newRecRollDraft.vendorName}
+                    onChange={(e) => setNewRecRollDraft((p) => ({ ...p, vendorName: e.target.value }))}
+                  />
+                  <datalist id="rec-vendor-datalist">
+                    {(vendors || []).map((v, i) => (
+                      <option key={v.id || i} value={v.companyName || v.name || ''} />
+                    ))}
+                  </datalist>
+                </div>
+
+                <div className="form-group">
+                  <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Purchase Rate (₹/Kg) (if available)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    className="form-control"
+                    placeholder="e.g. 142.50"
+                    value={newRecRollDraft.purchaseRatePerKg}
+                    onChange={(e) => setNewRecRollDraft((p) => ({ ...p, purchaseRatePerKg: e.target.value }))}
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Invoice No (if available)</label>
+                  <input
+                    type="text"
+                    className="form-control"
+                    placeholder="e.g. INV-2026-441"
+                    value={newRecRollDraft.invoiceNo}
+                    onChange={(e) => setNewRecRollDraft((p) => ({ ...p, invoiceNo: e.target.value }))}
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Batch No &amp; Store Bay</label>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <input
+                      type="text"
+                      className="form-control"
+                      placeholder="Batch No"
+                      value={newRecRollDraft.batchNo}
+                      onChange={(e) => setNewRecRollDraft((p) => ({ ...p, batchNo: e.target.value }))}
+                    />
+                    <input
+                      type="text"
+                      className="form-control"
+                      placeholder="Bay / Loc"
+                      value={newRecRollDraft.locationBay}
+                      onChange={(e) => setNewRecRollDraft((p) => ({ ...p, locationBay: e.target.value }))}
+                    />
+                  </div>
+                </div>
+
+                <div className="form-group" style={{ gridColumn: 'span 2' }}>
+                  <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Roll Notes / Audit Finding</label>
+                  <input
+                    type="text"
+                    className="form-control"
+                    placeholder="e.g. Found unlabelled roll in Bay B Rack 2"
+                    value={newRecRollDraft.notes}
+                    onChange={(e) => setNewRecRollDraft((p) => ({ ...p, notes: e.target.value }))}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '18px' }}>
+                <button type="button" className="btn-secondary" onClick={() => setIsAddRecRollModalOpen(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn-primary" data-testid="rec-save-new-roll-btn" style={{ background: '#059669', borderColor: '#059669' }}>
+                  <Plus size={16} /> Add Roll to Reconciliation Sheet
+                </button>
+              </div>
+            </form>
+          </div>
+        </ModalOverlay>
+      )}
+
+      {/* Modal: View Reconciliation Record Details */}
+      {selectedRecSessionForDetail && (
+        <ModalOverlay onClose={() => setSelectedRecSessionForDetail(null)}>
+          <div className="glass-card modal-content" style={{ width: '980px', maxWidth: '96vw', maxHeight: '90vh', overflowY: 'auto', padding: '24px' }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', paddingBottom: '12px', borderBottom: '1px solid var(--border-color)', flexWrap: 'wrap', gap: '10px' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.2rem', fontWeight: '800' }}>
+                  Reconciliation Details: {selectedRecSessionForDetail.reconciliationNo || selectedRecSessionForDetail.id}
+                </h3>
+                <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                  Committed by <strong>{printablePersonName(selectedRecSessionForDetail.committedBy) || selectedRecSessionForDetail.committedBy}</strong> on {formatPlantDateTime(selectedRecSessionForDetail.committedAt || selectedRecSessionForDetail.date)}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => setSelectedRecSessionForPDF(selectedRecSessionForDetail)}
+                >
+                  <Printer size={15} /> Print Summary PDF
+                </button>
+                <button type="button" className="btn-secondary" onClick={() => setSelectedRecSessionForDetail(null)}>
+                  ✕ Close
+                </button>
+              </div>
+            </div>
+
+            <div style={{ overflowX: 'auto', border: '1px solid var(--border-color)', borderRadius: '8px' }}>
+              <table className="data-table" style={{ fontSize: '0.83rem' }}>
+                <thead>
+                  <tr style={{ background: '#f8fafc' }}>
+                    <th>Barcode</th>
+                    <th>Action</th>
+                    <th>Individual Film Details</th>
+                    <th>Before (Kg)</th>
+                    <th>After (Kg)</th>
+                    <th>Variance (Kg)</th>
+                    <th>Rate &amp; Purchase Details</th>
+                    <th>Valuation Delta (₹)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(selectedRecSessionForDetail.changes || []).map((c, idx) => (
+                    <tr key={`${c.barcode}-${idx}`}>
+                      <td>
+                        <code style={{ fontWeight: '800' }}>{c.barcode}</code>
+                        {c.isBalanceRoll && (
+                          <div style={{ fontSize: '0.7rem', color: '#0369a1', fontWeight: '700' }}>
+                            BAL ROLL{c.originalBarcode ? ` ← ${c.originalBarcode}` : ''}
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ fontWeight: '700' }}>{c.ledgerType || c.action}</td>
+                      <td>
+                        <div style={{ fontWeight: '600' }}>{c.itemName}</div>
+                        <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                          {c.filmType} · {c.micron}µ × {c.widthMm}mm {c.batchNo ? `· Batch: ${c.batchNo}` : ''}
+                        </div>
+                      </td>
+                      <td>{Number(c.beforeQtyKg || 0).toFixed(2)}</td>
+                      <td style={{ fontWeight: '800' }}>{Number(c.afterQtyKg || 0).toFixed(2)}</td>
+                      <td style={{ fontWeight: '800', color: Number(c.deltaQtyKg) >= 0 ? '#059669' : '#dc2626' }}>
+                        {Number(c.deltaQtyKg) >= 0 ? `+${Number(c.deltaQtyKg).toFixed(2)}` : Number(c.deltaQtyKg).toFixed(2)}
+                      </td>
+                      <td>
+                        <div>{Number(c.ratePerKg) > 0 ? `₹ ${Number(c.ratePerKg).toFixed(2)}/kg` : 'Pending'}</div>
+                        {(c.vendorName || c.invoiceNo) && (
+                          <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
+                            {c.vendorName || '—'}{c.invoiceNo ? ` · Inv: ${c.invoiceNo}` : ''}
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ fontWeight: '700', color: Number(c.valuationDelta) >= 0 ? '#047857' : '#dc2626' }}>
+                        {Number(c.valuationDelta) >= 0 ? '+' : '-'}₹ {Math.abs(Number(c.valuationDelta || 0)).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </ModalOverlay>
+      )}
 
       {/* Modal: New Inward GRN */}
       {isNewGRNModalOpen && (
@@ -10117,18 +11272,35 @@ export default function InventoryManagement({
 
         // 4. Gather Physical Reconciliation & Quick Adjustments
         const adjLines = (stockLedgerAdjustments || [])
-          .filter(a => isItemMatch(a, item) && !isOpeningStockReceipt(a))
+          .filter(a => !isReconciliationSessionRecord(a) && isItemMatch(a, item) && !isOpeningStockReceipt(a))
           .map(a => {
             const txId = `ADJ_${a.id}`;
             const fields = reconciliationLedgerFields(a);
-            const rate = ledgerRowRate(a, itemActualUnitPrice);
+            const isAddedRec = isReconciliationAddedAdjustment(a);
+            const isDeductedRec = isReconciliationDeductedAdjustment(a);
+            const rate = ledgerRowRate(a, isAddedRec && a.ratePendingEntry ? 0 : itemActualUnitPrice);
+            const actorLabel = printablePersonName(a.adjustedBy) || '—';
+            const partyLabel = isAddedRec && a.vendorName ? a.vendorName : actorLabel;
+            const recSubParty = isAddedRec
+              ? [a.invoiceNo ? `Inv: ${a.invoiceNo}` : '', `Recorded by ${actorLabel}`].filter(Boolean).join(' · ')
+              : fields.subParty;
+
             return {
               txId,
               ...fields,
+              rawAdjustment: a,
+              isReconciliationAdded: isAddedRec,
+              isReconciliationDeducted: isDeductedRec,
+              vendorName: a.vendorName || '',
+              invoiceNo: a.invoiceNo || '',
+              batchNo: a.batchNo || '',
+              ratePendingEntry: Boolean(a.ratePendingEntry) && rate <= 0,
+              subParty: recSubParty,
               date: a.date || a.created_at || new Date().toISOString().split('T')[0],
-              refNo: isStockCountCorrection(a) ? a.id : `Audit Ref: ${a.id}`,
-              partyName: printablePersonName(a.adjustedBy) || '—',
+              refNo: a.reconciliationId ? a.reconciliationId : (isStockCountCorrection(a) ? a.id : `Audit Ref: ${a.id}`),
+              partyName: partyLabel,
               ratePerKg: rate,
+              unitPrice: rate,
               totalValue: Math.abs(fields.adjQtyKg) * rate,
               barcode: customBarcodesMap[txId] || a.barcode || '',
               status: isStockCountCorrection(a) ? 'Corrected' : 'Reconciled',
@@ -10332,11 +11504,12 @@ export default function InventoryManagement({
         const pendingInwardLines = inwardTxLines.filter(tx => tx.isPendingQC);
         const rejectedInwardLines = inwardTxLines.filter(tx => tx.isRejected);
 
-        const totalApprovedPurchasedQty = approvedInwardLines.reduce((sum, tx) => sum + tx.inwardQtyKg, 0) + openingStockQty;
+        const ratedRecAdditions = adjLines.filter(tx => tx.isReconciliationAdded && tx.adjQtyKg > 0 && tx.ratePerKg > 0);
+        const totalApprovedPurchasedQty = approvedInwardLines.reduce((sum, tx) => sum + tx.inwardQtyKg, 0) + openingStockQty + ratedRecAdditions.reduce((sum, tx) => sum + tx.adjQtyKg, 0);
         const totalPendingQcQty = pendingInwardLines.reduce((sum, tx) => sum + tx.inwardQtyKg, 0);
         const totalRejectedQcQty = rejectedInwardLines.reduce((sum, tx) => sum + tx.inwardQtyKg, 0);
 
-        const totalSpendRs = approvedInwardLines.reduce((sum, tx) => sum + tx.totalValue, 0) + (openingStockQty * itemActualUnitPrice);
+        const totalSpendRs = approvedInwardLines.reduce((sum, tx) => sum + tx.totalValue, 0) + (openingStockQty * itemActualUnitPrice) + ratedRecAdditions.reduce((sum, tx) => sum + tx.totalValue, 0);
         const avgPurchaseRate = totalApprovedPurchasedQty > 0 ? (totalSpendRs / totalApprovedPurchasedQty) : itemActualUnitPrice;
 
         const totalConsumedJobQty = jobUsageLines.reduce((sum, tx) => sum + tx.outwardQtyKg, 0) + storeIssueLines.filter(tx => tx.category === 'usage').reduce((sum, tx) => sum + tx.outwardQtyKg, 0);
@@ -10853,7 +12026,16 @@ export default function InventoryManagement({
                                 </span>
                               )}
                               {tx.category === 'reconciliation' && (
-                                <span className="badge badge-warning" style={{ fontSize: '0.72rem', background: '#e0f2fe', color: '#0369a1' }}>
+                                <span
+                                  className="badge badge-warning"
+                                  style={{
+                                    fontSize: '0.72rem',
+                                    background: tx.isReconciliationAdded ? '#dcfce7' : (tx.isReconciliationDeducted ? '#fee2e2' : '#e0f2fe'),
+                                    color: tx.isReconciliationAdded ? '#166534' : (tx.isReconciliationDeducted ? '#991b1b' : '#0369a1'),
+                                    border: tx.isReconciliationAdded ? '1px solid #86efac' : (tx.isReconciliationDeducted ? '1px solid #fca5a5' : 'none'),
+                                    fontWeight: '700'
+                                  }}
+                                >
                                   {tx.type || STOCK_CORRECTION_ACTION}
                                 </span>
                               )}
@@ -11120,8 +12302,23 @@ export default function InventoryManagement({
                             <td>
                               {concealInkMoney(item) ? '—' : (
                                 <>
-                              <div style={{ fontWeight: '700', color: tx.isPendingQC ? '#b45309' : '#047857' }}>₹ {((tx.totalValue ?? 0)).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-                              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>₹ {((tx.ratePerKg ?? 0)).toFixed(2)}/{unitStr}</div>
+                                  <div style={{ fontWeight: '700', color: tx.isPendingQC ? '#b45309' : (tx.ratePendingEntry ? '#d97706' : '#047857') }}>
+                                    ₹ {((tx.totalValue ?? 0)).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  </div>
+                                  <div style={{ fontSize: '0.72rem', color: tx.ratePendingEntry ? '#b45309' : 'var(--text-muted)' }}>
+                                    {tx.ratePendingEntry ? 'Rate pending' : `₹ ${((tx.ratePerKg ?? 0)).toFixed(2)}/${unitStr}`}
+                                  </div>
+                                  {tx.isReconciliationAdded && (
+                                    <button
+                                      type="button"
+                                      className="btn-secondary"
+                                      data-testid={`edit-rec-purchase-btn-${tx.txId}`}
+                                      style={{ marginTop: '4px', padding: '2px 7px', fontSize: '0.7rem', fontWeight: '700', color: '#1d4ed8', borderColor: '#bfdbfe', background: '#eff6ff' }}
+                                      onClick={() => handleOpenEditRecLedgerDetails(tx, ledgerSource)}
+                                    >
+                                      <Edit3 size={10} /> {tx.ratePerKg > 0 || tx.vendorName ? 'Edit Rate / Purchase' : 'Add Rate & Purchase'}
+                                    </button>
+                                  )}
                                 </>
                               )}
                             </td>
@@ -11139,6 +12336,120 @@ export default function InventoryManagement({
                 onPageChange={setLedgerCurrentPage}
                 onPageSizeChange={setLedgerPageSize}
               />
+              {editingRecLedgerAdj && (
+                <div
+                  className="modal-overlay"
+                  style={{ zIndex: 2200 }}
+                  onClick={() => !recLedgerPurchaseDraft.saving && setEditingRecLedgerAdj(null)}
+                >
+                  <div
+                    className="glass-card modal-content"
+                    style={{ width: '520px', maxWidth: '94vw', padding: '22px' }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', paddingBottom: '10px', borderBottom: '1px solid var(--border-color)' }}>
+                      <div>
+                        <h4 style={{ margin: 0, fontSize: '1.05rem', fontWeight: '800' }}>
+                          Purchase Rate &amp; Vendor Details ({editingRecLedgerAdj.adjustment?.barcode})
+                        </h4>
+                        <p style={{ margin: '3px 0 0', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                          Updates Item Ledger entry, Purchase Valuation &amp; Weighted-Avg Item Rate.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: '4px 8px' }}
+                        disabled={recLedgerPurchaseDraft.saving}
+                        onClick={() => setEditingRecLedgerAdj(null)}
+                      >
+                        ✕
+                      </button>
+                    </div>
+
+                    {recLedgerPurchaseDraft.error && (
+                      <div style={{ marginBottom: '12px', padding: '8px 10px', borderRadius: '6px', background: '#fef2f2', border: '1px solid #fca5a5', color: '#991b1b', fontSize: '0.82rem', fontWeight: '600' }}>
+                        {recLedgerPurchaseDraft.error}
+                      </div>
+                    )}
+
+                    <form onSubmit={handleSaveRecLedgerPurchaseDetails}>
+                      <div className="form-grid" style={{ gap: '12px' }}>
+                        <div className="form-group" style={{ gridColumn: 'span 2' }}>
+                          <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Vendor / Supplier Name</label>
+                          <input
+                            type="text"
+                            className="form-control"
+                            list="ledger-rec-vendor-list"
+                            placeholder="e.g. SRF Limited / Jindal Poly Films"
+                            value={recLedgerPurchaseDraft.vendorName}
+                            onChange={(e) => setRecLedgerPurchaseDraft((p) => ({ ...p, vendorName: e.target.value }))}
+                          />
+                          <datalist id="ledger-rec-vendor-list">
+                            {(vendors || []).map((v, i) => (
+                              <option key={v.id || i} value={v.companyName || v.name || ''} />
+                            ))}
+                          </datalist>
+                        </div>
+
+                        <div className="form-group">
+                          <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Purchase Rate (₹/{unitStr})</label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            className="form-control"
+                            placeholder="e.g. 142.50"
+                            value={recLedgerPurchaseDraft.purchaseRatePerKg}
+                            onChange={(e) => setRecLedgerPurchaseDraft((p) => ({ ...p, purchaseRatePerKg: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="form-group">
+                          <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Invoice No</label>
+                          <input
+                            type="text"
+                            className="form-control"
+                            placeholder="e.g. INV-2026-441"
+                            value={recLedgerPurchaseDraft.invoiceNo}
+                            onChange={(e) => setRecLedgerPurchaseDraft((p) => ({ ...p, invoiceNo: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="form-group" style={{ gridColumn: 'span 2' }}>
+                          <label style={{ fontWeight: '700', fontSize: '0.82rem' }}>Batch No</label>
+                          <input
+                            type="text"
+                            className="form-control"
+                            placeholder="e.g. BATCH-PET-901"
+                            value={recLedgerPurchaseDraft.batchNo}
+                            onChange={(e) => setRecLedgerPurchaseDraft((p) => ({ ...p, batchNo: e.target.value }))}
+                          />
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '16px' }}>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={recLedgerPurchaseDraft.saving}
+                          onClick={() => setEditingRecLedgerAdj(null)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="btn-primary"
+                          data-testid="save-rec-purchase-details-btn"
+                          disabled={recLedgerPurchaseDraft.saving}
+                        >
+                          {recLedgerPurchaseDraft.saving ? 'Saving…' : 'Save Purchase Details & Valuation'}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                </div>
+              )}
               </>
               )}
             </div>

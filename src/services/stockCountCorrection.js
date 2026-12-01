@@ -487,6 +487,7 @@ export function filterStockCorrections(rows, filters = {}) {
   const userQuery = String(filters.user || '').trim().toLowerCase();
   const barcodeQuery = String(filters.barcode || '').trim().toLowerCase();
   return (rows || []).filter((row) => {
+    if (String(row?.recordType || '').toLowerCase() === 'reconciliation_session') return false;
     const when = new Date(row?.date || row?.created_at || 0);
     if (from && (!Number.isFinite(when.getTime()) || when < from)) return false;
     if (to && (!Number.isFinite(when.getTime()) || when > to)) return false;
@@ -552,6 +553,30 @@ export function stockCorrectionsCsv(rows) {
 export function reconciliationLedgerFields(adjustment) {
   const qty = roundStockKg(adjustment?.qtyKg) || 0;
   const correction = isStockCountCorrection(adjustment);
+  const typeStr = String(adjustment?.type || '');
+  const isPhysicalRec =
+    /added in physical reconciliation/i.test(typeStr) ||
+    /deducted in physical reconciliation/i.test(typeStr) ||
+    Boolean(adjustment?.reconciliationId);
+
+  if (isPhysicalRec) {
+    const parts = [];
+    if (adjustment?.reconciliationId) parts.push(`Rec: ${adjustment.reconciliationId}`);
+    if (adjustment?.reason) parts.push(adjustment.reason);
+    const invPart = adjustment?.invoiceNo ? `Inv: ${adjustment.invoiceNo}` : '';
+    const subPartyParts = [invPart, 'Physical Stock Reconciliation'].filter(Boolean);
+    return {
+      category: 'reconciliation',
+      type: typeStr || (qty >= 0 ? 'Added in Physical Reconciliation' : 'Deducted in Physical Reconciliation'),
+      inwardQtyKg: 0,
+      outwardQtyKg: 0,
+      adjQtyKg: qty,
+      subRef: parts.join(' · ') || 'Physical Stock Reconciliation',
+      subParty: subPartyParts.join(' · '),
+      notes: adjustment?.reason || 'Physical Stock Reconciliation'
+    };
+  }
+
   return {
     category: 'reconciliation',
     type: adjustment?.type || stockCorrectionType(qty),

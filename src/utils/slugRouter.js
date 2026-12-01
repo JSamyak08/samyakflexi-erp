@@ -193,6 +193,7 @@ export const MODULES = [
       { section: 'grn', segs: ['grn'], legacy: { tab: 'grn_inward' } },
       { section: 'qc', segs: ['qc'], legacy: { tab: 'qc_approval' } },
       { section: 'reconciliation', segs: ['reconciliation'], legacy: { tab: 'reconciliation' } },
+      { section: 'reconciliation-records', segs: ['reconciliation-records'], legacy: { tab: 'reconciliation_records' } },
       { section: 'issue-return', segs: ['issue-return'], legacy: { tab: 'issue_return' } },
     ],
   },

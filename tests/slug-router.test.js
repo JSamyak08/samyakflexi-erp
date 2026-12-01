@@ -91,6 +91,7 @@ const CANONICAL = [
   ['/inventory/grn/new', 'inventory', 'grn-new'],
   ['/inventory/qc', 'inventory', 'qc'],
   ['/inventory/reconciliation', 'inventory', 'reconciliation'],
+  ['/inventory/reconciliation-records', 'inventory', 'reconciliation-records'],
   ['/inventory/issue-return', 'inventory', 'issue-return'],
   ['/inks', 'ink_management', 'directory'],
   ['/inks/calculator', 'ink_management', 'calculator'],
@@ -196,6 +197,7 @@ const LEGACY = [
   ['/inventory?tab=grn_inward', '/inventory/grn'],
   ['/inventory?tab=qc_approval', '/inventory/qc'],
   ['/inventory?tab=reconciliation', '/inventory/reconciliation'],
+  ['/inventory?tab=reconciliation_records', '/inventory/reconciliation-records'],
   ['/inventory?tab=issued_pos', '/inventory/issued-pos'],
   ['/inventory?tab=stock&id=ITEM-1', '/inventory/stock/ITEM-1'],
   ['/inventory/ITEM-1', '/inventory/stock/ITEM-1'],
@@ -260,7 +262,7 @@ test('every legacy bookmark resolves to its canonical URL', () => {
 
 test('reserved section names are not swallowed as record ids', () => {
   const reserved = listReservedSections('inventory');
-  for (const name of ['grn', 'qc', 'reconciliation', 'issued-pos', 'issue-return']) {
+  for (const name of ['grn', 'qc', 'reconciliation', 'reconciliation-records', 'issued-pos', 'issue-return']) {
     assert.ok(reserved.includes(name), name);
     const route = parse(`/inventory/${name}`);
     assert.notEqual(route.section, 'stock-item', name);
