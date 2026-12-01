@@ -158,7 +158,7 @@ const PrintableJobCard = React.forwardRef(({ data, imagePreview, currentUser, fi
             <thead><tr><th colSpan="4">2. Printing & Cylinder Technical Parameters</th></tr></thead>
             <tbody>
               <tr>
-                <td className="label-cell">Printing Type</td><td className="value-cell">{data.printing || 'Reverse'}</td>
+                <td className="label-cell">Printing Type</td><td className="value-cell">{data.printing || '—'}</td>
                 <td className="label-cell">No. of Cylinders</td><td className="value-cell" style={{ fontWeight: '800' }}>{data.numberOfCylinders || '—'} Colors</td>
               </tr>
               <tr>

@@ -1037,11 +1037,11 @@ export default function CylinderManagement({
     const ready = bulkPreviewJobs.filter(job => job.isValid);
     const blocked = bulkPreviewJobs.filter(job => job.skuCollision);
     const missingPrinting = bulkPreviewJobs.filter(job => job.printingMissing);
+    if (missingPrinting.length > 0) {
+      alert(`Printing (Reverse or Surface) is required for every row when auto-creating Job Masters (${missingPrinting.length} row(s) missing Printing).`);
+      return;
+    }
     if (ready.length === 0) {
-      if (missingPrinting.length > 0) {
-        alert(`Printing (Reverse or Surface) is required when auto-creating Job Masters (${missingPrinting.length} row(s) missing Printing).`);
-        return;
-      }
       alert(blocked.length
         ? `No rows imported. ${blocked.length} SKU code(s) already exist and were not changed.`
         : 'No valid jobs to import.');
@@ -1678,7 +1678,7 @@ export default function CylinderManagement({
               </div>
               <div style={{ display: 'flex', gap: '10px' }}>
                 <button type="button" className="btn-secondary" onClick={() => setIsBulkModalOpen(false)}>Cancel</button>
-                <button type="button" className="btn-primary" data-testid="confirm-cylinder-csv" onClick={handleConfirmBulkUpload} disabled={bulkPreviewJobs.every(job => !job.isValid)}>
+                <button type="button" className="btn-primary" data-testid="confirm-cylinder-csv" onClick={handleConfirmBulkUpload} disabled={bulkPreviewJobs.every(job => !job.isValid) || bulkPreviewJobs.some(job => job.printingMissing)}>
                   <CheckCircle2 size={16} /> Confirm & Ingest {bulkPreviewJobs.filter(job => job.isValid).length} Job(s)
                 </button>
               </div>

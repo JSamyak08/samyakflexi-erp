@@ -369,9 +369,16 @@ test('CSV bulk upload, cylinder auto-link, and job card draft do not silently de
   for (const relPath of [
     '../src/components/JobMasterDirectory.jsx',
     '../src/components/CylinderManagement.jsx',
+    '../src/CylinderJobCardForm.jsx',
     '../src/utils/cylinderJobCardDraft.js'
   ]) {
     const src = fs.readFileSync(new URL(relPath, import.meta.url), 'utf8');
     assert.doesNotMatch(src, /printing[^;\n]*\|\|\s*['"]Reverse['"]/, relPath);
   }
+
+  const cylSrc = fs.readFileSync(new URL('../src/components/CylinderManagement.jsx', import.meta.url), 'utf8');
+  assert.match(cylSrc, /if \(missingPrinting\.length > 0\)/);
+  const missingIdx = cylSrc.indexOf('if (missingPrinting.length > 0)');
+  const readyIdx = cylSrc.indexOf('if (ready.length === 0)', cylSrc.indexOf('const handleConfirmBulkUpload'));
+  assert.ok(missingIdx > -1 && readyIdx > -1 && missingIdx < readyIdx, 'missingPrinting guard must run before ready.length === 0');
 });
