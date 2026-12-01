@@ -21,13 +21,23 @@ export async function fetchAllPages(
   const limit = Math.max(size, Number(maxRows) || SUPABASE_MAX_PAGED_ROWS);
   const rows = [];
 
-  for (let from = 0; from < limit; from += size) {
-    const to = from + size - 1;
+  for (let from = 0; ; from += size) {
+    if (from >= limit) {
+      const { data, error } = await fetchPage(from, from);
+      if (error) return resolvePageError(error, onError);
+      const overflow = Array.isArray(data) ? data : [];
+      if (overflow.length > 0) {
+        throw new Error(`Paginated query exceeded the ${limit.toLocaleString('en-US')}-row limit.`);
+      }
+      break;
+    }
+    const to = Math.min(from + size - 1, limit - 1);
+    const expectedSize = to - from + 1;
     const { data, error } = await fetchPage(from, to);
     if (error) return resolvePageError(error, onError);
     const batch = Array.isArray(data) ? data : [];
     rows.push(...batch);
-    if (batch.length < size) break;
+    if (batch.length < expectedSize) break;
   }
 
   return rows;

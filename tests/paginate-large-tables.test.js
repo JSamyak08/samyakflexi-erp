@@ -183,4 +183,92 @@ test('source queries for rolls, production records, ledger, and adjustments pagi
   assert.match(inventoryUi, /paginateQuery\(\(\)\s*=>\s*supabase\.from\('inventory'\)\.select\('id'\)\.order\('id'/);
   assert.match(inventoryUi, /paginateQuery\(\(\)\s*=>\s*supabase\.from\('inventory_rolls'\)\.select\('barcode_id'\)\.order\('barcode_id'/);
   assert.match(scannerUi, /paginateQuery\(/);
+
+  const attendanceFn = dataService.slice(
+    dataService.indexOf('export async function fetchEmployeeAttendanceFromSupabase'),
+    dataService.indexOf('export async function saveEmployeeAttendanceToSupabase')
+  );
+  assert.match(attendanceFn, /paginateQuery\(/);
+  assert.match(attendanceFn, /\.order\('date',\s*\{\s*ascending:\s*false,\s*nullsFirst:\s*false\s*\}\)/);
+  assert.match(attendanceFn, /\.order\('id',\s*\{\s*ascending:\s*true\s*\}\)/);
+});
+
+test('fetchAllPages and paginateQuery throw when a table exceeds 100,000 rows instead of silently truncating', async () => {
+  const exactTotal = 100000;
+  const exactResult = await fetchAllPages(async (from, to) => {
+    const end = Math.min(to, from + 999, exactTotal - 1);
+    const count = end >= from ? (end - from + 1) : 0;
+    return {
+      data: Array.from({ length: count }, (_, idx) => ({ id: from + idx + 1 })),
+      error: null
+    };
+  });
+  assert.equal(exactResult.length, 100000);
+
+  const overTotal = 100001;
+  await assert.rejects(
+    fetchAllPages(async (from, to) => {
+      const end = Math.min(to, from + 999, overTotal - 1);
+      const count = end >= from ? (end - from + 1) : 0;
+      return {
+        data: Array.from({ length: count }, (_, idx) => ({ id: from + idx + 1 })),
+        error: null
+      };
+    }),
+    /exceeded.*100,000-row limit/i
+  );
+
+  // Also verify custom maxRows throws cleanly
+  const rows2500 = Array.from({ length: 2500 }, (_, i) => ({ id: `R-${i + 1}` }));
+  const mockSupabase = makeMockSupabase({ employee_attendance: rows2500 }, { serverCap: 1000 });
+  await assert.rejects(
+    paginateQuery(
+      () => mockSupabase.from('employee_attendance').select('*').order('date', { ascending: false }).order('id', { ascending: true }),
+      { maxRows: 2000 }
+    ),
+    /exceeded.*2,000-row limit/i
+  );
+});
+
+test('fetchAllPages and paginateQuery fail cleanly when a page fails midway instead of returning partial rows', async () => {
+  let attempts = 0;
+  await assert.rejects(
+    fetchAllPages(async (from, to) => {
+      attempts += 1;
+      if (attempts === 1) {
+        assert.deepEqual([from, to], [0, 999]);
+        return {
+          data: Array.from({ length: 1000 }, (_, i) => ({ id: `ROW-${i + 1}` })),
+          error: null
+        };
+      }
+      assert.deepEqual([from, to], [1000, 1999]);
+      return {
+        data: null,
+        error: new Error('gateway timeout on page 2')
+      };
+    }),
+    /gateway timeout on page 2/i
+  );
+  assert.equal(attempts, 2);
+
+  // Also verify midway rejected promise bubbles up cleanly through paginateQuery
+  let pageCount = 0;
+  await assert.rejects(
+    paginateQuery(() => ({
+      range(from, to) {
+        pageCount += 1;
+        if (pageCount === 1) {
+          assert.deepEqual([from, to], [0, 999]);
+          return Promise.resolve({
+            data: Array.from({ length: 1000 }, (_, i) => ({ id: `ATT-${i + 1}` })),
+            error: null
+          });
+        }
+        return Promise.reject(new Error('network drop midway'));
+      }
+    })),
+    /network drop midway/i
+  );
+  assert.equal(pageCount, 2);
 });

@@ -187,15 +187,13 @@ export default function UniversalBarcodeScannerModal({
           .from('inventory_ledger_entries')
           .select('entry_kind, barcode, parent_barcode, order_id, production_record_id, job_name, item_name, film_type, category, vendor_name, batch_no, grn_no, micron')
           .eq('entry_kind', 'issue')
-          .order('id', { ascending: true }),
-        { maxRows: 20000 }
+          .order('id', { ascending: true })
       ),
       paginateQuery(
         () => supabase
           .from('store_issue_transactions')
           .select('id, payload')
-          .order('id', { ascending: true }),
-        { maxRows: 20000 }
+          .order('id', { ascending: true })
       )
     ]).then(([ledgerRows, issueRows]) => {
       if (!active) return;
