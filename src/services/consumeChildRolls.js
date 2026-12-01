@@ -4,12 +4,32 @@ import { buildChildStockRecords, requireConsumeOutputRecords } from './consumeOu
 
 export { buildChildStockRecords, requireConsumeOutputRecords };
 
+function optionalFiniteNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function positiveMetersOrNull(value) {
+  const num = optionalFiniteNumber(value);
+  return num !== null && num > 0 ? num : null;
+}
+
 export function childRecordsToRpcPayload(records, nowIso) {
   const updatedAt = nowIso || new Date().toISOString();
-  return (records || []).map(({ sfg, roll }) => {
+  return (records || []).map(({ sfg, roll, targetProcess, stageMeters, wasteMeters, isOpeningBalance }) => {
     const notes = buildSfgNotesEnvelope(sfg);
+    const totalMeters = positiveMetersOrNull(sfg.totalMeters ?? sfg.lengthMeters);
+    const rollLengthMeters = positiveMetersOrNull(roll.lengthMeters);
+    const resolvedTargetProcess = targetProcess || sfg.targetProcess || roll.stage || '';
+    const resolvedStageMeters = optionalFiniteNumber(stageMeters ?? sfg.stageMeters);
+    const resolvedWasteMeters = optionalFiniteNumber(wasteMeters ?? sfg.wasteMeters);
     return {
       parent_batch: sfg.parentSfgBatchCode,
+      target_process: resolvedTargetProcess,
+      stage_meters: resolvedStageMeters,
+      waste_meters: resolvedWasteMeters,
+      is_opening_balance: Boolean(isOpeningBalance || sfg.isOpeningBalance),
       sfg: {
         sfg_batch_code: sfg.sfgBatchCode,
         sfg_type: sfg.sfgType,
@@ -28,7 +48,7 @@ export function childRecordsToRpcPayload(records, nowIso) {
         total_net_kg: Number(sfg.totalNetKg) || 0,
         consumed_kg: 0,
         available_kg: Number(sfg.availableKg) || 0,
-        total_meters: Number(sfg.totalMeters) || 0,
+        total_meters: totalMeters,
         rolls_count: 1,
         machine_name: sfg.machineName || '',
         operator_name: sfg.operatorName || '',
@@ -58,7 +78,7 @@ export function childRecordsToRpcPayload(records, nowIso) {
         tare_weight_kg: Number(roll.tareWeightKg) || 0,
         net_weight_kg: Number(roll.netWeightKg) || 0,
         available_weight_kg: Number(roll.availableWeightKg) || 0,
-        length_meters: Number(roll.lengthMeters) || 0,
+        length_meters: rollLengthMeters,
         joint_count: 0,
         qc_status: 'Approved',
         machine_name: roll.machineName || '',

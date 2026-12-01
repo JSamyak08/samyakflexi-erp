@@ -147,13 +147,13 @@ test('lot metres add each batch instead of keeping only the last one', () => {
   }), 13000);
 });
 
-test('a roll warns when its metres are more than 10 percent from the film formula', () => {
+test('a raw film roll warns when its metres are more than 10 percent from the film formula', () => {
   assert.equal(expectedRollMeters({ netKg: 194.8, widthMm: 910, micron: 12, density: 1.4 }), 12742);
   const warnings = rollMetreWarnings([
-    { barcodeId: 'R01', netWeightKg: 194.8, lengthMeters: 23956 },
-    { barcodeId: 'R03', netWeightKg: 285.4, lengthMeters: 18668 }
-  ], { widthMm: 910, micron: 12, density: 1.4 });
+    { barcodeId: 'RM-R01', netWeightKg: 194.8, lengthMeters: 23956, rollType: 'RAW_MATERIAL' },
+    { barcodeId: 'RM-R03', netWeightKg: 285.4, lengthMeters: 18668, rollType: 'RAW_MATERIAL' }
+  ], { widthMm: 910, micron: 12, density: 1.4, isRawFilm: true });
   assert.equal(warnings.length, 1);
-  assert.equal(warnings[0].barcodeId, 'R01');
+  assert.equal(warnings[0].barcodeId, 'RM-R01');
   assert.ok(warnings[0].percent > 10);
 });

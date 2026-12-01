@@ -219,6 +219,7 @@ test('SFG Store consume carries stage meters, waste meters, roll lengths, multi-
 
 test('consumeChildRolls serializer forwards roll.lengthMeters instead of zero', () => {
   const src = fs.readFileSync(new URL('../src/services/consumeChildRolls.js', import.meta.url), 'utf8');
-  assert.match(src, /length_meters:\s*Number\(roll\.lengthMeters\)\s*\|\|\s*0/);
+  assert.match(src, /positiveMetersOrNull\(roll\.lengthMeters\)/);
+  assert.match(src, /length_meters:\s*rollLengthMeters/);
   assert.doesNotMatch(src, /length_meters:\s*0,/);
 });
