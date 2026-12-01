@@ -158,7 +158,7 @@ const PrintableJobCard = React.forwardRef(({ data, imagePreview, currentUser, fi
             <thead><tr><th colSpan="4">2. Printing & Cylinder Technical Parameters</th></tr></thead>
             <tbody>
               <tr>
-                <td className="label-cell">Printing Type</td><td className="value-cell">{data.printing || 'Reverse'}</td>
+                <td className="label-cell">Printing Type</td><td className="value-cell">{data.printing || '—'}</td>
                 <td className="label-cell">No. of Cylinders</td><td className="value-cell" style={{ fontWeight: '800' }}>{data.numberOfCylinders || '—'} Colors</td>
               </tr>
               <tr>
@@ -323,7 +323,7 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
     partyName: '',
     invoiceTo: 'Samyak International Ltd',
     variant: '',
-    printing: 'Reverse',
+    printing: '',
     pouchOpenWidth: '',
     pouchHeight: '',
     numberOfCylinders: '',
@@ -555,6 +555,12 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
   const saveJobCardSpecs = async (customData = formData, customNotification = null) => {
     const reserved = { sku: '' };
     try {
+      const printingRaw = String(customData?.printing || '').trim();
+      const printingLower = printingRaw.toLowerCase();
+      if (!printingRaw || (!printingLower.includes('reverse') && !printingLower.includes('surface'))) {
+        alert('Printing Type (Reverse or Surface) is required.');
+        return false;
+      }
       const derivedStruct = (layers && layers.length > 0)
         ? layers.map(l => `${l.filmType} ${l.micron}µ`).join(' / ')
         : (customData.jobStructure || '—');
@@ -634,7 +640,7 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
         trackerLine: customData.trackerLine || 'Yes',
         specialInstructions: customData.specialInstructions || '',
         variant: customData.variant || 'Standard',
-        printing: customData.printing || 'Reverse',
+        printing: String(customData.printing || '').trim(),
         invoiceTo: customData.invoiceTo || 'Samyak International Ltd',
         shellSize: customData.shellSize || `${faceLengthNum} mm`,
         petSize: customData.petSize || `${faceLengthNum + 10} mm`,
@@ -688,7 +694,7 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
         approvedHeadName: customData.approvedHeadName || '',
         approvedHeadDate: customData.approvedHeadDate || '',
         variant: customData.variant || 'Standard',
-        printing: customData.printing || 'Reverse',
+        printing: String(customData.printing || '').trim(),
         invoiceTo: customData.invoiceTo || 'Samyak International Ltd',
         shellSize: customData.shellSize || `${faceLengthNum} mm`,
         petSize: customData.petSize || `${faceLengthNum + 10} mm`,
@@ -1122,10 +1128,11 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
             <SearchableSelect 
               className="form-control" 
               name="printing" 
-              value={formData.printing || 'Reverse'} 
+              value={formData.printing || ''} 
               onChange={handleChange}
               triggerStyle={{ fontWeight: '700', background: '#ffffff' }}
             >
+              <option value="">-- Select Reverse or Surface --</option>
               <option value="Reverse">Reverse (Standard Flexible Packaging)</option>
               <option value="Surface">Surface</option>
               <option value="Surface Gloss">Surface Gloss</option>

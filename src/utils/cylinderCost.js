@@ -246,6 +246,7 @@ export function autoMapCylinderCsvHeaders(headers = []) {
     { key: 'faceLengthMm', test: (token) => token.includes('facelength') || token.includes('shell') || (token.includes('length') && !token.includes('repeat')) },
     { key: 'circumferenceMm', test: (token) => token.includes('repeat') || token.includes('circumference') || token.includes('dia') },
     { key: 'structure', test: (token) => token.includes('structure') || token.includes('laminate') || token.includes('substrate') },
+    { key: 'printing', test: (token) => token === 'printing' || token.includes('printingtype') || token.includes('printingmode') },
     { key: 'costPerCylinder', test: (token) => token.includes('costpercyl') || token.includes('percylinder') || token.includes('percy') || (token.includes('cost') && token.includes('per')) },
     { key: 'rate', test: (token) => token.includes('rate') || token.includes('persq') },
     { key: 'cylinderCost', test: (token) => (token.includes('cost') || token.includes('price')) && !token.includes('borne') && !token.includes('per') },

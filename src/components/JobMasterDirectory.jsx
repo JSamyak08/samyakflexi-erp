@@ -53,6 +53,7 @@ import { showSuccessScreen, showErrorScreen } from '../context/SuccessModalConte
 import { openArtworkViewer } from '../services/supabaseStorageService';
 import { pushSlugState } from '../utils/slugRouter';
 import { formatInrAmount, parseInrAmount } from '../utils/cylinderCost';
+import { canonicalJobPrinting } from '../utils/wastageAllowances';
 
 /**
  * Helper: Auto-detect CSV Header Mapping for Job Masters Bulk Upload
@@ -69,6 +70,7 @@ function autoMapHeadersForJobMaster(headers = []) {
     else if (clean.includes('facelength') || clean.includes('shellsize') || clean.includes('length')) mapping[h] = 'faceLengthMm';
     else if (clean.includes('repeat') || clean.includes('circumference') || clean.includes('dia')) mapping[h] = 'repeatLengthMm';
     else if (clean.includes('structure') || clean.includes('laminate') || clean.includes('film')) mapping[h] = 'structure';
+    else if (clean === 'printing' || clean.includes('printingtype') || clean.includes('printingmode')) mapping[h] = 'printing';
     else if (clean.includes('cost') || clean.includes('rate') || clean.includes('price')) mapping[h] = 'cylinderCost';
     else if (clean.includes('engrav') || clean.includes('vendor') || clean.includes('maker')) mapping[h] = 'engravuresName';
   });
@@ -111,6 +113,7 @@ export default function JobMasterDirectory({
   const [bulkParsedHeaders, setBulkParsedHeaders] = useState([]);
   const [bulkParsedRows, setBulkParsedRows] = useState([]);
   const [bulkHeaderMapping, setBulkHeaderMapping] = useState({});
+  const [bulkPrintingOverrides, setBulkPrintingOverrides] = useState({});
   const [bulkAutoCreateCylinders, setBulkAutoCreateCylinders] = useState(true);
 
   // Interactive Link / Create Cylinder Modal State
@@ -196,6 +199,7 @@ export default function JobMasterDirectory({
       costBorneBy: linkingJobMaster.costBorneBy || 'Client (100%)',
       jobMasterId: linkingJobMaster.id,
       job_master_id: linkingJobMaster.id,
+      ...(canonicalJobPrinting(linkingJobMaster.printing) ? { printing: canonicalJobPrinting(linkingJobMaster.printing) } : {}),
       status: 'Active In-Use',
       dispatchedQty: 0,
       utilisationLimit: linkingJobMaster.utilisationLimit || 10000,
@@ -298,6 +302,7 @@ export default function JobMasterDirectory({
   const [pouchOpenWidth, setPouchOpenWidth] = useState('');
   const [pouchHeight, setPouchHeight] = useState('');
   const [materialForm, setMaterialForm] = useState('Reel Form');
+  const [printing, setPrinting] = useState('');
 
   // Unified Unique Clients Options (from clients prop + cached clients + orders + jobMasters)
   const allClientOptions = useMemo(() => {
@@ -350,13 +355,14 @@ export default function JobMasterDirectory({
       "faceLengthMm",
       "repeatLengthMm",
       "structure",
+      "printing",
       "cylinderCost",
       "engravuresName"
     ];
     const rows = [
-      ["JM-2026-001", "500g Atta Pouch", "Amul Packaging", "6", "1050", "450", "450", "12µ PET / 12µ METPET / 30µ Natural LDPE", "28500", "Janata Engravers"],
-      ["JM-2026-002", "1kg Sugar Bag", "Fortune Foods", "5", "920", "520", "520", "12µ PET / 40µ LLDPE", "24000", "Pioneer Engravures"],
-      ["JM-2026-003", "250g Namkeen Foil", "Haldiram Snacks", "7", "850", "380", "380", "12µ PET / 7µ AL FOIL / 25µ CAST PP", "32000", "Calico Engraving"]
+      ["JM-2026-001", "500g Atta Pouch", "Amul Packaging", "6", "1050", "450", "450", "12µ PET / 12µ METPET / 30µ Natural LDPE", "Reverse", "28500", "Janata Engravers"],
+      ["JM-2026-002", "1kg Sugar Bag", "Fortune Foods", "5", "920", "520", "520", "12µ PET / 40µ LLDPE", "Surface", "24000", "Pioneer Engravures"],
+      ["JM-2026-003", "250g Namkeen Foil", "Haldiram Snacks", "7", "850", "380", "380", "12µ PET / 7µ AL FOIL / 25µ CAST PP", "Reverse", "32000", "Calico Engraving"]
     ];
     const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map(r => r.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(","))].join("\n");
     const encodedUri = encodeURI(csvContent);
@@ -397,6 +403,7 @@ export default function JobMasterDirectory({
 
       setBulkParsedRows(rows);
       setBulkHeaderMapping(autoMapHeadersForJobMaster(headers));
+      setBulkPrintingOverrides({});
       setIsBulkModalOpen(true);
     };
     reader.readAsText(file);
@@ -420,6 +427,8 @@ export default function JobMasterDirectory({
       const faceLengthMm = parseInt(getVal('faceLengthMm')) || 1050;
       const repeatLengthMm = parseInt(getVal('repeatLengthMm')) || 400;
       const structure = getVal('structure') || 'PET 12µ / METPET 12µ / Natural GP LD 35µ';
+      const rawPrinting = bulkPrintingOverrides[idx] !== undefined ? bulkPrintingOverrides[idx] : getVal('printing');
+      const printingVal = canonicalJobPrinting(rawPrinting);
       const cylinderCost = getVal('cylinderCost') || '₹ 0';
       const engravuresName = getVal('engravuresName') || '';
 
@@ -439,6 +448,8 @@ export default function JobMasterDirectory({
         pouchOpenWidth: printWidthMm,
         pouchHeight: 150,
         structure,
+        printing: printingVal,
+        printingMissing: !printingVal,
         cylinderSku: skuCode,
         cylinderCost,
         costBorneBy: 'Client (100%)',
@@ -447,11 +458,17 @@ export default function JobMasterDirectory({
         creationDate: new Date().toISOString().split('T')[0]
       };
     });
-  }, [bulkParsedRows, bulkHeaderMapping, jobMasters]);
+  }, [bulkParsedRows, bulkHeaderMapping, bulkPrintingOverrides, jobMasters]);
 
   const handleConfirmBulkUploadJobMasters = async () => {
     if (bulkPreviewJobs.length === 0) {
       alert("No valid Job Masters to import.");
+      return;
+    }
+
+    const missingPrintingRows = bulkPreviewJobs.filter(job => !canonicalJobPrinting(job.printing));
+    if (missingPrintingRows.length > 0) {
+      alert(`Printing (Reverse or Surface) is required for every Job Master row (${missingPrintingRows.length} row(s) missing Printing).`);
       return;
     }
 
@@ -508,6 +525,7 @@ export default function JobMasterDirectory({
           engravuresName: job.engravuresName,
           jobMasterId: job.id,
           job_master_id: job.id,
+          printing: job.printing,
           status: 'Active In-Use',
           dispatchedQty: 0,
           utilisationLimit: job.utilisationLimit || 10000
@@ -942,6 +960,7 @@ export default function JobMasterDirectory({
     setPouchOpenWidth('');
     setPouchHeight('');
     setMaterialForm('Reel Form');
+    setPrinting('');
     setColorsCount(6);
     setStationWiseInks([]);
     setCylinderCost('35000');
@@ -1014,6 +1033,7 @@ export default function JobMasterDirectory({
     setPouchHeight(job.pouchHeight ? String(job.pouchHeight) : '');
     const derivedForm = job.materialForm || (Array.isArray(job.processRouting) && job.processRouting.some(s => (s.operation || '').toLowerCase().includes('pouch')) ? 'Pouching Form' : 'Reel Form');
     setMaterialForm(derivedForm);
+    setPrinting(canonicalJobPrinting(job.printing));
     setColorsCount(job.colorsCount || 6);
     const matchedCyl = (cylinders || []).find(c => c.id === job.cylinderId || c.sku === job.cylinderSku || c.sku === job.skuCode);
     const existingStations = (job.stationWiseInks && job.stationWiseInks.length > 0)
@@ -1080,6 +1100,12 @@ export default function JobMasterDirectory({
       return;
     }
 
+    const normalizedPrinting = canonicalJobPrinting(printing);
+    if (!normalizedPrinting) {
+      alert("Printing (Reverse or Surface) is required in Job Master!");
+      return;
+    }
+
     if (!layers || layers.length === 0 || layers.some(l => !l.filmType || !l.micron || parseFloat(l.micron) <= 0)) {
       alert("Substrate Structure / Layers (Film Type & Micron Gauge) is a mandatory entry in Job Master! Please specify valid film type and micron for all layers.");
       return;
@@ -1119,6 +1145,8 @@ export default function JobMasterDirectory({
         materialForm: materialForm || (sanitizedRouting.some(s => (s.operation || '').toLowerCase().includes('pouch')) ? 'Pouching Form' : 'Reel Form'),
         orderType: materialForm === 'Pouching Form' ? 'Pouching' : 'Reel',
         materialFormat: materialForm === 'Pouching Form' ? 'Pouching' : 'Reel',
+        printing: normalizedPrinting,
+        printingProcess: normalizedPrinting === 'Surface' ? 'Rotogravure Surface' : 'Rotogravure Reverse',
         layers,
         inkGsm: parseGsmValue(inkGsm),
         adhesiveGsm: parseGsmValue(adhesiveGsm),
@@ -1155,6 +1183,7 @@ export default function JobMasterDirectory({
               pouchOpenWidth: updatedJobMaster.pouchOpenWidth,
               pouchHeight: updatedJobMaster.pouchHeight,
               specialInstructions: updatedJobMaster.specialInstructions,
+              printing: updatedJobMaster.printing,
               stationWiseInks,
               cylinderColors: stationWiseInks.map(s => s.shadeName).filter(Boolean),
               colorsCount: stationWiseInks.length > 0 ? stationWiseInks.length : (parseInt(colorsCount) || 6)
@@ -1216,6 +1245,8 @@ export default function JobMasterDirectory({
       materialForm: materialForm || (sanitizedRouting.some(s => (s.operation || '').toLowerCase().includes('pouch')) ? 'Pouching Form' : 'Reel Form'),
       orderType: materialForm === 'Pouching Form' ? 'Pouching' : 'Reel',
       materialFormat: materialForm === 'Pouching Form' ? 'Pouching' : 'Reel',
+      printing: normalizedPrinting,
+      printingProcess: normalizedPrinting === 'Surface' ? 'Rotogravure Surface' : 'Rotogravure Reverse',
       layers,
       inkGsm: parseGsmValue(inkGsm),
       adhesiveGsm: parseGsmValue(adhesiveGsm),
@@ -1269,7 +1300,8 @@ export default function JobMasterDirectory({
           arcMark: arcMark || 'Yes',
           slittingMark: slittingMark || 'Yes',
           trackerLine: trackerLine || 'Yes',
-          specialInstructions: specialInstructions || ''
+          specialInstructions: specialInstructions || '',
+          printing: normalizedPrinting
         });
       } catch (err) {
         alert(err?.name === 'PartialSaveError' ? err.message : `The job master was saved, but the linked cylinder was not: ${err.message || err}`);
@@ -1356,7 +1388,7 @@ export default function JobMasterDirectory({
       approvedHeadName: job.approvedHeadName || (linkedCyl?.approvedHeadName || ''),
       approvedHeadDate: job.approvedHeadDate || (linkedCyl?.approvedHeadDate || ''),
       variant: job.variant || 'Standard',
-      printing: job.printing || 'Reverse',
+      printing: canonicalJobPrinting(job.printing) || job.printing || '',
       invoiceTo: job.invoiceTo || 'Samyak International Ltd',
       shellSize: job.shellSize || '',
       petSize: job.petSize || ''
@@ -1640,6 +1672,25 @@ export default function JobMasterDirectory({
                   >
                     <option value="Reel Form">📦 Reel Form (Roll Supply)</option>
                     <option value="Pouching Form">🛍️ Pouching Form (Pouch Line)</option>
+                  </SearchableSelect>
+                </div>
+
+                <div className="form-group">
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                    <span style={{ fontWeight: '700' }}>Printing (Reverse / Surface) *</span>
+                    <span style={{ fontSize: '0.72rem', color: '#64748b', fontWeight: 'normal' }}>Required for wastage allowances &amp; routing</span>
+                  </label>
+                  <SearchableSelect
+                    className="form-control"
+                    data-testid="job-master-printing"
+                    required
+                    value={printing}
+                    onChange={e => setPrinting(e.target.value)}
+                    style={{ fontWeight: '700' }}
+                  >
+                    <option value="">-- Select Reverse or Surface --</option>
+                    <option value="Reverse">Reverse</option>
+                    <option value="Surface">Surface</option>
                   </SearchableSelect>
                 </div>
 
@@ -2154,6 +2205,7 @@ export default function JobMasterDirectory({
                   { key: 'faceLengthMm', label: 'Face Length (mm)' },
                   { key: 'repeatLengthMm', label: 'Repeat Length (mm)' },
                   { key: 'structure', label: 'Film Structure' },
+                  { key: 'printing', label: 'Printing (Reverse / Surface) *' },
                   { key: 'cylinderCost', label: 'Cylinder Cost (₹)' },
                   { key: 'engravuresName', label: 'Engraver Name' }
                 ].map(field => (
@@ -2208,21 +2260,39 @@ export default function JobMasterDirectory({
                       <th>Job Name</th>
                       <th>Client Name</th>
                       <th>Colors</th>
+                      <th>Printing *</th>
                       <th>Dimensions</th>
                       <th>Status</th>
                     </tr>
                   </thead>
                   <tbody>
                     {bulkPreviewJobs.map((job, idx) => (
-                      <tr key={idx}>
+                      <tr key={idx} style={{ background: job.printingMissing ? '#fef2f2' : 'transparent' }}>
                         <td>{idx + 1}</td>
                         <td style={{ fontWeight: '700', color: 'var(--primary-brand)' }}>{job.skuPending ? 'Assigned on import' : job.skuCode}</td>
                         <td style={{ fontWeight: '700' }}>{job.jobName}</td>
                         <td>{job.clientName}</td>
                         <td>🎨 {job.colorsCount} C</td>
+                        <td>
+                          <select
+                            className="form-control"
+                            data-testid={`jm-bulk-printing-${idx}`}
+                            value={job.printing || ''}
+                            onChange={e => setBulkPrintingOverrides(prev => ({ ...prev, [idx]: e.target.value }))}
+                            style={{ padding: '2px 6px', fontSize: '0.78rem', minWidth: '110px' }}
+                          >
+                            <option value="">-- Select --</option>
+                            <option value="Reverse">Reverse</option>
+                            <option value="Surface">Surface</option>
+                          </select>
+                        </td>
                         <td>{job.printWidthMm}W × {job.repeatLengthMm}R mm</td>
                         <td>
-                          <span className="badge badge-success" style={{ fontSize: '0.7rem' }}>Ready to Import</span>
+                          {job.printingMissing ? (
+                            <span className="badge badge-warning" style={{ fontSize: '0.7rem' }}>Missing Printing</span>
+                          ) : (
+                            <span className="badge badge-success" style={{ fontSize: '0.7rem' }}>Ready to Import</span>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -2238,8 +2308,14 @@ export default function JobMasterDirectory({
               </div>
               <div style={{ display: 'flex', gap: '10px' }}>
                 <button type="button" className="btn-secondary" onClick={() => setIsBulkModalOpen(false)}>Cancel</button>
-                <button type="button" className="btn-primary" onClick={handleConfirmBulkUploadJobMasters}>
-                  <CheckCircle2 size={16} /> Confirm & Ingest {bulkPreviewJobs.length} Job Master(s)
+                <button
+                  type="button"
+                  className="btn-primary"
+                  data-testid="confirm-jm-csv"
+                  disabled={bulkPreviewJobs.length === 0 || bulkPreviewJobs.some(job => job.printingMissing)}
+                  onClick={handleConfirmBulkUploadJobMasters}
+                >
+                  <CheckCircle2 size={16} /> Confirm & Ingest {bulkPreviewJobs.filter(job => !job.printingMissing).length} Job Master(s)
                 </button>
               </div>
             </div>
@@ -2436,6 +2512,12 @@ export default function JobMasterDirectory({
                 <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '6px', border: '1px solid var(--border-color)' }}>
                   <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>Repeat Length (Circumference)</div>
                   <strong style={{ fontSize: '1rem', color: 'var(--text-primary)' }}>{selectedJob.repeatLengthMm} mm</strong>
+                </div>
+                <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '6px', border: '1px solid var(--border-color)' }}>
+                  <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>Printing Type</div>
+                  <strong data-testid="job-master-detail-printing" style={{ fontSize: '1rem', color: canonicalJobPrinting(selectedJob.printing) ? 'var(--text-primary)' : '#dc2626' }}>
+                    {canonicalJobPrinting(selectedJob.printing) || selectedJob.printing || 'Not set (Edit Specs)'}
+                  </strong>
                 </div>
                 {selectedJob.pouchOpenWidth > 0 && (
                   <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '6px', border: '1px solid var(--border-color)' }}>

@@ -1644,7 +1644,7 @@ export default function ProductionScheduler({
 
       // Determine routing: Reverse Printing Job -> Lamination Machine, Surface Printing Job -> Slitting Machine
       const matchingJM = resolveJobMaster({ order: endJobTargetOrder, jobMasters }).jobMaster;
-      const printTypeStr = (endJobTargetOrder.printType || matchingJM?.printType || endJobTargetOrder.printingType || '').toLowerCase();
+      const printTypeStr = (endJobTargetOrder.printType || matchingJM?.printing || matchingJM?.printType || endJobTargetOrder.printingType || '').toLowerCase();
       const jobTypeStr = (endJobTargetOrder.jobType || matchingJM?.jobType || '').toLowerCase();
       const lamStructureStr = (endJobTargetOrder.laminateStructure || matchingJM?.laminateStructure || endJobTargetOrder.substrateStructure || matchingJM?.substrateStructure || '').toLowerCase();
 

@@ -52,6 +52,7 @@ import { allocateCylinderSkusFromServer, allocateJobMasterIdsFromServer, release
 import { reportBackgroundFailure } from '../utils/backgroundFailure';
 import { cylinderIdentityKey, displayArtworkUrl } from '../utils/cylinderArtwork';
 import { findMatchingJobMaster } from '../utils/cylinderJobCardDraft';
+import { canonicalJobPrinting } from '../utils/wastageAllowances';
 import ArtworkModal from './ArtworkModal';
 import TablePagination, { usePagination } from './TablePagination';
 
@@ -71,7 +72,8 @@ const TARGET_SCHEMA_FIELDS = [
   { key: 'costBorneBy', label: 'Cost Borne By', required: false, aliases: ['cost borne by', 'cost borne', 'borne by'] },
   { key: 'status', label: 'Operational Status', required: false, aliases: ['status', 'operational status', 'state'] },
   { key: 'assignedPress', label: 'Assigned Press', required: false, aliases: ['assigned press', 'press', 'machine', 'line'] },
-  { key: 'structure', label: 'Laminate Structure', required: false, aliases: ['structure', 'laminate structure', 'substrate', 'layers'] }
+  { key: 'structure', label: 'Laminate Structure', required: false, aliases: ['structure', 'laminate structure', 'substrate', 'layers'] },
+  { key: 'printing', label: 'Printing (Reverse / Surface)', required: false, aliases: ['printing', 'printing type', 'printing mode'] }
 ];
 
 function parseCsvLine(line) {
@@ -155,12 +157,14 @@ export default function CylinderManagement({
   const [bulkParsedHeaders, setBulkParsedHeaders] = useState([]);
   const [bulkParsedRows, setBulkParsedRows] = useState([]);
   const [bulkHeaderMapping, setBulkHeaderMapping] = useState({});
+  const [bulkPrintingOverrides, setBulkPrintingOverrides] = useState({});
   const [bulkAutoCreateJobMasters, setBulkAutoCreateJobMasters] = useState(true);
 
   // Interactive Link / Create Job Master Modal State
   const [linkingCylinder, setLinkingCylinder] = useState(null);
   const [linkMode, setLinkMode] = useState('EXISTING');
   const [selectedExistingJmId, setSelectedExistingJmId] = useState('');
+  const [linkJmPrinting, setLinkJmPrinting] = useState('');
 
   const handleConfirmLinkToExistingJm = async () => {
     if (!linkingCylinder || !selectedExistingJmId) {
@@ -191,6 +195,11 @@ export default function CylinderManagement({
 
   const handleCreateNewJmAndLink = async () => {
     if (!linkingCylinder) return;
+    const normalizedPrinting = canonicalJobPrinting(linkJmPrinting || linkingCylinder.printing);
+    if (!normalizedPrinting) {
+      alert('Printing (Reverse or Surface) is required before creating a linked Job Master!');
+      return;
+    }
     const newJmId = (await allocateJobMasterIdsFromServer(1).catch(() => allocateJobMasterIds((jobMasters || []).map(j => j.id), 1)))[0];
     const newJm = {
       id: newJmId,
@@ -208,11 +217,13 @@ export default function CylinderManagement({
       engravuresName: linkingCylinder.engravuresName || '',
       costBorneBy: linkingCylinder.costBorneBy || 'Client (100%)',
       utilisationLimit: linkingCylinder.utilisationLimit || 10000,
+      printing: normalizedPrinting,
       creationDate: new Date().toISOString().split('T')[0]
     };
 
     const updatedCyl = {
       ...linkingCylinder,
+      printing: normalizedPrinting,
       jobMasterId: newJmId,
       job_master_id: newJmId
     };
@@ -268,6 +279,7 @@ export default function CylinderManagement({
   const [utilisationLimit, setUtilisationLimit] = useState(10000);
   const [status, setStatus] = useState('Active In-Use');
   const [assignedPress, setAssignedPress] = useState('');
+  const [printing, setPrinting] = useState('');
   const [artworkUrl, setArtworkUrl] = useState('');
   const [isUploading, setIsUploading] = useState(false);
   const [autoCalculateCost, setAutoCalculateCost] = useState(true);
@@ -454,6 +466,7 @@ export default function CylinderManagement({
     setUtilisationLimit(10000);
     setStatus('Active In-Use');
     setAssignedPress(printingPresses[0] || '');
+    setPrinting('');
     setArtworkUrl('');
     setLayers([
       { id: 1, filmType: 'PET', micron: 12 },
@@ -533,6 +546,7 @@ export default function CylinderManagement({
     setUtilisationLimit(cyl.utilisationLimit || matchedJM?.utilisationLimit || 10000);
     setStatus(cyl.status || 'Active In-Use');
     setAssignedPress(cyl.assignedPress || printingPresses[0] || '');
+    setPrinting(canonicalJobPrinting(cyl.printing || matchedJM?.printing));
     const ownArtwork = displayArtworkUrl(cyl, cylinders);
     const linkedId = cyl.jobMasterId || cyl.job_master_id;
     const linkedArtwork = (linkedId && matchedJM && String(matchedJM.id) === String(linkedId))
@@ -684,6 +698,12 @@ export default function CylinderManagement({
       return;
     }
 
+    const normalizedPrinting = canonicalJobPrinting(printing);
+    if (!editingCylinder && createJobMaster && !normalizedPrinting) {
+      alert("Printing (Reverse or Surface) is required when auto-creating a Job Master!");
+      return;
+    }
+
     const skuToSave = editingCylinder ? editingCylinder.sku : sku.trim();
 
     if (editingCylinder && editingCylinder.isLocked && !isAdminOrPlantManager) {
@@ -744,6 +764,7 @@ export default function CylinderManagement({
       slittingMark: slittingMark || 'Yes',
       trackerLine: trackerLine || 'Yes',
       specialInstructions: specialInstructions || '',
+      ...(normalizedPrinting ? { printing: normalizedPrinting } : {}),
       isLocked: editingCylinder ? Boolean(editingCylinder.isLocked) : false,
       lockedBy: editingCylinder ? (editingCylinder.lockedBy || '') : '',
       lockedAt: editingCylinder ? (editingCylinder.lockedAt || '') : '',
@@ -797,6 +818,7 @@ export default function CylinderManagement({
           slittingMark: slittingMark || 'Yes',
           trackerLine: trackerLine || 'Yes',
           specialInstructions: specialInstructions || '',
+          printing: normalizedPrinting,
         creationDate: new Date().toISOString().split('T')[0]
       };
       try {
@@ -845,14 +867,15 @@ export default function CylinderManagement({
       "faceLengthMm",
       "circumferenceMm",
       "structure",
+      "printing",
       "cylinderCost",
       "engravuresName",
       "status"
     ];
     const rows = [
-      ["CYL-2026-001", "500g Atta Pouch", "Amul Packaging", "6", "1050", "450", "450", "12µ PET / 12µ METPET / 30µ Natural LDPE", "28500", "Janata Engravers", "Active"],
-      ["CYL-2026-002", "1kg Sugar Bag", "Fortune Foods", "5", "920", "520", "520", "12µ PET / 40µ LLDPE", "24000", "Pioneer Engravures", "Active"],
-      ["CYL-2026-003", "250g Namkeen Foil", "Haldiram Snacks", "7", "850", "380", "380", "12µ PET / 7µ AL FOIL / 25µ CAST PP", "32000", "Calico Engraving", "Active"]
+      ["CYL-2026-001", "500g Atta Pouch", "Amul Packaging", "6", "1050", "450", "450", "12µ PET / 12µ METPET / 30µ Natural LDPE", "Reverse", "28500", "Janata Engravers", "Active"],
+      ["CYL-2026-002", "1kg Sugar Bag", "Fortune Foods", "5", "920", "520", "520", "12µ PET / 40µ LLDPE", "Surface", "24000", "Pioneer Engravures", "Active"],
+      ["CYL-2026-003", "250g Namkeen Foil", "Haldiram Snacks", "7", "850", "380", "380", "12µ PET / 7µ AL FOIL / 25µ CAST PP", "Reverse", "32000", "Calico Engraving", "Active"]
     ];
     const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map(r => r.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(","))].join("\n");
     const encodedUri = encodeURI(csvContent);
@@ -894,6 +917,7 @@ export default function CylinderManagement({
     setBulkParsedHeaders(headers);
     setBulkParsedRows(rawRows);
     setBulkHeaderMapping(initialMapping);
+    setBulkPrintingOverrides({});
     setIsBulkModalOpen(true);
   };
 
@@ -928,6 +952,9 @@ export default function CylinderManagement({
       const rawStatus = getValue('status');
       const rawPress = getValue('assignedPress');
       const rawStructure = getValue('structure');
+      const rawPrinting = bulkPrintingOverrides[idx] !== undefined ? bulkPrintingOverrides[idx] : getValue('printing');
+      const computedPrinting = canonicalJobPrinting(rawPrinting);
+      const printingMissing = bulkAutoCreateJobMasters && !computedPrinting;
       const plan = skuPlan[idx] || { sku: '', generated: false, collision: true, message: 'SKU could not be planned.' };
 
       const computedSku = plan.sku;
@@ -966,7 +993,7 @@ export default function CylinderManagement({
         });
       }
 
-      const isValid = Boolean(computedJobName && !plan.collision && (computedSku || plan.generated));
+      const isValid = Boolean(computedJobName && !plan.collision && (computedSku || plan.generated) && !printingMissing);
 
       return {
         id: `CYL-BULK-${Date.now()}-${idx}`,
@@ -990,6 +1017,8 @@ export default function CylinderManagement({
         status: rawStatus || 'Active In-Use',
         assignedPress: rawPress || printingPresses[0] || '',
         structure: rawStructure || parsedLayers.map(l => `${l.filmType} ${l.micron}µ`).join(' / '),
+        ...(computedPrinting ? { printing: computedPrinting } : { printing: '' }),
+        printingMissing,
         layers: parsedLayers,
         layer1PrintedQtyKg: 0,
         dispatchedQty: 0,
@@ -1002,11 +1031,16 @@ export default function CylinderManagement({
         isValid
       };
     });
-  }, [bulkParsedRows, bulkParsedHeaders, bulkHeaderMapping, bulkCsvFileName, printingPresses, cylinders]);
+  }, [bulkParsedRows, bulkParsedHeaders, bulkHeaderMapping, bulkPrintingOverrides, bulkAutoCreateJobMasters, bulkCsvFileName, printingPresses, cylinders]);
 
   const handleConfirmBulkUpload = async () => {
     const ready = bulkPreviewJobs.filter(job => job.isValid);
     const blocked = bulkPreviewJobs.filter(job => job.skuCollision);
+    const missingPrinting = bulkPreviewJobs.filter(job => job.printingMissing);
+    if (missingPrinting.length > 0) {
+      alert(`Printing (Reverse or Surface) is required for every row when auto-creating Job Masters (${missingPrinting.length} row(s) missing Printing).`);
+      return;
+    }
     if (ready.length === 0) {
       alert(blocked.length
         ? `No rows imported. ${blocked.length} SKU code(s) already exist and were not changed.`
@@ -1076,6 +1110,7 @@ export default function CylinderManagement({
           engravuresName: job.engravuresName,
           costBorneBy: job.costBorneBy,
           utilisationLimit: job.utilisationLimit,
+          printing: canonicalJobPrinting(job.printing),
           artworkUrl: null,
           creationDate: new Date().toISOString().split('T')[0]
       }));
@@ -1333,6 +1368,7 @@ export default function CylinderManagement({
                                     setLinkingCylinder(c);
                                     setLinkMode('EXISTING');
                                     setSelectedExistingJmId('');
+                                    setLinkJmPrinting(canonicalJobPrinting(c.printing));
                                   }}
                                   style={{ fontSize: '0.68rem', padding: '2px 6px', borderRadius: '4px', display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', cursor: 'pointer', fontWeight: '700' }}
                                   title="Click to resolve missing Job Master link or auto-create Job Master"
@@ -1585,6 +1621,7 @@ export default function CylinderManagement({
                       <th>Job Name</th>
                       <th>Client Group</th>
                       <th>Colors</th>
+                      <th>Printing{bulkAutoCreateJobMasters ? ' *' : ''}</th>
                       <th>Dimensions (Face × Rep)</th>
                       <th>Cost</th>
                       <th>Status</th>
@@ -1603,11 +1640,26 @@ export default function CylinderManagement({
                         <td style={{ fontWeight: '700' }}>{job.jobName}</td>
                         <td>{job.clientGroup}</td>
                         <td>🎨 {job.colorsCount} C</td>
+                        <td>
+                          <select
+                            className="form-control"
+                            data-testid={`cylinder-bulk-printing-${idx}`}
+                            value={job.printing || ''}
+                            onChange={e => setBulkPrintingOverrides(prev => ({ ...prev, [idx]: e.target.value }))}
+                            style={{ padding: '2px 6px', fontSize: '0.78rem', minWidth: '105px' }}
+                          >
+                            <option value="">-- Select --</option>
+                            <option value="Reverse">Reverse</option>
+                            <option value="Surface">Surface</option>
+                          </select>
+                        </td>
                         <td>{job.faceLengthMm}L × {job.circumferenceMm}C mm</td>
                         <td style={{ fontWeight: '700' }}>{job.cylinderCost}</td>
                         <td>
                           {job.skuCollision ? (
                             <span className="badge badge-warning" style={{ fontSize: '0.7rem' }}>SKU already exists</span>
+                          ) : job.printingMissing ? (
+                            <span className="badge badge-warning" style={{ fontSize: '0.7rem' }}>Missing Printing</span>
                           ) : (
                             <span className="badge badge-success" style={{ fontSize: '0.7rem' }}>Ready to Import</span>
                           )}
@@ -1626,7 +1678,7 @@ export default function CylinderManagement({
               </div>
               <div style={{ display: 'flex', gap: '10px' }}>
                 <button type="button" className="btn-secondary" onClick={() => setIsBulkModalOpen(false)}>Cancel</button>
-                <button type="button" className="btn-primary" data-testid="confirm-cylinder-csv" onClick={handleConfirmBulkUpload} disabled={bulkPreviewJobs.every(job => !job.isValid)}>
+                <button type="button" className="btn-primary" data-testid="confirm-cylinder-csv" onClick={handleConfirmBulkUpload} disabled={bulkPreviewJobs.every(job => !job.isValid) || bulkPreviewJobs.some(job => job.printingMissing)}>
                   <CheckCircle2 size={16} /> Confirm & Ingest {bulkPreviewJobs.filter(job => job.isValid).length} Job(s)
                 </button>
               </div>
@@ -1828,6 +1880,23 @@ export default function CylinderManagement({
                   <div className="form-group">
                     <label style={{ fontWeight: '700' }}>Cylinder Circumference (mm) *</label>
                     <input type="number" className="form-control" required value={circumferenceMm} onChange={e => setCircumferenceMm(e.target.value)} placeholder="e.g. 400" />
+                  </div>
+
+                  <div className="form-group">
+                    <label style={{ fontWeight: '700' }}>
+                      Printing (Reverse / Surface){(!editingCylinder && createJobMaster) ? ' *' : ''}
+                    </label>
+                    <SearchableSelect
+                      className="form-control"
+                      data-testid="cylinder-printing"
+                      required={!editingCylinder && createJobMaster}
+                      value={printing}
+                      onChange={e => setPrinting(e.target.value)}
+                    >
+                      <option value="">-- Select Reverse or Surface --</option>
+                      <option value="Reverse">Reverse</option>
+                      <option value="Surface">Surface</option>
+                    </SearchableSelect>
                   </div>
                 </div>
               </div>
@@ -2378,9 +2447,25 @@ export default function CylinderManagement({
                   <div><strong>Colors:</strong> {linkingCylinder.colorsCount || 6} Colors</div>
                   <div style={{ gridColumn: 'span 2' }}><strong>Structure:</strong> {linkingCylinder.structure || '—'}</div>
                 </div>
+                <div className="form-group" style={{ marginBottom: '16px' }}>
+                  <label style={{ fontWeight: '700', fontSize: '0.84rem', display: 'block', marginBottom: '6px' }}>
+                    Printing (Reverse / Surface) *
+                  </label>
+                  <SearchableSelect
+                    className="form-control"
+                    data-testid="link-jm-printing"
+                    required
+                    value={linkJmPrinting}
+                    onChange={e => setLinkJmPrinting(e.target.value)}
+                  >
+                    <option value="">-- Select Reverse or Surface --</option>
+                    <option value="Reverse">Reverse</option>
+                    <option value="Surface">Surface</option>
+                  </SearchableSelect>
+                </div>
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
                   <button type="button" className="btn-secondary" onClick={() => setLinkingCylinder(null)}>Cancel</button>
-                  <button type="button" className="btn-primary" onClick={handleCreateNewJmAndLink}>
+                  <button type="button" className="btn-primary" disabled={!canonicalJobPrinting(linkJmPrinting || linkingCylinder.printing)} onClick={handleCreateNewJmAndLink}>
                     <Plus size={16} /> Create & Save to Supabase Table
                   </button>
                 </div>
