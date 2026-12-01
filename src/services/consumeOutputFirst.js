@@ -1,3 +1,5 @@
+import { parentMetersForConsume } from '../utils/consumeRollEntries.js';
+
 function childIsFg(outRoll, logEntry) {
   return outRoll?.outputType === 'FG'
     || logEntry?.targetProcess === 'Slitting & Rewinding'
@@ -14,6 +16,10 @@ export function buildChildStockRecords({ parentItem, logEntry, outputRolls, nowI
   const parentBatch = parentItem?.sfgBatchCode || parentItem?.id || '';
   const producedAt = nowIso || new Date().toISOString();
   const totalCount = Array.isArray(outputRolls) ? outputRolls.length : 0;
+  const proc = String(logEntry?.targetProcess || '');
+  const slitMeters = proc === 'Slitting & Rewinding'
+    ? (parentMetersForConsume(parentItem, [], { consumedKg: logEntry?.consumedKg, fallbackStageMeters: logEntry?.stageMeters }) || 0)
+    : 0;
   return (outputRolls || []).map((outRoll) => {
     const isFG = childIsFg(outRoll, logEntry);
     const barcode = outRoll.barcode;
@@ -22,7 +28,9 @@ export function buildChildStockRecords({ parentItem, logEntry, outputRolls, nowI
     const outputTareKg = Number(outRoll.tareWeightKg) || 0;
     const outputLengthMeters = Number(outRoll.lengthMeters) > 0
       ? Number(outRoll.lengthMeters)
-      : (totalCount === 1 && Number(logEntry?.stageMeters) > 0 ? Number(logEntry.stageMeters) : 0);
+      : (slitMeters > 0
+        ? slitMeters
+        : (totalCount === 1 && Number(logEntry?.stageMeters) > 0 ? Number(logEntry.stageMeters) : 0));
     const outputPouchCount = Number(outRoll.pouchCount) > 0
       ? Math.round(Number(outRoll.pouchCount))
       : (totalCount === 1 ? Math.round(Number(logEntry?.pouchCount) || 0) : 0);
@@ -51,6 +59,7 @@ export function buildChildStockRecords({ parentItem, logEntry, outputRolls, nowI
       availableKg: outputNetKg,
       dispatchedKg: 0,
       totalMeters: outputLengthMeters,
+      lengthMeters: outputLengthMeters,
       pouchCount: outputPouchCount,
       rollsCount: 1,
       machineName: logEntry?.targetMachine || '',

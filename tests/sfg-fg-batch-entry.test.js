@@ -339,7 +339,8 @@ test('finished goods dispatch kilograms are this FG batch only, not earlier SFG 
     adhesiveItemId: 'ITEM-ADH',
     stageMeters: 2500,
     laminationPlainWastageKg: 0,
-    laminateWastageKg: 0
+    laminateWastageKg: 0,
+    laminationWasteMeters: 0
   }));
   assert.equal(plan.ok, true, plan.errors?.join('\n'));
   assert.equal(plan.productionRecord.qtyDispatch, 42);

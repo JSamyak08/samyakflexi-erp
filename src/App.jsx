@@ -3452,6 +3452,7 @@ export default function App() {
         orderQtyKg: Number(order.quantityKg || order.quantity || order.orderQtyKg || 0),
         printingPlainSettingWastageKg: parseOptionalKg(endData.printingPlainSettingWastageKg) || 0,
         printingWastageKg: parseOptionalKg(endData.printingWastageKg) || 0,
+        printingWasteMeters: finiteNumber(endData.printingWasteMeters),
         excessFilmWastageKg: Number(endData.excessFilmWastageKg) || 0,
         storageBay: plannedRolls[0]?.storageBay || plannedRolls[0]?.locationBay || ''
       });
@@ -3533,6 +3534,7 @@ export default function App() {
       actualCalculatedInkGsm: endData.actualCalculatedInkGsm ?? null,
       printingPlainSettingWastageKg: parseOptionalKg(endData.printingPlainSettingWastageKg) || 0,
       printingWastageKg: parseOptionalKg(endData.printingWastageKg) || 0,
+      printingWasteMeters: finiteNumber(endData.printingWasteMeters) ?? finiteNumber(baseRecord.printingWasteMeters),
       notes: endData.notes || baseRecord.notes || '',
       dateFilled: endData.dateFilled || factoryCalendarDate(),
       machineName: endData.machineName || baseRecord.machineName || '',
@@ -3563,6 +3565,7 @@ export default function App() {
           actualCalculatedInkGsm: endData.actualCalculatedInkGsm || 0,
           printingPlainSettingWastageKg: parseOptionalKg(endData.printingPlainSettingWastageKg) || 0,
           printingWastageKg: parseOptionalKg(endData.printingWastageKg) || 0,
+          printingWasteMeters: finiteNumber(endData.printingWasteMeters) ?? finiteNumber(baseRecord.printingWasteMeters),
           outputRolls: endData.rollsBreakdown || baseRecord.outputRolls || [],
           sfgBarcodes: [printingSfgLotCode(order.id)]
         }

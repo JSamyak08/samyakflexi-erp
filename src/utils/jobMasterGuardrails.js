@@ -1006,24 +1006,7 @@ export function validateProductionEntry({
     }
   }
 
-  const good = finiteNumber(entry.goodKg);
-  const stageScrap = finiteNumber(entry.scrapKg);
-  if (stageScrap !== null && stageScrap >= 0 && good !== null && good + stageScrap > 0) {
-    const wastagePct = (stageScrap / (good + stageScrap)) * 100;
-    const jmWastage = finiteNumber(spec?.wastagePct ?? entry.jmWastagePct);
-    const warnAt = jmWastage === null ? limits.defaultWastagePct : jmWastage;
-    if (wastagePct > limits.wastageBlockPct) {
-      blocks.push(finding('wastage', 'block', `Stage wastage ${round2(wastagePct)}% is above ${limits.wastageBlockPct}%.`, {
-        actual: round2(wastagePct),
-        expected: warnAt
-      }));
-    } else if (wastagePct > warnAt) {
-      warnings.push(finding('wastage', 'warn', `Stage wastage ${round2(wastagePct)}% is above the Job Master wastage ${warnAt}%.`, {
-        actual: round2(wastagePct),
-        expected: warnAt
-      }));
-    }
-  }
+  // Entry-time wastage blocks and warnings were removed in PR-2; stage wastage allowances are evaluated post-save.
 
   const targetMeters = finiteNumber(entry.targetMeters);
   if (context === 'end-press' && targetMeters !== null && targetMeters > 0 && meters !== null && meters < targetMeters) {

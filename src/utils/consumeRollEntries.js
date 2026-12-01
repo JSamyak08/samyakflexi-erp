@@ -96,6 +96,90 @@ function recordedPositive(value) {
   return Number.isFinite(number) && number > 0 ? number : null;
 }
 
+/**
+ * Resolve the parent's meters for a consume operation (e.g., Slitting & Rewinding lanes).
+ * Scales by consumedKg / availableKg only when a partial weight of the parent roll is slit.
+ * Falls back to stageMeters when the parent roll has no stored length.
+ */
+export function parentMetersForConsume(item, inventoryRolls = [], { consumedKg = null, fallbackStageMeters = null } = {}) {
+  const code = codeKey(item?.sfgBatchCode || item?.barcodeId || item?.id);
+  const match = code
+    ? (inventoryRolls || []).find((roll) => (
+      codeKey(roll?.barcodeId) === code || codeKey(roll?.id) === code || codeKey(roll?.sfgBatchCode) === code
+    )) || null
+    : null;
+  const rawMeters = recordedPositive(item?.lengthMeters)
+    ?? recordedPositive(item?.totalMeters)
+    ?? recordedPositive(item?.meters)
+    ?? recordedPositive(match?.lengthMeters)
+    ?? recordedPositive(match?.totalMeters)
+    ?? recordedPositive(match?.meters);
+  if (rawMeters !== null) {
+    const consumed = recordedPositive(consumedKg);
+    const available = recordedPositive(item?.availableKg)
+      ?? recordedPositive(item?.totalNetKg)
+      ?? recordedPositive(item?.netWeightKg)
+      ?? recordedPositive(match?.availableWeightKg)
+      ?? recordedPositive(match?.netWeightKg);
+    if (consumed !== null && available !== null && consumed < available - 0.05) {
+      return Math.round(rawMeters * (consumed / available));
+    }
+    return Math.round(rawMeters * 100) / 100;
+  }
+  return recordedPositive(fallbackStageMeters);
+}
+
+/**
+ * Build barcode sticker payloads for every produced roll in an SFG consume log
+ * (both single-roll laminated/printed/slit outputs and multi-roll child outputs).
+ */
+export function consumeStickersFromLog({ logEntry, parentItem } = {}) {
+  const rolls = outputRollsFromLog(logEntry);
+  if (!rolls.length) return [];
+  const proc = String(logEntry?.targetProcess || '');
+  const isLam1 = proc === 'Lamination (Pass 1)';
+  const isLam2 = proc === 'Lamination (Pass 2)';
+  const stageMeters = recordedPositive(logEntry?.stageMeters) || 0;
+  return rolls.map((roll) => {
+    const isFG = roll?.outputType === 'FG'
+      || proc === 'Slitting & Rewinding'
+      || proc === 'Pouching / Bag Making';
+    const rollMeters = recordedPositive(roll?.lengthMeters)
+      ?? (rolls.length === 1 && stageMeters > 0 ? stageMeters : null)
+      ?? 0;
+    const sfgType = isFG
+      ? 'Finished Goods (FG)'
+      : (isLam1 ? 'Laminated (Pass 1)' : isLam2 ? 'Laminated (Pass 2)' : 'Printed Rolls');
+    return {
+      id: roll.barcode,
+      barcodeId: roll.barcode,
+      rollType: isFG ? 'FG' : 'SFG',
+      category: isFG ? 'Finished Goods (FG)' : 'Semi-Finished Goods (SFG)',
+      sfgType,
+      itemName: parentItem?.jobName || 'Child roll',
+      jobName: parentItem?.jobName || '',
+      jobCode: parentItem?.jobCode || '',
+      orderId: parentItem?.orderId || logEntry?.orderId || '',
+      clientName: parentItem?.clientName || '',
+      filmType: parentItem?.filmType || '',
+      micron: parentItem?.micron || 0,
+      widthMm: parentItem?.widthMm || 0,
+      grossWeightKg: roll.grossWeightKg,
+      tareWeightKg: roll.tareWeightKg,
+      netWeightKg: roll.netWeightKg,
+      lengthMeters: rollMeters,
+      totalMeters: rollMeters,
+      pouchCount: roll.pouchCount || 0,
+      locationBay: roll.storageBay,
+      storageBay: roll.storageBay,
+      inputBarcodeIds: parentItem?.sfgBatchCode ? [parentItem.sfgBatchCode] : [],
+      parentSfgBatchCode: parentItem?.sfgBatchCode || '',
+      remarks: `Produced from ${proc || 'SFG Store'}`,
+      inwardDatetime: roll.timestamp
+    };
+  });
+}
+
 export function validateAddedConsumeRows({
   substrateExtras = [],
   firstSubstrateBarcode = '',

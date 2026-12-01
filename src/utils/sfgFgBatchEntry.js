@@ -295,10 +295,7 @@ export function validateSfgFgEntry(entry = {}) {
     push(requiredNumber(entry.inkKg, 'Ink consumed (kg)'));
     push(requiredNumber(entry.plainSettingKg, 'Printing plain setting wastage (kg)', { allowZero: true }));
     push(requiredNumber(entry.printingWastageKg, 'Printing wastage (kg)', { allowZero: true }));
-    const printWasteKg = (kg(entry.plainSettingKg) || 0) + (kg(entry.printingWastageKg) || 0);
-    if (printWasteKg > 0) {
-      push(requiredNumber(entry.printingWasteMeters ?? entry.wasteMeters, 'Printing waste meters'));
-    }
+    push(requiredNumber(entry.printingWasteMeters ?? entry.wasteMeters, 'Printing waste meters', { allowZero: true }));
     const ink = resolveConsumable({
       inventory: entry.inventory,
       inventoryRolls: entry.inventoryRolls,
@@ -353,10 +350,7 @@ export function validateSfgFgEntry(entry = {}) {
     push(requiredNumber(entry.stageMeters, `Meters for lamination ${pass}`));
     push(requiredNumber(entry.laminationPlainWastageKg, `Lamination plain substrate wastage (kg) for ${pass}`, { allowZero: true }));
     push(requiredNumber(entry.laminateWastageKg, `Laminate wastage (kg) for ${pass}`, { allowZero: true }));
-    const lamWasteKg = (kg(entry.laminationPlainWastageKg) || 0) + (kg(entry.laminateWastageKg) || 0);
-    if (lamWasteKg > 0) {
-      push(requiredNumber(entry.laminationWasteMeters ?? entry.wasteMeters, `Lamination waste meters for ${pass}`));
-    }
+    push(requiredNumber(entry.laminationWasteMeters ?? entry.wasteMeters, `Lamination waste meters for ${pass}`, { allowZero: true }));
     const adhesive = resolveConsumable({
       inventory: entry.inventory,
       inventoryRolls: entry.inventoryRolls,
