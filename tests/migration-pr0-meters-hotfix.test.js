@@ -135,29 +135,57 @@ test('20261201100000 is idempotent and creates nullable variance & waste-meter c
   await db.close();
 });
 
-test('manual roll fix script updates 6,640 m -> 9,385 m cleanly on real columns and supports rollback', async () => {
+test('manual roll fix script runs only preview by default, updates inventory_rolls + orders + sfg_goods when uncommented, and supports rollback', async () => {
   const db = new PGlite();
   await db.exec(`
     CREATE TABLE public.inventory_rolls (
       barcode_id text PRIMARY KEY,
-      length_meters numeric
+      net_weight_kg numeric,
+      available_weight_kg numeric,
+      length_meters numeric,
+      order_id text,
+      status text,
+      inward_datetime timestamptz
     );
     CREATE TABLE public.orders (
       id text PRIMARY KEY,
       job_name text,
       job_details jsonb
     );
-    INSERT INTO public.inventory_rolls (barcode_id, length_meters)
-    VALUES ('RM-BC-SIL/GRN/26-27/213-L1-R2-BAL', 6640);
+    CREATE TABLE public.sfg_goods (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      sfg_batch_code text,
+      order_id text,
+      notes text
+    );
+    INSERT INTO public.inventory_rolls (barcode_id, net_weight_kg, available_weight_kg, length_meters, order_id, status, inward_datetime)
+    VALUES ('RM-BC-SIL/GRN/26-27/213-L1-R2-BAL', 137.40, 137.40, 6640, 'ORD-2026-228', 'In Stock (RM)', now());
     INSERT INTO public.orders (id, job_name, job_details)
     VALUES (
       'ORD-2026-228',
       'Prime Corn On The Cob 1kg',
       '{"inputRollsList":[{"barcodeId":"RM-BC-SIL/GRN/26-27/213-L1-R2","balanceLengthMeters":6640}]}'::jsonb
     );
+    INSERT INTO public.sfg_goods (sfg_batch_code, order_id, notes)
+    VALUES (
+      'SFG-LOT-ORD-2026-228',
+      'ORD-2026-228',
+      '{"runBalanceRolls":[{"barcodeId":"RM-BC-SIL/GRN/26-27/213-L1-R2-BAL","lengthMeters":6640}]}'
+    );
   `);
 
+  // Running the file as-is must be read-only (PREVIEW only)
   await db.exec(manualScriptSql);
+  const previewRoll = await db.query(
+    `SELECT length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-BC-SIL/GRN/26-27/213-L1-R2-BAL'`
+  );
+  assert.equal(Number(previewRoll.rows[0].length_meters), 6640);
+
+  // Uncomment Section 2 (APPLY)
+  const applyMatch = manualScriptSql.match(/-- 2\. APPLY[\s\S]*?-- (=+\n)([\s\S]*?)-- =+\n-- 3\. ROLLBACK/);
+  assert.ok(applyMatch, 'APPLY section missing');
+  const applySql = applyMatch[2].replace(/^-- ?/gm, '');
+  await db.exec(applySql);
 
   const rollAfter = await db.query(
     `SELECT length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-BC-SIL/GRN/26-27/213-L1-R2-BAL'`
@@ -168,5 +196,26 @@ test('manual roll fix script updates 6,640 m -> 9,385 m cleanly on real columns 
     `SELECT job_details -> 'inputRollsList' -> 0 ->> 'balanceLengthMeters' AS bal FROM public.orders WHERE id = 'ORD-2026-228'`
   );
   assert.equal(Number(orderAfter.rows[0].bal), 9385);
+
+  const sfgAfter = await db.query(
+    `SELECT (notes::jsonb -> 'runBalanceRolls' -> 0 ->> 'lengthMeters') AS len FROM public.sfg_goods WHERE order_id = 'ORD-2026-228'`
+  );
+  assert.equal(Number(sfgAfter.rows[0].len), 9385);
+
+  // Uncomment Section 3 (ROLLBACK)
+  const rollbackMatch = manualScriptSql.match(/-- 3\. ROLLBACK[\s\S]*?-- =+\n([\s\S]*)$/);
+  assert.ok(rollbackMatch, 'ROLLBACK section missing');
+  const rollbackSql = rollbackMatch[1].replace(/^-- ?/gm, '');
+  await db.exec(rollbackSql);
+
+  const rollRollback = await db.query(
+    `SELECT length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-BC-SIL/GRN/26-27/213-L1-R2-BAL'`
+  );
+  assert.equal(Number(rollRollback.rows[0].length_meters), 6640);
+  const sfgRollback = await db.query(
+    `SELECT (notes::jsonb -> 'runBalanceRolls' -> 0 ->> 'lengthMeters') AS len FROM public.sfg_goods WHERE order_id = 'ORD-2026-228'`
+  );
+  assert.equal(Number(sfgRollback.rows[0].len), 6640);
+
   await db.close();
 });
