@@ -137,6 +137,8 @@ export function OutputExtraRolls({
   firstNetKg,
   forceFg,
   isPouching = false,
+  isSlitting = false,
+  parentSlitMeters = null,
   warning,
   onAdd,
   onRemove,
@@ -251,14 +253,14 @@ export function OutputExtraRolls({
 
             <div style={{ marginTop: '8px', display: 'grid', gridTemplateColumns: isPouching ? '1fr 1fr 1fr auto' : '1fr 1fr auto', gap: '10px', alignItems: 'end' }}>
               <label style={{ fontSize: '0.76rem', fontWeight: '700', color: '#14532d' }}>
-                Roll Length (m)
+                {isSlitting ? 'Slit Length (m) *' : (isPouching ? 'Roll Length (m)' : 'Roll Length (m) *')}
                 <input
                   type="number"
                   step="1"
                   min="0"
-                  placeholder="Optional"
+                  placeholder={isSlitting ? (parentSlitMeters ? `Parent (${parentSlitMeters} m)` : 'Parent meters (m)') : (isPouching ? 'Optional' : 'Required (m)')}
                   value={row.lengthMeters ?? ''}
-                  onChange={(e) => onChange(row.key, { lengthMeters: e.target.value })}
+                  onChange={(e) => onChange(row.key, { lengthMeters: e.target.value, lengthMetersManual: e.target.value !== '' })}
                   style={{ ...fieldStyle, fontWeight: '700', marginTop: '4px' }}
                 />
               </label>

@@ -282,6 +282,12 @@ export function labelRoll(row, context = {}) {
   const barcodeId = rollBarcode(inherited);
   const balance = barcodeId.endsWith('-BAL') || inherited?.rollType === 'RAW_MATERIAL' || inherited?.balanceRoll === true;
   const balanceSticker = barcodeId.endsWith('-BAL') || inherited?.balanceRoll === true;
+  const isFG = !balance && (
+    String(inherited?.rollType || '').toUpperCase() === 'FG'
+    || String(inherited?.rollType || '').toUpperCase() === 'FINISHED_GOODS'
+    || String(inherited?.outputType || '').toUpperCase() === 'FG'
+    || /^FG-/i.test(barcodeId)
+  );
   const weight = finite(inherited?.netWeightKg) || finite(inherited?.availableWeightKg) || finite(inherited?.availableKg) || finite(inherited?.totalNetKg) || finite(inherited?.consumedWeightKg) || 0;
   const gross = finite(inherited?.grossWeightKg ?? inherited?.totalGrossKg);
   const meters = finite(inherited?.lengthMeters ?? inherited?.meters ?? inherited?.totalMeters);
@@ -303,9 +309,9 @@ export function labelRoll(row, context = {}) {
     filmType: text(inherited?.filmType || context.filmType),
     micron: measure(inherited?.micron, context.micron),
     widthMm: measure(inherited?.widthMm, context.widthMm),
-    rollType: balance ? 'RAW_MATERIAL' : 'SEMI_FINISHED_GOODS',
-    category: balance ? 'Raw Material (RM)' : 'Semi-Finished Goods (SFG)',
-    sfgType: balance ? '' : 'Printed Rolls',
+    rollType: balance ? 'RAW_MATERIAL' : (isFG ? 'FINISHED_GOODS' : 'SEMI_FINISHED_GOODS'),
+    category: balance ? 'Raw Material (RM)' : (isFG ? 'Finished Goods (FG)' : 'Semi-Finished Goods (SFG)'),
+    sfgType: balance ? '' : (text(inherited?.sfgType) || (isFG ? 'Finished Goods (FG)' : 'Printed Rolls')),
     itemName: realName || text(inherited?.itemName) || (balance ? `${barcodeId} balance roll` : text(context.jobName) || barcodeId),
     itemId: text(inherited?.itemId),
     vendorName: text(inherited?.vendorName || inherited?.supplier),

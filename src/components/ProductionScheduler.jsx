@@ -482,6 +482,7 @@ export default function ProductionScheduler({
   const [inputInkGsm, setInputInkGsm] = useState('');
   const [inputPlainSettingKg, setInputPlainSettingKg] = useState('');
   const [inputPrintingWastageKg, setInputPrintingWastageKg] = useState('');
+  const [inputPrintingWasteMeters, setInputPrintingWasteMeters] = useState('');
   const [inputPrintedOutputKg, setInputPrintedOutputKg] = useState('');
   const [inputOperatorNotes, setInputOperatorNotes] = useState('');
   const [printLessApproved, setPrintLessApproved] = useState(false);
@@ -1463,6 +1464,7 @@ export default function ProductionScheduler({
     setInputInkGsm('');
     setInputPlainSettingKg('');
     setInputPrintingWastageKg('');
+    setInputPrintingWasteMeters('');
 
     setEndJobMachineId('');
     setEndJobOperator('');
@@ -1535,6 +1537,11 @@ export default function ProductionScheduler({
     }
     if (printingWastageKg === null) {
       alert("Printing Wastage (kg) must be a number that is zero or greater.");
+      return;
+    }
+    const printingWasteMetersNum = finiteNumber(inputPrintingWasteMeters);
+    if (printingWasteMetersNum === null || printingWasteMetersNum < 0) {
+      alert("Please enter Printing Waste Meters (m) (enter 0 if none).");
       return;
     }
 
@@ -1729,6 +1736,7 @@ export default function ProductionScheduler({
       const maxInputWidth = inputWidths.length ? Math.max(...inputWidths) : null;
       const plainSettingKg = parseOptionalKg(inputPlainSettingKg) || 0;
       const printingWastageKg = parseOptionalKg(inputPrintingWastageKg) || 0;
+      const printingWasteMetersNum = finiteNumber(inputPrintingWasteMeters) ?? 0;
       const dryInk = printDryInk({
         inputRollsList,
         outputKg: outputKgNum,
@@ -1765,6 +1773,7 @@ export default function ProductionScheduler({
         actualCalculatedInkGsm: actualCalculatedInkGsm,
         printingPlainSettingWastageKg: plainSettingKg,
         printingWastageKg: printingWastageKg,
+        printingWasteMeters: printingWasteMetersNum,
         notes: inputOperatorNotes,
         ...guardrailDecision.fields,
         machineName: pressName,
@@ -3960,6 +3969,27 @@ export default function ProductionScheduler({
                     </div>
                   </div>
 
+                  <div style={{ background: '#fffbeb', padding: '16px', borderRadius: '10px', border: '1px solid #fde68a' }}>
+                    <label style={{ fontSize: '0.85rem', fontWeight: '800', color: '#0f172a', margin: 0, display: 'block', marginBottom: '6px' }}>
+                      Printing Waste Meters (m) *
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      data-testid="end-job-printing-waste-meters"
+                      className="form-control"
+                      style={{ fontSize: '1.1rem', fontWeight: '800', color: '#0f172a', border: '1.5px solid #d97706', background: '#ffffff' }}
+                      placeholder="Required (enter 0 if none)"
+                      value={inputPrintingWasteMeters}
+                      onChange={e => setInputPrintingWasteMeters(e.target.value)}
+                      required
+                    />
+                    <span style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '4px', display: 'block' }}>
+                      Total meters of plain setting + printed waste film. Enter 0 if there was no waste.
+                    </span>
+                  </div>
+
                   {/* Field 3: Printed Output (Roll-Wise Sequence in kgs) */}
                   <div style={{ background: '#f8fafc', padding: '16px', borderRadius: '10px', border: '1px solid #cbd5e1' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
@@ -4220,6 +4250,14 @@ export default function ProductionScheduler({
                       {(parseOptionalKg(inputPrintingWastageKg) || 0).toFixed(2)} kg
                     </div>
                     <span style={{ fontSize: '0.72rem', color: '#64748b' }}>Sent to the scrap store when above 0</span>
+                  </div>
+
+                  <div style={{ background: '#ffffff', padding: '12px', borderRadius: '8px', border: '1px solid #fde68a' }}>
+                    <span style={{ fontSize: '0.72rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase' }}>Printing Waste Meters (m)</span>
+                    <div style={{ fontSize: '1.3rem', fontWeight: '900', color: '#b45309', marginTop: '2px' }}>
+                      {(finiteNumber(inputPrintingWasteMeters) ?? 0).toLocaleString()} m
+                    </div>
+                    <span style={{ fontSize: '0.72rem', color: '#64748b' }}>Recorded waste film length on press</span>
                   </div>
 
                   <div style={{ background: '#ffffff', padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>

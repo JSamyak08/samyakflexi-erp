@@ -56,10 +56,9 @@ export const FIELD_BOUNDS = {
   },
   wastagePct: {
     unit: '%',
-    warnMax: 15,
     blockMin: 0,
     blockMax: 100,
-    rationale: 'A percentage cannot exceed 100. Above 15% is unusual for this plant and needs a reason.'
+    rationale: 'A percentage cannot exceed 100. Entry-time wastage warnings and caps were removed in PR-2.'
   },
   rollKg: {
     unit: 'kg',
@@ -115,10 +114,8 @@ export const FIELD_BOUNDS = {
   },
   scrapKg: {
     unit: 'kg',
-    warnMax: 80,
     blockMin: 0,
-    blockMax: 500,
-    rationale: 'Scrap above 80 kg needs a reason. Above 500 kg is not a single process scrap entry.'
+    rationale: 'Scrap kilograms cannot be negative. Entry-time scrap warnings and caps were removed in PR-2.'
   }
 };
 
@@ -349,6 +346,11 @@ export function classifyMeasure(field, value, options = {}) {
   const number = parsed.value;
   if (mode === 'service' && (number === 0 || number === null)) {
     return { level: 'ok', message: '' };
+  }
+  if (mode === 'form' && (field === 'wastagePct' || field === 'scrapKg')) {
+    return number < 0
+      ? { level: 'block', message: `${labelFor(field)} ${number} ${bounds.unit} cannot be negative.` }
+      : { level: 'ok', message: '' };
   }
   if (mode === 'form' && bounds.blockZeroOnForm && number === 0) {
     return { level: 'block', message: `${labelFor(field)} must be greater than 0.` };

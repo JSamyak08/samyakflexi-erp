@@ -28,6 +28,7 @@ const PATCH_KEYS = [
   'orderQtyKg',
   'printingPlainSettingWastageKg',
   'printingWastageKg',
+  'printingWasteMeters',
   'excessFilmWastageKg',
   'storageBay',
   'holdReason',

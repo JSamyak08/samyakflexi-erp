@@ -56,9 +56,11 @@ import {
   buildLegacySubstrateInfo,
   buildSubstrate2RollList,
   collectKnownBarcodes,
+  consumeStickersFromLog,
   consumptionOutputPouchCount,
   nextAdditionalOutputBarcode,
   outputOverReferenceWarning,
+  parentMetersForConsume,
   sumOutputNet,
   sumSubstrateConsumed,
   validateAddedConsumeRows
@@ -379,6 +381,7 @@ export default function SFGStoreManagement({
   const [stageMeters, setStageMeters] = useState('');
   const [stageWasteMeters, setStageWasteMeters] = useState('');
   const [outputLengthMeters, setOutputLengthMeters] = useState('');
+  const [outputLengthManual, setOutputLengthManual] = useState(false);
 
   // Made SFG / FG Output Roll Details
   const [isOutputMade, setIsOutputMade] = useState(true);
@@ -719,6 +722,7 @@ export default function SFGStoreManagement({
     setStageMeters('');
     setStageWasteMeters('');
     setOutputLengthMeters('');
+    setOutputLengthManual(false);
 
     // Reset Output Roll fields
     setIsOutputMade(true);
@@ -762,9 +766,36 @@ export default function SFGStoreManagement({
     }
   };
 
+  const slitParentMeters = useMemo(() => {
+    if (targetProcess !== 'Slitting & Rewinding' || !selectedItemForConsume) return null;
+    return parentMetersForConsume(selectedItemForConsume, inventoryRolls, {
+      consumedKg: consumedWeightKg,
+      fallbackStageMeters: stageMeters
+    });
+  }, [targetProcess, selectedItemForConsume, inventoryRolls, consumedWeightKg, stageMeters]);
+
+  useEffect(() => {
+    if (targetProcess !== 'Slitting & Rewinding' || !(slitParentMeters > 0)) return;
+    const nextMetersStr = String(slitParentMeters);
+    if (!outputLengthManual) {
+      setOutputLengthMeters(nextMetersStr);
+    }
+    setExtraOutputs((prev) => {
+      if (!prev.length) return prev;
+      let changed = false;
+      const next = prev.map((row) => {
+        if (row.lengthMetersManual || row.lengthMeters === nextMetersStr) return row;
+        changed = true;
+        return { ...row, lengthMeters: nextMetersStr };
+      });
+      return changed ? next : prev;
+    });
+  }, [targetProcess, slitParentMeters, outputLengthManual]);
+
   const handleTargetProcessChange = (proc) => {
     setTargetProcess(proc);
     setTargetMachine(defaultMachineForProcess(machines, proc)?.name || '');
+    setOutputLengthManual(false);
     const cleanOrd = String(selectedItemForConsume?.orderId || 'ORD').replace(/[^a-zA-Z0-9]/g, '');
     if (proc === 'Slitting & Rewinding' || proc === 'Pouching / Bag Making') {
       setOutputType('FG');
@@ -774,6 +805,17 @@ export default function SFGStoreManagement({
       setOutputType('SFG');
       setOutputBarcode(`SFG-BC-${cleanOrd}-${Date.now().toString().slice(-4)}`);
       setOutputStorageBay('Bay A');
+    }
+    const nextSlitMeters = proc === 'Slitting & Rewinding'
+      ? parentMetersForConsume(selectedItemForConsume, inventoryRolls, {
+          consumedKg: consumedWeightKg,
+          fallbackStageMeters: stageMeters
+        })
+      : null;
+    if (proc === 'Slitting & Rewinding') {
+      setOutputLengthMeters(nextSlitMeters > 0 ? String(nextSlitMeters) : '');
+    } else {
+      setOutputLengthMeters('');
     }
     const forcedFg = proc === 'Slitting & Rewinding' || proc === 'Pouching / Bag Making';
     const nextType = forcedFg ? 'FG' : 'SFG';
@@ -794,6 +836,8 @@ export default function SFGStoreManagement({
           ...row,
           outputType: nextType,
           storageBay: forcedFg ? 'FG Warehouse' : (row.storageBay || 'Bay A'),
+          lengthMeters: proc === 'Slitting & Rewinding' && nextSlitMeters > 0 ? String(nextSlitMeters) : '',
+          lengthMetersManual: false,
           barcode
         };
       });
@@ -897,6 +941,9 @@ export default function SFGStoreManagement({
       nowMs,
       takenCodes: taken
     });
+    const defaultSlitLength = targetProcess === 'Slitting & Rewinding' && (outputLengthMeters || slitParentMeters)
+      ? String(outputLengthMeters || slitParentMeters)
+      : '';
     setExtraOutputs((prev) => [...prev, {
       key: nextExtraKey('out'),
       outputType: type,
@@ -904,7 +951,8 @@ export default function SFGStoreManagement({
       grossKg: '',
       tareKg: outputTareKg || '0.8',
       tarePreset: tarePreset || '0.8',
-      lengthMeters: '',
+      lengthMeters: defaultSlitLength,
+      lengthMetersManual: false,
       pouchCount: '',
       storageBay: type === 'FG' ? 'FG Warehouse' : (outputStorageBay || 'Bay A')
     }]);
@@ -1134,18 +1182,45 @@ export default function SFGStoreManagement({
       }
       return { ok: true, value: parsed };
     };
+    const requiredPositive = (raw, label) => {
+      if (raw === '' || raw === null || raw === undefined) {
+        return { ok: false, error: `${label} is required.` };
+      }
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        return { ok: false, error: `${label} must be greater than 0.` };
+      }
+      return { ok: true, value: parsed };
+    };
+    const requiredNonNegative = (raw, label) => {
+      if (raw === '' || raw === null || raw === undefined) {
+        return { ok: false, error: `${label} is required (enter 0 if none).` };
+      }
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        return { ok: false, error: `${label} must be 0 or greater.` };
+      }
+      return { ok: true, value: parsed };
+    };
 
-    const stageMetersCheck = optionalNonNegative(stageMeters, `${targetProcess} meters run`);
+    const stageMetersCheck = isSpecialProcess
+      ? requiredPositive(stageMeters, `${targetProcess} meters run`)
+      : optionalNonNegative(stageMeters, `${targetProcess} meters run`);
     if (!stageMetersCheck.ok) {
       setFormError(stageMetersCheck.error);
       return;
     }
-    const wasteMetersCheck = optionalNonNegative(stageWasteMeters, `${targetProcess} waste meters`);
+    const wasteMetersCheck = isSpecialProcess
+      ? requiredNonNegative(stageWasteMeters, `${targetProcess} waste meters`)
+      : optionalNonNegative(stageWasteMeters, `${targetProcess} waste meters`);
     if (!wasteMetersCheck.ok) {
       setFormError(wasteMetersCheck.error);
       return;
     }
-    const outputLengthCheck = optionalNonNegative(outputLengthMeters, 'Roll 1 length (m)');
+    const multiRollLengthRequired = isSpecialProcess && isOutputMade && !isPouching && !isSlitting && extraOutputs.length > 0;
+    const outputLengthCheck = multiRollLengthRequired
+      ? requiredPositive(outputLengthMeters, 'Roll 1 length (m)')
+      : optionalNonNegative(outputLengthMeters, 'Roll 1 length (m)');
     if (!outputLengthCheck.ok) {
       setFormError(outputLengthCheck.error);
       return;
@@ -1157,7 +1232,9 @@ export default function SFGStoreManagement({
     }
     for (let i = 0; i < extraOutputs.length; i += 1) {
       const row = extraOutputs[i] || {};
-      const rowMetersCheck = optionalNonNegative(row.lengthMeters, `Child roll ${i + 2} length (m)`);
+      const rowMetersCheck = multiRollLengthRequired
+        ? requiredPositive(row.lengthMeters, `Child roll ${i + 2} length (m)`)
+        : optionalNonNegative(row.lengthMeters, `Child roll ${i + 2} length (m)`);
       if (!rowMetersCheck.ok) {
         setFormError(rowMetersCheck.error);
         return;
@@ -1231,7 +1308,14 @@ export default function SFGStoreManagement({
       const outputNowMs = Date.now();
       const parsedStageMeters = stageMetersCheck.value;
       const parsedWasteMeters = wasteMetersCheck.value;
-      const parsedFirstLengthMeters = outputLengthCheck.value ?? (extraOutputs.length === 0 ? parsedStageMeters : null);
+      const slittingMeters = isSlitting
+        ? (parentMetersForConsume(selectedItemForConsume, inventoryRolls, {
+            consumedKg: qtyVal,
+            fallbackStageMeters: parsedStageMeters
+          }) || parsedStageMeters)
+        : null;
+      const parsedFirstLengthMeters = outputLengthCheck.value
+        ?? (isSlitting ? slittingMeters : (extraOutputs.length === 0 ? parsedStageMeters : null));
       const parsedFirstPouchCount = isPouching ? (firstPouchCheck.value !== null ? Math.round(firstPouchCheck.value) : 0) : 0;
 
       let outputRollInfo = (isSpecialProcess && isOutputMade && outNetNum > 0) ? buildLegacyOutputRoll({
@@ -1280,7 +1364,7 @@ export default function SFGStoreManagement({
             storageBay: row.storageBay,
             stage: targetProcess,
             pouchCount: isPouching ? Math.round(Number(row.pouchCount) || 0) : 0,
-            lengthMeters: row.lengthMeters,
+            lengthMeters: isSlitting && !(Number(row.lengthMeters) > 0) ? parsedFirstLengthMeters : row.lengthMeters,
             timestamp: outputTimestamp,
             parentSfgBatchCode: parentBatch
           }))
@@ -1366,14 +1450,6 @@ export default function SFGStoreManagement({
           setFormError(consumeCheck.blocks.join(' '));
           setIsSubmittingConsume(false);
           return;
-        }
-        if (consumeCheck.warnings.length) {
-          const reason = window.prompt(`${consumeCheck.warnings.join('\n')}\n\nEnter a reason to continue.`);
-          if (!reason || !reason.trim()) {
-            setIsSubmittingConsume(false);
-            return;
-          }
-          logEntry.qualityWarningReason = reason.trim();
         }
       }
 
@@ -1490,34 +1566,11 @@ export default function SFGStoreManagement({
       }
 
       const childrenFailed = consumeWarning && String(consumeWarning.message || '').includes('child output rolls');
-      let stickers = null;
-      if (!childrenFailed && logEntry.outputRolls && logEntry.outputRolls.length > 1) {
-        stickers = logEntry.outputRolls.map((roll) => ({
-          id: roll.barcode,
-          barcodeId: roll.barcode,
-          rollType: roll.outputType === 'FG' ? 'FG' : 'SFG',
-          category: roll.outputType === 'FG' ? 'Finished Goods (FG)' : 'Semi-Finished Goods (SFG)',
-          itemName: selectedItemForConsume.jobName || 'Child roll',
-          jobName: selectedItemForConsume.jobName || '',
-          jobCode: selectedItemForConsume.jobCode || '',
-          orderId: selectedItemForConsume.orderId || '',
-          clientName: selectedItemForConsume.clientName || '',
-          filmType: selectedItemForConsume.filmType || '',
-          micron: selectedItemForConsume.micron || 0,
-          widthMm: selectedItemForConsume.widthMm || 0,
-          grossWeightKg: roll.grossWeightKg,
-          tareWeightKg: roll.tareWeightKg,
-          netWeightKg: roll.netWeightKg,
-          lengthMeters: roll.lengthMeters || 0,
-          pouchCount: roll.pouchCount || 0,
-          locationBay: roll.storageBay,
-          storageBay: roll.storageBay,
-          inputBarcodeIds: selectedItemForConsume.sfgBatchCode ? [selectedItemForConsume.sfgBatchCode] : [],
-          parentSfgBatchCode: selectedItemForConsume.sfgBatchCode || '',
-          remarks: `Produced from ${targetProcess}`,
-          inwardDatetime: roll.timestamp
-        }));
-      }
+      let stickers = childrenFailed ? null : consumeStickersFromLog({
+        logEntry,
+        parentItem: selectedItemForConsume
+      });
+      if (stickers && !stickers.length) stickers = null;
       const balanceStickers = Array.isArray(consumeResult?.balanceRolls) ? consumeResult.balanceRolls.filter((roll) => roll?.barcodeId) : [];
       if (balanceStickers.length && targetProcess !== 'QC Hold Store') {
         stickers = [...balanceStickers, ...(stickers || [])];
@@ -4254,36 +4307,38 @@ export default function SFGStoreManagement({
                           </div>
                         )}
 
-                        {/* Stage Meters & Waste Meters (Optional in PR-0) */}
+                        {/* Stage Meters & Waste Meters (Mandatory for stage processing; 0 allowed for waste) */}
                         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginTop: '12px', paddingTop: '12px', borderTop: '1px dashed #fcd34d' }}>
                           <div>
                             <label style={{ display: 'block', fontSize: '0.76rem', fontWeight: '800', color: '#0369a1', marginBottom: '4px' }}>
-                              📏 {targetProcess} — Stage Meters Run (m)
+                              📏 {targetProcess} — Stage Meters Run (m) <span style={{ color: '#ef4444' }}>*</span>
                             </label>
                             <input
                               type="number"
                               step="1"
-                              min="0"
+                              min="1"
                               data-testid="consume-stage-meters"
-                              placeholder="Optional (e.g. 2500)"
+                              placeholder="Required (e.g. 2500)"
                               value={stageMeters}
                               onChange={(e) => setStageMeters(e.target.value)}
                               style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1.5px solid #bae6fd', fontSize: '0.85rem', fontWeight: '700', background: '#fff' }}
+                              required
                             />
                           </div>
                           <div>
                             <label style={{ display: 'block', fontSize: '0.76rem', fontWeight: '800', color: '#92400e', marginBottom: '4px' }}>
-                              🗑️ {targetProcess} — Waste Meters (m)
+                              🗑️ {targetProcess} — Waste Meters (m) <span style={{ color: '#ef4444' }}>*</span>
                             </label>
                             <input
                               type="number"
                               step="1"
                               min="0"
                               data-testid="consume-waste-meters"
-                              placeholder="Optional (e.g. 45)"
+                              placeholder="Required (enter 0 if none)"
                               value={stageWasteMeters}
                               onChange={(e) => setStageWasteMeters(e.target.value)}
                               style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1.5px solid #fcd34d', fontSize: '0.85rem', fontWeight: '700', background: '#fff' }}
+                              required
                             />
                           </div>
                         </div>
@@ -4496,16 +4551,23 @@ export default function SFGStoreManagement({
                             </div>
                             <div>
                               <label style={{ display: 'block', fontSize: '0.76rem', fontWeight: '800', color: '#0369a1', marginBottom: '4px' }}>
-                                Roll Length (m)
+                                {isSlitting ? 'Slit Length (m) *' : (isPouching ? 'Roll Length (m)' : 'Roll Length (m) *')}
                               </label>
                               <input
                                 type="number"
                                 step="1"
                                 min="0"
                                 data-testid="consume-output-length-meters"
-                                placeholder="Optional m"
+                                placeholder={
+                                  isSlitting
+                                    ? (slitParentMeters ? `Parent (${slitParentMeters} m)` : 'Parent meters (m)')
+                                    : (extraOutputs.length === 0 && stageMeters ? `Auto (${stageMeters} m)` : (isPouching ? 'Optional m' : 'Required m'))
+                                }
                                 value={outputLengthMeters}
-                                onChange={(e) => setOutputLengthMeters(e.target.value)}
+                                onChange={(e) => {
+                                  setOutputLengthManual(e.target.value !== '');
+                                  setOutputLengthMeters(e.target.value);
+                                }}
                                 style={{
                                   width: '130px',
                                   padding: '8px 12px',
@@ -4536,6 +4598,8 @@ export default function SFGStoreManagement({
                           firstNetKg={outNetVal}
                           forceFg={isSlitting || isPouching}
                           isPouching={isPouching}
+                          isSlitting={isSlitting}
+                          parentSlitMeters={slitParentMeters}
                           warning={extraOutputs.length > 0 ? outputOverReferenceWarning({
                             outputNetKg: sumOutputNet(outputGrossKg, outputTareKg, extraOutputs),
                             consumedKg: parseFloat(consumedWeightKg) || 0,

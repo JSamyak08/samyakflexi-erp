@@ -343,12 +343,9 @@ test('lamination balance, order quantity and stage wastage use the approved boun
   const qtyAtFactor = run(baseEntry({ orderQtyKg: 100, quantityKg: 150 }));
   assert.equal(rules(qtyAtFactor, 'block').includes('quantity'), false);
 
-  const wasteWarn = run(baseEntry({ goodKg: 94, scrapKg: 6 }));
-  assert.ok(rules(wasteWarn, 'warn').includes('wastage'));
-  const wasteBlock = run(baseEntry({ goodKg: 69, scrapKg: 31 }));
-  assert.ok(rules(wasteBlock, 'block').includes('wastage'));
-  const wasteAtCeiling = run(baseEntry({ goodKg: 70, scrapKg: 30 }));
-  assert.equal(rules(wasteAtCeiling, 'block').includes('wastage'), false);
+  const highWaste = run(baseEntry({ goodKg: 69, scrapKg: 31 }));
+  assert.equal(rules(highWaste, 'warn').includes('wastage'), false);
+  assert.equal(rules(highWaste, 'block').includes('wastage'), false);
 });
 
 test('negative values, a missing order, and an ambiguous name block the save', () => {

@@ -6,16 +6,6 @@
 import { NOT_RECORDED, computeDryInkSolids, finiteNumber } from './productionRecordQuality.js';
 import { isRevertedConsumption } from './revertConsumption.js';
 
-const STAGE_RULES = {
-  printing: { warnGainPct: 8, warnGainKg: 40, blockGainPct: 20, blockGainKg: 120, warnLossPct: 8, blockLossPct: 25 },
-  lamination1: { warnDeltaPct: 8, blockGainPct: 15, blockGainKg: 40 },
-  lamination2: { warnDeltaPct: 8, blockGainPct: 15, blockGainKg: 40 },
-  slitting: { warnLossPct: 12, blockLossPct: 35, warnGainPct: 3, blockGainPct: 8 },
-  pouching: { warnLossPct: 15, blockLossPct: 40, warnGainPct: 3, blockGainPct: 8 },
-  dispatch: { warnLossPct: 5, blockLossPct: 15, warnGainPct: 5, blockGainPct: 15 },
-  process: { warnLossPct: 12, blockLossPct: 35, warnGainPct: 8, blockGainPct: 20 }
-};
-
 const STAGE_ORDER = {
   printing: 10,
   lamination1: 20,
@@ -91,7 +81,7 @@ function emptyStep(stage, label) {
   };
 }
 
-function applyDelta(step, rules) {
+function applyDelta(step) {
   if (step.inputKg === null || step.outputKg === null) {
     step.findings.push({ level: 'warn', message: `${step.label}: weight is ${NOT_RECORDED}.` });
     return;
@@ -110,42 +100,14 @@ function applyDelta(step, rules) {
     step.gainKg = 0;
     step.lossKg = 0;
   }
-
-  if (step.outputKg === 0 && (step.inputKg > 0 || (step.addedSubstrateKg || 0) > 0)) {
-    step.findings.push({ level: 'block', message: `${step.label}: output is 0 kg while input is recorded.` });
-  }
-
-  if (step.stage === 'printing' || step.stage === 'process') {
-    if (step.gainKg > rules.blockGainKg || (step.gainPct !== null && step.gainPct > rules.blockGainPct)) {
-      step.findings.push({ level: 'block', message: `${step.label}: weight gain is outside the physical range.` });
-    } else if (step.gainKg > rules.warnGainKg || (step.gainPct !== null && step.gainPct > rules.warnGainPct)) {
-      step.findings.push({ level: 'warn', message: `${step.label}: weight gain is unusual and needs a reason.` });
-    }
-    if (step.lossPct !== null && step.lossPct > rules.blockLossPct) {
-      step.findings.push({ level: 'block', message: `${step.label}: process loss is outside the physical range.` });
-    } else if (step.lossPct !== null && step.lossPct > rules.warnLossPct) {
-      step.findings.push({ level: 'warn', message: `${step.label}: process loss is unusual and needs a reason.` });
-    }
-  } else if (step.stage.startsWith('lamination')) {
+  if (step.stage.startsWith('lamination')) {
     const over = step.outputKg - reference;
     const overPct = reference > 0 ? (over / reference) * 100 : 0;
-    if (over > rules.blockGainKg || overPct > rules.blockGainPct) {
+    if (over > 40 || overPct > 15) {
       step.findings.push({ level: 'block', message: `${step.label}: output exceeds parent plus substrate by more than the physical range.` });
-    } else if (Math.abs(overPct) > rules.warnDeltaPct) {
-      step.findings.push({ level: 'warn', message: `${step.label}: output differs from parent plus substrate by more than ${rules.warnDeltaPct}%. Adhesive is expected weight gain.` });
-    }
-  } else {
-    if (step.gainPct !== null && step.gainPct > rules.blockGainPct) {
-      step.findings.push({ level: 'block', message: `${step.label}: a gain on this stage is outside the physical range. Trim is process loss.` });
-    } else if (step.gainPct !== null && step.gainPct > rules.warnGainPct) {
-      step.findings.push({ level: 'warn', message: `${step.label}: unexpected weight gain. Trim should be process loss.` });
-    }
-    if (step.lossPct !== null && step.lossPct > rules.blockLossPct) {
-      step.findings.push({ level: 'block', message: `${step.label}: trim or process loss is outside the physical range.` });
-    } else if (step.lossPct !== null && step.lossPct > rules.warnLossPct) {
-      step.findings.push({ level: 'warn', message: `${step.label}: trim or process loss is unusual and needs a reason.` });
     }
   }
+  // Entry-time process-loss and wastage threshold blocks/warnings were removed in PR-2.
 }
 
 export function buildRollLineage(record = {}) {
@@ -238,17 +200,6 @@ export function buildRollLineage(record = {}) {
     const base = dry.effectiveInputKg || printing.inputKg;
     if (printing.gainKg && base) printing.gainPct = round2((printing.gainKg / base) * 100);
     if (printing.lossKg && base) printing.lossPct = round2((printing.lossKg / base) * 100);
-    const rules = STAGE_RULES.printing;
-    if ((printing.gainKg || 0) > rules.blockGainKg || (printing.gainPct !== null && printing.gainPct > rules.blockGainPct)) {
-      printing.findings.push({ level: 'block', message: 'Printing: weight gain is outside the physical range.' });
-    } else if ((printing.gainKg || 0) > rules.warnGainKg || (printing.gainPct !== null && printing.gainPct > rules.warnGainPct)) {
-      printing.findings.push({ level: 'warn', message: 'Printing: weight gain is unusual and needs a reason.' });
-    }
-    if (printing.lossPct !== null && printing.lossPct > rules.blockLossPct) {
-      printing.findings.push({ level: 'block', message: 'Printing: process loss is outside the physical range.' });
-    } else if (printing.lossPct !== null && printing.lossPct > rules.warnLossPct) {
-      printing.findings.push({ level: 'warn', message: 'Printing: process loss is unusual and needs a reason.' });
-    }
   } else if (printInputKnown || finiteNumber(record.printedOutputKg) !== null) {
     printing.findings.push({ level: 'warn', message: `Printing: weight is ${NOT_RECORDED}.` });
   }
@@ -336,10 +287,10 @@ export function buildRollLineage(record = {}) {
         step.gainKg = 0;
         step.lossKg = 0;
       } else {
-        applyDelta(step, STAGE_RULES.dispatch);
+        applyDelta(step);
       }
     } else {
-      applyDelta(step, STAGE_RULES[stage] || STAGE_RULES.process);
+      applyDelta(step);
     }
 
     outputs.forEach((roll) => {

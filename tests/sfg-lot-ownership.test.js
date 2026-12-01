@@ -106,6 +106,7 @@ test('a second batch on the same order still adds to that order lot', () => {
     inkItemId: 'INK',
     plainSettingKg: 0,
     printingWastageKg: 0,
+    printingWasteMeters: 0,
     inputRolls: [{ barcode: 'RM-1', consumedKg: 10, initialKg: 20, balanceLeftKg: 10 }],
     inventory: [{ id: 'INK', itemName: 'Ink', category: 'Inks', availableQtyKg: 5 }],
     outputRolls: [{
