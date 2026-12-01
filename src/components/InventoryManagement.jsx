@@ -78,6 +78,9 @@ import { selectOverdueGrns, sendQcOverdueAlert } from '../services/qcEscalationD
 import { sanitizeInventoryItem, sanitizeGRN, formatFilmItemName, allocateGrnNumber, allocateOrderIdFromServer, loadDeletedBarcodes, findDeletedBarcodeHits, previewInventoryItemDelete, deleteInwardQcInspection, setInventoryRollAvailability } from '../services/supabaseDataService';
 import { grnInwardLedgerEntries, ledgerLineMatchesSearch, ledgerRowLink, ledgerRowRate, ledgerSearchText, rollBelongsOnItemLedger } from '../services/inventoryLedgerMatch';
 import { ledgerRollMeters, mapRollLedgerRow, materialCoveredByRollLedger, rollLedgerTransactions } from '../utils/rollLedger';
+import { buildBalanceRollRows, filterBalanceRollRows, summarizeBalanceRollRows } from '../utils/balanceRolls';
+import { labelRoll } from '../utils/printRunCompletion';
+import { prepareStoreStickerRoll } from '../utils/thermalBarcodePrinter';
 import { isInventoryItemActive } from '../services/inventoryArchive';
 import { deletedBarcodeMessage, findRetiredBarcode, isRetiredBarcode } from '../utils/barcodeRegistry';
 import {
@@ -625,6 +628,49 @@ export default function InventoryManagement({
   const [qcNotesInput, setQcNotesInput] = useState('');
   const [selectedItemForPurchaseHistory, setSelectedItemForPurchaseHistory] = useState(null);
   const [rollLedgerEntries, setRollLedgerEntries] = useState([]);
+  const [balanceLedgerEntries, setBalanceLedgerEntries] = useState([]);
+  const [balanceLedgerLoading, setBalanceLedgerLoading] = useState(false);
+  const [balanceLedgerError, setBalanceLedgerError] = useState('');
+  const [balanceSearchTerm, setBalanceSearchTerm] = useState('');
+  const [balanceStatusFilter, setBalanceStatusFilter] = useState('ALL');
+  const [balanceFilmFilter, setBalanceFilmFilter] = useState('ALL');
+  const [balanceStageFilter, setBalanceStageFilter] = useState('ALL');
+  const [balanceSyncFilter, setBalanceSyncFilter] = useState('ALL');
+  const [balanceDateFrom, setBalanceDateFrom] = useState('');
+  const [balanceDateTo, setBalanceDateTo] = useState('');
+  const [balanceSortBy, setBalanceSortBy] = useState('newest');
+  const [balanceLedgerRefreshSeq, setBalanceLedgerRefreshSeq] = useState(0);
+  const pendingLedgerSearchRef = useRef('');
+
+  useEffect(() => {
+    let cancelled = false;
+    setBalanceLedgerLoading(true);
+    setBalanceLedgerError('');
+    supabase
+      .from('inventory_ledger_entries')
+      .select('*')
+      .in('entry_kind', ['balance_receipt', 'conversion_balance'])
+      .order('occurred_at', { ascending: false })
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error) {
+          setBalanceLedgerError(error.message || 'Could not load balance roll ledger entries.');
+          setBalanceLedgerEntries([]);
+        } else {
+          setBalanceLedgerEntries((Array.isArray(data) ? data : []).map(mapRollLedgerRow).filter(Boolean));
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setBalanceLedgerError(err?.message || 'Could not load balance roll ledger entries.');
+          setBalanceLedgerEntries([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setBalanceLedgerLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [inventoryRolls, balanceLedgerRefreshSeq]);
 
   useEffect(() => {
     const item = selectedItemForPurchaseHistory;
@@ -662,27 +708,35 @@ export default function InventoryManagement({
     const queries = [
       supabase.from('inventory_ledger_entries').select('*').in('stock_item_id', ids)
     ];
-    if (rollCodes.length > 0 && rollCodes.length <= 150) {
-      queries.push(supabase.from('inventory_ledger_entries').select('*').in('barcode', rollCodes));
+    for (let i = 0; i < rollCodes.length; i += 150) {
+      queries.push(supabase.from('inventory_ledger_entries').select('*').in('barcode', rollCodes.slice(i, i + 150)));
     }
 
     Promise.all(queries)
       .then((results) => {
         if (cancelled) return;
-        const combined = results.flatMap((r) => r.data || []);
+        const combined = results.flatMap((r) => r.data || []).map(mapRollLedgerRow).filter(Boolean);
+        const idsSet = new Set(ids);
+        const rollCodeSet = new Set(rollCodes.map((c) => c.toLowerCase()));
+        balanceLedgerEntries.forEach((entry) => {
+          if (!entry) return;
+          if (idsSet.has(entry.stockItemId) || rollCodeSet.has(String(entry.barcode || '').toLowerCase())) {
+            combined.push(entry);
+          }
+        });
         const seen = new Set();
         const deduped = combined.filter((row) => {
           if (!row || !row.id || seen.has(row.id)) return false;
           seen.add(row.id);
           return true;
         });
-        setRollLedgerEntries(deduped.map(mapRollLedgerRow).filter(Boolean));
+        setRollLedgerEntries(deduped);
       })
       .catch(() => {
         if (!cancelled) setRollLedgerEntries([]);
       });
     return () => { cancelled = true; };
-  }, [selectedItemForPurchaseHistory, groupedInventory, inventoryRolls]);
+  }, [selectedItemForPurchaseHistory, groupedInventory, inventoryRolls, balanceLedgerEntries]);
 
   // QC Inward Inspection Editable Parameters state
   const [qcEditFilmType, setQcEditFilmType] = useState('');
@@ -936,7 +990,8 @@ export default function InventoryManagement({
 
   useEffect(() => {
     setLedgerPanel('ledger');
-    setLedgerSearchTerm('');
+    setLedgerSearchTerm(pendingLedgerSearchRef.current || '');
+    pendingLedgerSearchRef.current = '';
     setLedgerFilterTab('all');
     setLedgerCurrentPage(1);
   }, [selectedItemForPurchaseHistory]);
@@ -5044,7 +5099,48 @@ export default function InventoryManagement({
     return list;
   }, [safeGrns, grnSearchTerm, grnVendorFilter, grnStatusFilter, grnStartDate, grnEndDate, grnSortBy]);
 
+  const balanceRollRows = useMemo(() => buildBalanceRollRows({
+    inventoryRolls,
+    ledgerEntries: balanceLedgerEntries,
+    inventory,
+    groupedInventory,
+    orders,
+    productionRecords,
+    deletedBarcodes
+  }), [inventoryRolls, balanceLedgerEntries, inventory, groupedInventory, orders, productionRecords, deletedBarcodes]);
+
+  const balanceRollSummary = useMemo(() => summarizeBalanceRollRows(balanceRollRows), [balanceRollRows]);
+
+  const balanceFilmOptions = useMemo(() => {
+    const set = new Set(balanceRollRows.map((row) => row.filmType).filter(Boolean));
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [balanceRollRows]);
+
+  const filteredBalanceRolls = useMemo(() => filterBalanceRollRows(balanceRollRows, {
+    search: balanceSearchTerm,
+    statusFilter: balanceStatusFilter,
+    filmTypeFilter: balanceFilmFilter,
+    stageFilter: balanceStageFilter,
+    syncFilter: balanceSyncFilter,
+    dateFrom: balanceDateFrom,
+    dateTo: balanceDateTo,
+    sortBy: balanceSortBy
+  }), [
+    balanceRollRows,
+    balanceSearchTerm,
+    balanceStatusFilter,
+    balanceFilmFilter,
+    balanceStageFilter,
+    balanceSyncFilter,
+    balanceDateFrom,
+    balanceDateTo,
+    balanceSortBy
+  ]);
+
+  const filteredBalanceSummary = useMemo(() => summarizeBalanceRollRows(filteredBalanceRolls), [filteredBalanceRolls]);
+
   const stockPagination = usePagination(filteredInventory, 50);
+  const balancePagination = usePagination(filteredBalanceRolls, 25);
   const grnPagination = usePagination(filteredGrns, 50);
   const poPagination = usePagination(filteredPOs, 50);
   const dispatchPagination = usePagination(dispatchShipments || [], 50);
@@ -5377,6 +5473,13 @@ export default function InventoryManagement({
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', width: '100%' }}>
           <button className={`tab-pill ${activeTab === 'stock' ? 'active' : ''}`} onClick={() => handleTabClick('stock')}>
             <Package size={16} /> Stock Register ({filteredInventory.length})
+          </button>
+          <button
+            className={`tab-pill ${activeTab === 'balance_rolls' ? 'active' : ''}`}
+            data-testid="inventory-tab-balance-rolls"
+            onClick={() => handleTabClick('balance_rolls')}
+          >
+            <Scale size={16} style={{ color: '#0369a1' }} /> Balance Rolls ({balanceRollSummary.totalCount})
           </button>
           <button className={`tab-pill ${activeTab === 'issued_pos' ? 'active' : ''}`} onClick={() => handleTabClick('issued_pos')}>
             <FileText size={16} style={{ color: '#4f46e5' }} /> Issued Purchase Orders Hub ({(unifiedIssuedPOs || []).length})
@@ -6182,6 +6285,442 @@ export default function InventoryManagement({
             pageSize={stockPagination.pageSize}
             onPageChange={stockPagination.setCurrentPage}
             onPageSizeChange={stockPagination.setPageSize}
+          />
+        </div>
+      )}
+
+      {/* TAB: BALANCE ROLLS REGISTER (Synced with Item Ledger) */}
+      {activeTab === 'balance_rolls' && (
+        <div className="glass-panel" style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '20px' }} data-testid="balance-rolls-section">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '1.2rem', fontWeight: '800', color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Scale size={22} style={{ color: '#0369a1' }} />
+                Balance Rolls Register (-BAL)
+              </h3>
+              <p style={{ margin: '4px 0 0', fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+                All film rolls stored as a Balance Roll alongside their matching entry in the respective Item Ledger.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={balanceLedgerLoading}
+              onClick={() => setBalanceLedgerRefreshSeq((n) => n + 1)}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '0.82rem', fontWeight: '700' }}
+            >
+              <RotateCcw size={15} /> {balanceLedgerLoading ? 'Syncing Ledger…' : 'Sync with Item Ledger'}
+            </button>
+          </div>
+
+          {balanceLedgerError && (
+            <div style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', padding: '10px 14px', borderRadius: '8px', fontSize: '0.84rem', fontWeight: '600' }}>
+              ⚠️ {balanceLedgerError}
+            </div>
+          )}
+
+          {/* Metric Cards */}
+          <div
+            data-testid="balance-rolls-metrics"
+            style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '12px' }}
+          >
+            <div className="glass-card" style={{ padding: '14px 16px', background: '#f8fafc', border: '1px solid #e2e8f0' }}>
+              <div style={{ fontSize: '0.74rem', fontWeight: '800', color: '#475569', textTransform: 'uppercase' }}>Total Balance Rolls</div>
+              <div style={{ fontSize: '1.4rem', fontWeight: '900', color: '#0f172a', marginTop: '4px' }}>
+                {balanceRollSummary.totalCount}
+              </div>
+              <div style={{ fontSize: '0.76rem', color: '#64748b', marginTop: '2px' }}>
+                Showing {filteredBalanceSummary.totalCount} matching filters
+              </div>
+            </div>
+
+            <div className="glass-card" style={{ padding: '14px 16px', background: '#f0fdf4', border: '1px solid #bbf7d0' }}>
+              <div style={{ fontSize: '0.74rem', fontWeight: '800', color: '#166534', textTransform: 'uppercase' }}>In-Stock Balance Qty</div>
+              <div style={{ fontSize: '1.4rem', fontWeight: '900', color: '#15803d', marginTop: '4px' }}>
+                {balanceRollSummary.totalAvailableKg.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg
+              </div>
+              <div style={{ fontSize: '0.76rem', color: '#166534', marginTop: '2px' }}>
+                {balanceRollSummary.inStockCount} roll(s) · {balanceRollSummary.totalAvailableMeters.toLocaleString('en-IN')} m
+              </div>
+            </div>
+
+            <div className="glass-card" style={{ padding: '14px 16px', background: '#eff6ff', border: '1px solid #bfdbfe' }}>
+              <div style={{ fontSize: '0.74rem', fontWeight: '800', color: '#1e40af', textTransform: 'uppercase' }}>Consumed Balance Rolls</div>
+              <div style={{ fontSize: '1.4rem', fontWeight: '900', color: '#1d4ed8', marginTop: '4px' }}>
+                {balanceRollSummary.consumedCount}
+              </div>
+              <div style={{ fontSize: '0.76rem', color: '#1e40af', marginTop: '2px' }}>
+                {Math.max(0, balanceRollSummary.totalCreatedKg - balanceRollSummary.totalAvailableKg).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg utilized
+              </div>
+            </div>
+
+            <div className="glass-card" style={{ padding: '14px 16px', background: '#fffbeb', border: '1px solid #fde68a' }}>
+              <div style={{ fontSize: '0.74rem', fontWeight: '800', color: '#92400e', textTransform: 'uppercase' }}>Total Created Balance Qty</div>
+              <div style={{ fontSize: '1.4rem', fontWeight: '900', color: '#b45309', marginTop: '4px' }}>
+                {balanceRollSummary.totalCreatedKg.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg
+              </div>
+              <div style={{ fontSize: '0.76rem', color: '#92400e', marginTop: '2px' }}>
+                Filtered total: {filteredBalanceSummary.totalCreatedKg.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg
+              </div>
+            </div>
+
+            <div
+              className="glass-card"
+              style={{
+                padding: '14px 16px',
+                background: balanceRollSummary.unsyncedCount > 0 ? '#fef2f2' : '#ecfdf5',
+                border: `1px solid ${balanceRollSummary.unsyncedCount > 0 ? '#fecaca' : '#a7f3d0'}`,
+                cursor: balanceRollSummary.unsyncedCount > 0 ? 'pointer' : 'default'
+              }}
+              onClick={() => {
+                if (balanceRollSummary.unsyncedCount > 0) {
+                  setBalanceSyncFilter((prev) => prev === 'UNSYNCED' ? 'ALL' : 'UNSYNCED');
+                  balancePagination.setCurrentPage(1);
+                }
+              }}
+              title={balanceRollSummary.unsyncedCount > 0 ? 'Click to filter unsynced records' : 'All balance rolls match their item ledger entry'}
+            >
+              <div style={{ fontSize: '0.74rem', fontWeight: '800', color: balanceRollSummary.unsyncedCount > 0 ? '#991b1b' : '#065f46', textTransform: 'uppercase' }}>
+                Item Ledger Sync
+              </div>
+              <div style={{ fontSize: '1.4rem', fontWeight: '900', color: balanceRollSummary.unsyncedCount > 0 ? '#dc2626' : '#059669', marginTop: '4px' }}>
+                {balanceRollSummary.inSyncCount} / {balanceRollSummary.totalCount}
+              </div>
+              <div style={{ fontSize: '0.76rem', color: balanceRollSummary.unsyncedCount > 0 ? '#991b1b' : '#047857', marginTop: '2px', fontWeight: '700' }}>
+                {balanceRollSummary.unsyncedCount > 0
+                  ? `${balanceRollSummary.unsyncedCount} need ledger attention`
+                  : 'All in sync with item ledger'}
+              </div>
+            </div>
+          </div>
+
+          {/* Search & Filters */}
+          <div style={{ background: '#ffffff', padding: '14px 16px', borderRadius: '12px', border: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+              <div style={{ position: 'relative', flex: '1 1 280px', minWidth: '240px' }}>
+                <Search size={16} style={{ position: 'absolute', left: '12px', top: '12px', color: 'var(--text-secondary)' }} />
+                <input
+                  type="text"
+                  data-testid="balance-rolls-search"
+                  className="form-control"
+                  style={{ paddingLeft: '36px' }}
+                  placeholder="Search balance barcode, original barcode, job name, order ID, item, GRN..."
+                  value={balanceSearchTerm}
+                  onChange={(e) => {
+                    setBalanceSearchTerm(e.target.value);
+                    balancePagination.setCurrentPage(1);
+                  }}
+                />
+              </div>
+
+              <select
+                className="form-control"
+                data-testid="balance-rolls-status-filter"
+                style={{ width: '175px', fontWeight: '600' }}
+                value={balanceStatusFilter}
+                onChange={(e) => {
+                  setBalanceStatusFilter(e.target.value);
+                  balancePagination.setCurrentPage(1);
+                }}
+              >
+                <option value="ALL">All Stock Statuses</option>
+                <option value="IN_STOCK">In Stock (&gt; 0 kg)</option>
+                <option value="CONSUMED">Consumed (0 kg left)</option>
+                <option value="WRITTEN_OFF">Written Off</option>
+              </select>
+
+              <select
+                className="form-control"
+                data-testid="balance-rolls-film-filter"
+                style={{ width: '155px', fontWeight: '600' }}
+                value={balanceFilmFilter}
+                onChange={(e) => {
+                  setBalanceFilmFilter(e.target.value);
+                  balancePagination.setCurrentPage(1);
+                }}
+              >
+                <option value="ALL">All Film Types</option>
+                {balanceFilmOptions.map((film) => (
+                  <option key={film} value={film}>{film}</option>
+                ))}
+              </select>
+
+              <select
+                className="form-control"
+                data-testid="balance-rolls-stage-filter"
+                style={{ width: '165px', fontWeight: '600' }}
+                value={balanceStageFilter}
+                onChange={(e) => {
+                  setBalanceStageFilter(e.target.value);
+                  balancePagination.setCurrentPage(1);
+                }}
+              >
+                <option value="ALL">All Origin Stages</option>
+                <option value="PRINTING">Printing</option>
+                <option value="SLITTING">Direct Slitting</option>
+                <option value="LAMINATION">Lamination</option>
+                <option value="OTHER">Other</option>
+              </select>
+
+              <select
+                className="form-control"
+                data-testid="balance-rolls-sync-filter"
+                style={{ width: '170px', fontWeight: '600' }}
+                value={balanceSyncFilter}
+                onChange={(e) => {
+                  setBalanceSyncFilter(e.target.value);
+                  balancePagination.setCurrentPage(1);
+                }}
+              >
+                <option value="ALL">All Ledger Sync</option>
+                <option value="IN_SYNC">In Sync Only</option>
+                <option value="UNSYNCED">Unsynced / Mismatch</option>
+              </select>
+            </div>
+
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+              <label style={{ fontSize: '0.78rem', fontWeight: '700', color: '#475569', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                From:
+                <input
+                  type="date"
+                  className="form-control"
+                  style={{ width: '150px' }}
+                  value={balanceDateFrom}
+                  onChange={(e) => {
+                    setBalanceDateFrom(e.target.value);
+                    balancePagination.setCurrentPage(1);
+                  }}
+                />
+              </label>
+              <label style={{ fontSize: '0.78rem', fontWeight: '700', color: '#475569', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                To:
+                <input
+                  type="date"
+                  className="form-control"
+                  style={{ width: '150px' }}
+                  value={balanceDateTo}
+                  onChange={(e) => {
+                    setBalanceDateTo(e.target.value);
+                    balancePagination.setCurrentPage(1);
+                  }}
+                />
+              </label>
+              <select
+                className="form-control"
+                data-testid="balance-rolls-sort"
+                style={{ width: '185px', fontWeight: '600' }}
+                value={balanceSortBy}
+                onChange={(e) => {
+                  setBalanceSortBy(e.target.value);
+                  balancePagination.setCurrentPage(1);
+                }}
+              >
+                <option value="newest">Newest Created First</option>
+                <option value="oldest">Oldest Created First</option>
+                <option value="qty_desc">Highest Available Qty</option>
+                <option value="qty_asc">Lowest Available Qty</option>
+              </select>
+              {(balanceSearchTerm || balanceStatusFilter !== 'ALL' || balanceFilmFilter !== 'ALL' || balanceStageFilter !== 'ALL' || balanceSyncFilter !== 'ALL' || balanceDateFrom || balanceDateTo || balanceSortBy !== 'newest') && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: '0.8rem', padding: '6px 12px', fontWeight: '700' }}
+                  onClick={() => {
+                    setBalanceSearchTerm('');
+                    setBalanceStatusFilter('ALL');
+                    setBalanceFilmFilter('ALL');
+                    setBalanceStageFilter('ALL');
+                    setBalanceSyncFilter('ALL');
+                    setBalanceDateFrom('');
+                    setBalanceDateTo('');
+                    setBalanceSortBy('newest');
+                    balancePagination.setCurrentPage(1);
+                  }}
+                >
+                  Reset Filters
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Balance Rolls Table */}
+          <div style={{ overflowX: 'auto' }}>
+            <table className="data-table" data-testid="balance-rolls-table">
+              <thead>
+                <tr>
+                  <th>Created Date & Time</th>
+                  <th>Original Barcode</th>
+                  <th>Balance Barcode (BAL)</th>
+                  <th>Job Name</th>
+                  <th>Balance Qty (kg)</th>
+                  <th>Item Ledger Entry & Sync</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {balancePagination.paginatedItems.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} style={{ textAlign: 'center', padding: '32px', color: 'var(--text-muted)' }}>
+                      {balanceRollRows.length === 0
+                        ? 'No film balance rolls (-BAL) recorded yet.'
+                        : 'No balance rolls match the selected search or filters.'}
+                    </td>
+                  </tr>
+                ) : (
+                  balancePagination.paginatedItems.map((row) => {
+                    const isSynced = row.syncStatus === 'in_sync';
+                    const isInStock = row.stockState === 'IN_STOCK';
+                    const isWrittenOff = row.stockState === 'WRITTEN_OFF';
+                    const canOpenLedger = Boolean(row.matchedItem);
+                    const specs = [row.filmType, row.micron ? `${row.micron}µ` : '', row.widthMm ? `${row.widthMm}mm` : ''].filter(Boolean).join(' · ');
+                    return (
+                      <tr key={row.id} data-testid="balance-roll-row">
+                        <td style={{ whiteSpace: 'nowrap', fontSize: '0.82rem' }}>
+                          <div style={{ fontWeight: '700', color: '#0f172a' }}>
+                            {row.createdAt ? formatPlantDateTime(row.createdAt) : '—'}
+                          </div>
+                          <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '2px' }}>
+                            {row.sourceStage}
+                          </div>
+                        </td>
+                        <td style={{ fontFamily: 'ui-monospace, monospace', fontSize: '0.82rem' }}>
+                          <div style={{ fontWeight: '800', color: '#334155' }}>
+                            {row.originalBarcode || '—'}
+                          </div>
+                          {row.rootBarcode && (
+                            <div style={{ fontSize: '0.7rem', color: '#64748b' }}>
+                              Root: {row.rootBarcode}
+                            </div>
+                          )}
+                          {row.parentNetKg > 0 && (
+                            <div style={{ fontSize: '0.7rem', color: '#64748b', fontFamily: 'inherit' }}>
+                              Orig Net: {row.parentNetKg.toFixed(2)} kg
+                            </div>
+                          )}
+                        </td>
+                        <td>
+                          <div style={{ fontFamily: 'ui-monospace, monospace', fontWeight: '800', fontSize: '0.84rem', color: '#0369a1' }}>
+                            {row.balanceBarcode}
+                          </div>
+                          {row.itemName && (
+                            <div style={{ fontSize: '0.76rem', fontWeight: '700', color: '#0f172a', marginTop: '2px' }}>
+                              {row.itemName}
+                            </div>
+                          )}
+                          <div style={{ fontSize: '0.71rem', color: '#64748b', marginTop: '2px' }}>
+                            {[specs, row.lengthMeters ? `${row.lengthMeters.toLocaleString('en-IN')} m` : '', row.locationBay].filter(Boolean).join(' · ')}
+                          </div>
+                        </td>
+                        <td style={{ fontSize: '0.82rem' }}>
+                          <div style={{ fontWeight: '700', color: '#0f172a' }}>{row.jobName || '—'}</div>
+                          {row.orderId && (
+                            <div style={{ fontSize: '0.72rem', color: '#2563eb', fontWeight: '700', marginTop: '2px' }}>
+                              {row.orderId}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          <div style={{ fontSize: '0.92rem', fontWeight: '800', color: isInStock ? '#15803d' : '#64748b' }}>
+                            {row.createdQtyKg.toFixed(2)} kg
+                          </div>
+                          <div style={{ fontSize: '0.72rem', color: '#475569', marginTop: '2px' }}>
+                            Avail: <strong>{row.availableQtyKg.toFixed(2)} kg</strong>
+                          </div>
+                          <span
+                            className="badge"
+                            style={{
+                              marginTop: '4px',
+                              fontSize: '0.68rem',
+                              fontWeight: '800',
+                              background: isInStock ? '#dcfce7' : (isWrittenOff ? '#fee2e2' : '#f1f5f9'),
+                              color: isInStock ? '#15803d' : (isWrittenOff ? '#b91c1c' : '#475569'),
+                              border: `1px solid ${isInStock ? '#86efac' : (isWrittenOff ? '#fca5a5' : '#cbd5e1')}`
+                            }}
+                          >
+                            {isInStock ? 'In Stock' : (isWrittenOff ? 'Written Off' : 'Consumed')}
+                          </span>
+                        </td>
+                        <td style={{ fontSize: '0.78rem', minWidth: '230px' }}>
+                          <span
+                            className="badge"
+                            data-testid="balance-roll-sync-badge"
+                            title={row.syncDetail}
+                            style={{
+                              fontSize: '0.7rem',
+                              fontWeight: '800',
+                              background: isSynced ? '#dcfce7' : '#fef2f2',
+                              color: isSynced ? '#15803d' : '#dc2626',
+                              border: `1px solid ${isSynced ? '#86efac' : '#fca5a5'}`
+                            }}
+                          >
+                            {isSynced ? '✅ In Sync' : `⚠️ ${row.syncLabel}`}
+                          </span>
+                          {row.ledgerEntry ? (
+                            <div style={{ marginTop: '4px', color: '#334155', lineHeight: '1.35' }}>
+                              <div style={{ fontWeight: '700' }}>
+                                {row.ledgerTransaction?.type || '📥 Balance receipt'} · +{Number(row.ledgerQtyKg || 0).toFixed(2)} kg
+                              </div>
+                              <div style={{ fontSize: '0.71rem', color: '#64748b' }}>
+                                {row.ledgerDate ? formatPlantDateTime(row.ledgerDate) : '—'}
+                                {row.ledgerEntry.stockItemId ? ` · Item ${row.ledgerEntry.stockItemId}` : ''}
+                              </div>
+                            </div>
+                          ) : (
+                            <div style={{ marginTop: '4px', fontSize: '0.72rem', color: '#b45309' }}>
+                              {row.syncDetail}
+                            </div>
+                          )}
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              disabled={!canOpenLedger}
+                              data-testid={`open-item-ledger-${row.balanceBarcode}`}
+                              onClick={() => {
+                                if (!row.matchedItem) return;
+                                pendingLedgerSearchRef.current = row.balanceBarcode;
+                                setSelectedItemForPurchaseHistory(row.matchedItem);
+                              }}
+                              style={{ padding: '4px 10px', fontSize: '0.75rem', fontWeight: '700', whiteSpace: 'nowrap' }}
+                              title={canOpenLedger ? 'Open respective Item Ledger filtered to this Balance Roll' : 'Linked stock item not found'}
+                            >
+                              <HistoryIcon size={13} /> Item Ledger
+                            </button>
+                            {row.roll && (
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                onClick={() => {
+                                  const tagged = labelRoll(
+                                    prepareStoreStickerRoll({ ...row.roll, rollType: 'RAW_MATERIAL', balanceRoll: true }, inventoryRolls),
+                                    { inventoryRolls, inventory }
+                                  );
+                                  setSelectedRollForBarcodeModal(tagged);
+                                }}
+                                style={{ padding: '4px 10px', fontSize: '0.75rem', fontWeight: '700', whiteSpace: 'nowrap' }}
+                                title="Print Balance Roll Sticker"
+                              >
+                                <Printer size={13} /> Sticker
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <TablePagination
+            currentPage={balancePagination.currentPage}
+            totalItems={balancePagination.totalItems}
+            pageSize={balancePagination.pageSize}
+            onPageChange={balancePagination.setCurrentPage}
+            onPageSizeChange={balancePagination.setPageSize}
           />
         </div>
       )}

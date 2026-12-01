@@ -188,6 +188,7 @@ export const MODULES = [
     patterns: [
       { section: 'stock', segs: [], default: true, legacy: { tab: 'stock' } },
       { section: 'stock-item', segs: ['stock', ':itemId'], idParam: 'itemId', legacy: { tab: 'stock' } },
+      { section: 'balance-rolls', segs: ['balance-rolls'], legacy: { tab: 'balance_rolls' } },
       { section: 'issued-pos', segs: ['issued-pos'], legacy: { tab: 'issued_pos' } },
       { section: 'grn-new', segs: ['grn', 'new'], legacy: { tab: 'grn_inward' }, query: { action: 'new' } },
       { section: 'grn', segs: ['grn'], legacy: { tab: 'grn_inward' } },
