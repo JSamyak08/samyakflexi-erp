@@ -1,22 +1,26 @@
 -- One-off data repair for balance roll RM-BC-SIL/GRN/26-27/213-L1-R2-BAL (ORD-2026-228).
 -- Not part of migrations and NEVER run automatically.
--- Mother roll RM-BC-SIL/GRN/26-27/213-L1-R2: 191.40 kg initial with 13,073 m.
--- Consumed: 54.00 kg. Remaining balance: 137.40 kg -> round(13073 * 137.40 / 191.40) = 9,385 m.
--- Previous bug stored 13,073 - 6,433 = 6,640 m.
+-- Verified production values (read-only):
+--   Mother roll RM-BC-SIL/GRN/26-27/213-L1-R2: 191.40 kg initial with 24,240 m.
+--   Consumed: 54.00 kg. Remaining balance: 137.40 kg.
+--   Correct length: round(24240 * 137.40 / 191.40) = 17,401 m (owner-approved).
+--   Previous bug stored: 6,640 m.
+--   Note: There is no sfg_goods row for this -BAL roll (raw-material balance rolls
+--   live only in public.inventory_rolls and orders.job_details -> 'inputRollsList').
 --
 -- Pasting this whole file runs ONLY the read-only PREVIEW below.
 -- Sections 2 (APPLY) and 3 (ROLLBACK) are commented out so nothing mutates
--- until you explicitly review the preview and run Section 2 after approval.
+-- until you deliberately review the preview and uncomment Section 2 after approval.
 
 -- ============================================================================
--- 1. PREVIEW (Read-only — safe to paste & run)
+-- 1. PREVIEW (Read-only — safe to paste & run; matches 1 roll + 1 R2 element)
 -- ============================================================================
 SELECT
   barcode_id,
   net_weight_kg,
   available_weight_kg,
   length_meters AS current_length_meters,
-  9385 AS target_length_meters,
+  17401 AS target_length_meters,
   order_id,
   status,
   inward_datetime
@@ -24,23 +28,17 @@ FROM public.inventory_rolls
 WHERE lower(btrim(barcode_id)) = 'rm-bc-sil/grn/26-27/213-l1-r2-bal';
 
 SELECT
-  id AS order_id,
-  job_name,
-  job_details -> 'inputRollsList' AS input_rolls_list
-FROM public.orders
-WHERE id = 'ORD-2026-228'
-   OR job_details::text ILIKE '%RM-BC-SIL/GRN/26-27/213-L1-R2%';
-
-SELECT
-  sfg_batch_code,
-  order_id,
-  CASE
-    WHEN notes ~ '^\s*\{' THEN (notes::jsonb -> 'runBalanceRolls')
-    ELSE NULL
-  END AS run_balance_rolls
-FROM public.sfg_goods
-WHERE order_id = 'ORD-2026-228'
-   OR notes ILIKE '%RM-BC-SIL/GRN/26-27/213-L1-R2-BAL%';
+  o.id AS order_id,
+  o.job_name,
+  elem.ordinality - 1 AS input_roll_index,
+  elem.value ->> 'barcodeId' AS mother_barcode_id,
+  (elem.value ->> 'balanceLengthMeters')::numeric AS current_balance_length_meters,
+  17401 AS target_balance_length_meters,
+  elem.value AS mother_element
+FROM public.orders AS o
+CROSS JOIN LATERAL jsonb_array_elements(COALESCE(o.job_details -> 'inputRollsList', '[]'::jsonb)) WITH ORDINALITY AS elem(value, ordinality)
+WHERE o.id = 'ORD-2026-228'
+  AND lower(btrim(coalesce(elem.value ->> 'barcodeId', elem.value ->> 'barcode', ''))) = 'rm-bc-sil/grn/26-27/213-l1-r2';
 
 -- ============================================================================
 -- 2. APPLY (Commented out — uncomment & run ONLY after owner approval)
@@ -48,7 +46,7 @@ WHERE order_id = 'ORD-2026-228'
 -- BEGIN;
 --
 -- UPDATE public.inventory_rolls
--- SET length_meters = 9385
+-- SET length_meters = 17401
 -- WHERE lower(btrim(barcode_id)) = 'rm-bc-sil/grn/26-27/213-l1-r2-bal'
 --   AND coalesce(length_meters, 0) = 6640;
 --
@@ -61,7 +59,7 @@ WHERE order_id = 'ORD-2026-228'
 --       CASE
 --         WHEN lower(btrim(coalesce(elem ->> 'barcodeId', elem ->> 'barcode', ''))) = 'rm-bc-sil/grn/26-27/213-l1-r2'
 --           AND coalesce((elem ->> 'balanceLengthMeters')::numeric, 0) = 6640
---         THEN jsonb_set(elem, '{balanceLengthMeters}', '9385'::jsonb, true)
+--         THEN jsonb_set(elem, '{balanceLengthMeters}', '17401'::jsonb, true)
 --         ELSE elem
 --       END
 --     )
@@ -72,40 +70,24 @@ WHERE order_id = 'ORD-2026-228'
 -- WHERE id = 'ORD-2026-228'
 --   AND job_details IS NOT NULL
 --   AND jsonb_typeof(job_details -> 'inputRollsList') = 'array'
---   AND (job_details -> 'inputRollsList')::text ILIKE '%RM-BC-SIL/GRN/26-27/213-L1-R2%';
---
--- UPDATE public.sfg_goods
--- SET notes = jsonb_set(
---   notes::jsonb,
---   '{runBalanceRolls}',
---   (
---     SELECT jsonb_agg(
---       CASE
---         WHEN lower(btrim(coalesce(elem ->> 'barcodeId', elem ->> 'id', ''))) = 'rm-bc-sil/grn/26-27/213-l1-r2-bal'
---           AND coalesce((elem ->> 'lengthMeters')::numeric, 0) = 6640
---         THEN jsonb_set(elem, '{lengthMeters}', '9385'::jsonb, true)
---         ELSE elem
---       END
---     )
---     FROM jsonb_array_elements(COALESCE(notes::jsonb -> 'runBalanceRolls', '[]'::jsonb)) AS elem
---   ),
---   true
--- )::text
--- WHERE (order_id = 'ORD-2026-228' OR notes ILIKE '%RM-BC-SIL/GRN/26-27/213-L1-R2-BAL%')
---   AND notes ~ '^\s*\{'
---   AND jsonb_typeof(notes::jsonb -> 'runBalanceRolls') = 'array';
+--   AND EXISTS (
+--     SELECT 1
+--     FROM jsonb_array_elements(job_details -> 'inputRollsList') AS target(elem)
+--     WHERE lower(btrim(coalesce(target.elem ->> 'barcodeId', target.elem ->> 'barcode', ''))) = 'rm-bc-sil/grn/26-27/213-l1-r2'
+--       AND coalesce((target.elem ->> 'balanceLengthMeters')::numeric, 0) = 6640
+--   );
 --
 -- COMMIT;
 
 -- ============================================================================
--- 3. ROLLBACK (Commented out — restores 6,640 m across all 3 tables if needed)
+-- 3. ROLLBACK (Commented out — restores 6,640 m if needed)
 -- ============================================================================
 -- BEGIN;
 --
 -- UPDATE public.inventory_rolls
 -- SET length_meters = 6640
 -- WHERE lower(btrim(barcode_id)) = 'rm-bc-sil/grn/26-27/213-l1-r2-bal'
---   AND length_meters = 9385;
+--   AND length_meters = 17401;
 --
 -- UPDATE public.orders
 -- SET job_details = jsonb_set(
@@ -115,7 +97,7 @@ WHERE order_id = 'ORD-2026-228'
 --     SELECT jsonb_agg(
 --       CASE
 --         WHEN lower(btrim(coalesce(elem ->> 'barcodeId', elem ->> 'barcode', ''))) = 'rm-bc-sil/grn/26-27/213-l1-r2'
---           AND coalesce((elem ->> 'balanceLengthMeters')::numeric, 0) = 9385
+--           AND coalesce((elem ->> 'balanceLengthMeters')::numeric, 0) = 17401
 --         THEN jsonb_set(elem, '{balanceLengthMeters}', '6640'::jsonb, true)
 --         ELSE elem
 --       END
@@ -126,27 +108,12 @@ WHERE order_id = 'ORD-2026-228'
 -- )
 -- WHERE id = 'ORD-2026-228'
 --   AND job_details IS NOT NULL
---   AND jsonb_typeof(job_details -> 'inputRollsList') = 'array';
---
--- UPDATE public.sfg_goods
--- SET notes = jsonb_set(
---   notes::jsonb,
---   '{runBalanceRolls}',
---   (
---     SELECT jsonb_agg(
---       CASE
---         WHEN lower(btrim(coalesce(elem ->> 'barcodeId', elem ->> 'id', ''))) = 'rm-bc-sil/grn/26-27/213-l1-r2-bal'
---           AND coalesce((elem ->> 'lengthMeters')::numeric, 0) = 9385
---         THEN jsonb_set(elem, '{lengthMeters}', '6640'::jsonb, true)
---         ELSE elem
---       END
---     )
---     FROM jsonb_array_elements(COALESCE(notes::jsonb -> 'runBalanceRolls', '[]'::jsonb)) AS elem
---   ),
---   true
--- )::text
--- WHERE (order_id = 'ORD-2026-228' OR notes ILIKE '%RM-BC-SIL/GRN/26-27/213-L1-R2-BAL%')
---   AND notes ~ '^\s*\{'
---   AND jsonb_typeof(notes::jsonb -> 'runBalanceRolls') = 'array';
+--   AND jsonb_typeof(job_details -> 'inputRollsList') = 'array'
+--   AND EXISTS (
+--     SELECT 1
+--     FROM jsonb_array_elements(job_details -> 'inputRollsList') AS target(elem)
+--     WHERE lower(btrim(coalesce(target.elem ->> 'barcodeId', target.elem ->> 'barcode', ''))) = 'rm-bc-sil/grn/26-27/213-l1-r2'
+--       AND coalesce((target.elem ->> 'balanceLengthMeters')::numeric, 0) = 17401
+--   );
 --
 -- COMMIT;
