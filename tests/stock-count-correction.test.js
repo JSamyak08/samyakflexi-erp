@@ -240,16 +240,19 @@ test('the corrections register keeps legacy rows and filters them', () => {
   const rows = [
     { id: '1', date: '2026-11-27T10:00:00.000Z', itemName: 'PET-334-12', itemCode: 'INVT-QA-SCC', barcode: 'RM-BC-1', action: 'updated', qtyKg: -4, systemQtyKg: 30, countedQtyKg: 26, reason: 'short', adjustedBy: 'QA Admin', category: 'Film Substrates', filmType: 'PET' },
     { id: '2', date: '2026-11-27T11:00:00.000Z', itemName: 'PET-334-12', itemCode: 'INVT-QA-SCC', barcode: 'RM-BC-NEW', action: 'added', qtyKg: 8, systemQtyKg: 0, countedQtyKg: 8, reason: 'found', adjustedBy: 'QA Plant Manager', category: 'Film Substrates' },
-    { id: '3', date: '2026-10-21T10:00:00.000Z', itemName: 'PET-24.5-12', itemId: 'INVT-0001', barcode: 'ADJ-OLD', type: 'Physical Audit (+)', qtyKg: 3, reason: 'QA deep count', adjustedBy: 'Old Store' }
+    { id: '3', date: '2026-10-21T10:00:00.000Z', itemName: 'PET-24.5-12', itemId: 'INVT-0001', barcode: 'ADJ-OLD', type: 'Physical Audit (+)', qtyKg: 3, reason: 'QA deep count', adjustedBy: 'Old Store' },
+    { id: 'BULK-RCPT-1', date: '2026-10-29T13:24:06.000Z', itemName: 'PET-910-12', itemId: 'INVT-0022', barcode: 'RM-BC-1', type: 'Opening Stock Receipt (Bulk Upload)', qtyKg: 365.2, reason: 'Opening stock receipt (bulk upload)', adjustedBy: 'Mohit Namdev' }
   ];
   assert.equal(classifyStockCorrection(rows[0]), 'updated');
   assert.equal(correctionActionLabel(rows[2]), 'Legacy adjustment');
+  const allShown = filterStockCorrections(rows, {});
+  assert.equal(allShown.some((row) => row.id === 'BULK-RCPT-1'), false);
   const filtered = filterStockCorrections(rows, { item: 'PET-334', direction: 'excess', action: 'added' });
   assert.deepEqual(filtered.map((row) => row.id), ['2']);
   const dated = filterStockCorrections(rows, { from: '2026-11-27', to: '2026-11-27' });
   assert.deepEqual(dated.map((row) => row.id), ['2', '1']);
-  assert.deepEqual(correctionTotals(rows), { shortKg: 4, excessKg: 11 });
-  assert.match(stockCorrectionsCsv(rows), /Legacy adjustment/);
+  assert.deepEqual(correctionTotals(allShown), { shortKg: 4, excessKg: 11 });
+  assert.match(stockCorrectionsCsv(allShown), /Legacy adjustment/);
   assert.equal(roleHasModule({}, 'Plant Manager', 'stock_count_corrections'), true);
   assert.equal(roleHasModule({}, 'Admin', 'stock_count_corrections'), true);
   assert.equal(roleHasModule({ 'Printing Operator': { inventory: true } }, 'Printing Operator', 'stock_count_corrections'), false);
