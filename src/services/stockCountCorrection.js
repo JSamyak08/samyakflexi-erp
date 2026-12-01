@@ -487,6 +487,7 @@ export function filterStockCorrections(rows, filters = {}) {
   const userQuery = String(filters.user || '').trim().toLowerCase();
   const barcodeQuery = String(filters.barcode || '').trim().toLowerCase();
   return (rows || []).filter((row) => {
+    if (String(row?.type || '') === 'Opening Stock Receipt (Bulk Upload)') return false;
     const when = new Date(row?.date || row?.created_at || 0);
     if (from && (!Number.isFinite(when.getTime()) || when < from)) return false;
     if (to && (!Number.isFinite(when.getTime()) || when > to)) return false;
