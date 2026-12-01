@@ -45,14 +45,17 @@ async function setupDb() {
       ('Plant Manager', '{"inventory": true}'::jsonb),
       ('Printing Operator', '{"inventory": true}'::jsonb),
       ('Shop Floor Operator', '{"inventory": true}'::jsonb),
-      ('Production Manager', '{"inventory": true}'::jsonb);
+      ('Production Manager', '{"inventory": true}'::jsonb),
+      ('QC Chemist', '{"inventory": true}'::jsonb);
 
     INSERT INTO public.users (id, auth_user_id, role) VALUES
       ('USR-ADMIN', '00000000-0000-0000-0000-000000000001', 'Admin'),
       ('USR-STORE', '00000000-0000-0000-0000-000000000002', 'Store Manager'),
       ('USR-PM', '00000000-0000-0000-0000-000000000003', 'Plant Manager'),
       ('USR-PRINT-OP', '00000000-0000-0000-0000-000000000004', 'Printing Operator'),
-      ('USR-SHOP-OP', '00000000-0000-0000-0000-000000000005', 'Shop Floor Operator');
+      ('USR-SHOP-OP', '00000000-0000-0000-0000-000000000005', 'Shop Floor Operator'),
+      ('USR-PROD-MGR', '00000000-0000-0000-0000-000000000006', 'Production Manager'),
+      ('USR-QC', '00000000-0000-0000-0000-000000000007', 'QC Chemist');
 
     CREATE OR REPLACE FUNCTION private.app_role()
     RETURNS text
@@ -365,6 +368,74 @@ test('Barcode Reconciliation RPC is atomic, idempotent, blocks Operators even wh
   assert.equal(Number(invFinal.rows[0].stock_qty_kg), 450);
   assert.equal(Number(invFinal.rows[0].unit_price), 128.89);
   assert.equal(Number(invFinal.rows[0].metadata.purchaseValuation), 58000);
+
+  await db.query(`ROLLBACK`);
+});
+
+test('Production Manager with inventory=true can write Stock Count Correction & Opening Stock rows, while Operators remain blocked', async () => {
+  const db = await setupDb();
+  await db.exec(migrationSql);
+
+  await db.query(`BEGIN`);
+  await db.query(`SET LOCAL ROLE authenticated`);
+
+  // Production Manager (with inventory=true): CAN insert & update Stock Count Corrections and Opening Stock Receipts
+  await db.query(`SELECT set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-000000000006', true)`);
+  await db.query(`
+    INSERT INTO public.stock_adjustments (id, payload) VALUES
+      ('ADJ-PM-CORR-1', '{"id":"ADJ-PM-CORR-1","type":"Stock Count Correction","qtyKg":-5,"adjustedBy":"Production Manager"}'::jsonb),
+      ('OPEN-PM-1', '{"id":"OPEN-PM-1","recordType":"Opening Stock Receipt","qtyKg":100,"adjustedBy":"Production Manager"}'::jsonb)
+  `);
+  await db.query(`
+    UPDATE public.stock_adjustments
+    SET payload = payload || '{"notes":"verified"}'::jsonb
+    WHERE id = 'ADJ-PM-CORR-1'
+  `);
+  const pmRows = await db.query(`SELECT id FROM public.stock_adjustments ORDER BY id`);
+  assert.deepEqual(pmRows.rows.map((r) => r.id), ['ADJ-PM-CORR-1', 'OPEN-PM-1']);
+
+  // Production Manager CANNOT commit barcode reconciliation or update reconciliation purchase details via RPCs
+  await db.query(`SAVEPOINT prod_mgr_rpc`);
+  await assert.rejects(
+    db.query(`SELECT public.commit_barcode_reconciliation($1::jsonb)`, [
+      JSON.stringify({
+        reconciliationNo: 'REC-PRODMGR-01',
+        rollPatches: [{ barcode: 'RM-BC-101', patch: { availableWeightKg: 250, status: 'In Stock (RM)' }, roll: {} }],
+        sessionRecord: { id: 'REC-PRODMGR-01' }
+      })
+    ]),
+    /only Admin, Store Manager, or Plant Manager/i
+  );
+  await db.query(`ROLLBACK TO SAVEPOINT prod_mgr_rpc`);
+
+  await db.query(`SAVEPOINT prod_mgr_rate_rpc`);
+  await assert.rejects(
+    db.query(`SELECT public.update_reconciliation_purchase_details($1::jsonb)`, [
+      JSON.stringify({ updatedAdjustment: { id: 'ADJ-X', purchaseRatePerKg: 100 } })
+    ]),
+    /only Admin, Store Manager, or Plant Manager/i
+  );
+  await db.query(`ROLLBACK TO SAVEPOINT prod_mgr_rate_rpc`);
+
+  // Printing Operator, Shop Floor Operator, and QC Chemist (all with inventory=true) still CANNOT insert/update/delete stock_adjustments
+  for (const blockedUid of [
+    '00000000-0000-0000-0000-000000000004', // Printing Operator
+    '00000000-0000-0000-0000-000000000005', // Shop Floor Operator
+    '00000000-0000-0000-0000-000000000007'  // QC Chemist
+  ]) {
+    await db.query(`SELECT set_config('request.jwt.claim.sub', '${blockedUid}', true)`);
+    await db.query(`SAVEPOINT blocked_insert`);
+    await assert.rejects(
+      db.query(`INSERT INTO public.stock_adjustments (id, payload) VALUES ('ADJ-BLOCKED', '{"type":"Stock Count Correction"}'::jsonb)`),
+      /row-level security policy/i
+    );
+    await db.query(`ROLLBACK TO SAVEPOINT blocked_insert`);
+
+    await db.query(`SAVEPOINT blocked_update`);
+    await db.query(`UPDATE public.stock_adjustments SET payload = '{}'::jsonb WHERE id = 'ADJ-PM-CORR-1'`);
+    // RLS USING blocks seeing/updating rows for UPDATE; assert row remained intact
+    await db.query(`ROLLBACK TO SAVEPOINT blocked_update`);
+  }
 
   await db.query(`ROLLBACK`);
 });

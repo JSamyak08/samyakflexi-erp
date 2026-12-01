@@ -10,8 +10,11 @@
 
 CREATE SCHEMA IF NOT EXISTS private;
 
--- Tighten public.stock_adjustments RLS so Operators with inventory=true cannot
--- insert/update/delete stock_adjustments directly. SELECT stays governed by inventory module access.
+-- Tighten public.stock_adjustments write RLS so Operators with inventory=true cannot
+-- insert/update/delete stock_adjustments directly, while keeping Stock Count Corrections
+-- and Opening Stock Receipt bulk imports working for Admin, Plant Manager, Production Manager,
+-- and Store Manager. SELECT stays governed by inventory module access.
+-- NOTE: Reconciliation RPCs remain strictly limited to Admin / Store Manager / Plant Manager.
 DO $$
 BEGIN
   IF to_regclass('public.stock_adjustments') IS NOT NULL
@@ -35,20 +38,20 @@ BEGIN
       ON public.stock_adjustments
       FOR INSERT
       TO authenticated
-      WITH CHECK (private.has_role(ARRAY['Admin', 'Store Manager', 'Plant Manager']));
+      WITH CHECK (private.has_role(ARRAY['Admin', 'Plant Manager', 'Production Manager', 'Store Manager']));
 
     CREATE POLICY stock_adjustments_update_managers
       ON public.stock_adjustments
       FOR UPDATE
       TO authenticated
-      USING (private.has_role(ARRAY['Admin', 'Store Manager', 'Plant Manager']))
-      WITH CHECK (private.has_role(ARRAY['Admin', 'Store Manager', 'Plant Manager']));
+      USING (private.has_role(ARRAY['Admin', 'Plant Manager', 'Production Manager', 'Store Manager']))
+      WITH CHECK (private.has_role(ARRAY['Admin', 'Plant Manager', 'Production Manager', 'Store Manager']));
 
     CREATE POLICY stock_adjustments_delete_managers
       ON public.stock_adjustments
       FOR DELETE
       TO authenticated
-      USING (private.has_role(ARRAY['Admin', 'Store Manager', 'Plant Manager']));
+      USING (private.has_role(ARRAY['Admin', 'Plant Manager', 'Production Manager', 'Store Manager']));
   END IF;
 END $$;
 

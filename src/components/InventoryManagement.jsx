@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { anyAssignedRole, assignedRolesOf } from '../assignedRoles';
+import { roleHasModule } from '../bootAccess';
 import { canDecideGrnQc } from '../approvalAccess';
 import { formatPlantDate, formatPlantDateTime } from '../utils/dbDates';
 import { loggedInActorLabel, printablePersonName } from '../utils/recordedPerson';
@@ -1042,6 +1043,10 @@ export default function InventoryManagement({
 
   const handleAddLedgerAdjustment = async (e, targetItem) => {
     if (e) e.preventDefault();
+    if (!canWriteStockAdjustments) {
+      setAdjError('Only Admin, Plant Manager, Production Manager, or Store Manager can record stock count corrections.');
+      return;
+    }
     const item = targetItem || selectedItemForPurchaseHistory;
     if (!item || adjSaving) return;
 
@@ -1747,6 +1752,10 @@ export default function InventoryManagement({
   const isAdmin = !currentUser || anyAssignedRole(currentUser, (_role, lower) => lower === 'admin' || lower === 'superadmin');
   const canCommitReconciliation = useMemo(
     () => (currentUser ? canRoleCommitReconciliation(actorRoles) : false),
+    [currentUser, actorRoles]
+  );
+  const canWriteStockAdjustments = useMemo(
+    () => (currentUser ? roleHasModule({}, actorRoles, 'stock_count_corrections') : false),
     [currentUser, actorRoles]
   );
   const showInkCost = canSeeInkCosting(currentUser);
@@ -5035,6 +5044,10 @@ export default function InventoryManagement({
   };
 
   const handleConfirmBulkImport = async () => {
+    if (!canWriteStockAdjustments) {
+      alert('Only Admin, Plant Manager, Production Manager, or Store Manager can bulk upload stock.');
+      return;
+    }
     if (!bulkPlan || bulkPlan.importableCount === 0 || bulkImporting) {
       alert('There are no valid rows to import.');
       return;
@@ -6251,20 +6264,22 @@ export default function InventoryManagement({
                 <Download size={15} /> Export Live Stock CSV
               </button>
 
-              <button 
-                type="button"
-                className="btn-secondary" 
-                style={{ fontSize: '0.8rem', padding: '6px 12px' }}
-                data-testid="bulk-upload-open"
-                onClick={() => {
-                  setIsBulkModalOpen(true);
-                  setBulkPlan(null);
-                  setBulkFileName('');
-                  setBulkErrorMsg('');
-                }}
-              >
-                <Upload size={15} /> Bulk Upload Stock CSV
-              </button>
+              {canWriteStockAdjustments && (
+                <button 
+                  type="button"
+                  className="btn-secondary" 
+                  style={{ fontSize: '0.8rem', padding: '6px 12px' }}
+                  data-testid="bulk-upload-open"
+                  onClick={() => {
+                    setIsBulkModalOpen(true);
+                    setBulkPlan(null);
+                    setBulkFileName('');
+                    setBulkErrorMsg('');
+                  }}
+                >
+                  <Upload size={15} /> Bulk Upload Stock CSV
+                </button>
+              )}
 
               <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginLeft: '12px', display: 'flex', alignItems: 'center', gap: '12px' }}>
                 <span>Total Items: <b>{filteredInventory.length} Listed</b></span>
@@ -11576,7 +11591,7 @@ export default function InventoryManagement({
                   </p>
                 </div>
                 <div className="rm-stock-ledger-actions" style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  {ledgerPanel === 'ledger' && (
+                  {ledgerPanel === 'ledger' && canWriteStockAdjustments && (
                     <button
                       type="button"
                       className="btn-primary"

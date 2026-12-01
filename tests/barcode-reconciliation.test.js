@@ -17,6 +17,7 @@ import {
   parseBarcodeReconciliationCsv
 } from '../src/utils/physicalReconciliation.js';
 import { filterStockCorrections, reconciliationLedgerFields } from '../src/services/stockCountCorrection.js';
+import { roleHasModule } from '../src/bootAccess.js';
 
 const sampleInventory = [
   {
@@ -523,4 +524,13 @@ test('Rounding preserves exact total valuation (e.g. 450 kg with 58,000 valuatio
   });
   assert.equal(deferredUpdate.updatedItem.unitPrice, 128.89);
   assert.equal(deferredUpdate.updatedItem.purchaseValuation, 58000);
+});
+
+test('Stock Count Correction & Bulk Upload UI gate matches stock_adjustments write RLS', () => {
+  for (const allowed of ['Admin', 'Plant Manager', 'Production Manager', 'Store Manager']) {
+    assert.equal(roleHasModule({}, [allowed], 'stock_count_corrections'), true, `${allowed} should be allowed`);
+  }
+  for (const blocked of ['Printing Operator', 'Shop Floor Operator', 'QC Chemist', 'Sales Manager']) {
+    assert.equal(roleHasModule({}, [blocked], 'stock_count_corrections'), false, `${blocked} must be blocked`);
+  }
 });
