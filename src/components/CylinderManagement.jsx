@@ -52,6 +52,7 @@ import { allocateCylinderSkusFromServer, allocateJobMasterIdsFromServer, release
 import { reportBackgroundFailure } from '../utils/backgroundFailure';
 import { cylinderIdentityKey, displayArtworkUrl } from '../utils/cylinderArtwork';
 import { findMatchingJobMaster } from '../utils/cylinderJobCardDraft';
+import { canonicalJobPrinting } from '../utils/wastageAllowances';
 import ArtworkModal from './ArtworkModal';
 import TablePagination, { usePagination } from './TablePagination';
 
@@ -208,6 +209,7 @@ export default function CylinderManagement({
       engravuresName: linkingCylinder.engravuresName || '',
       costBorneBy: linkingCylinder.costBorneBy || 'Client (100%)',
       utilisationLimit: linkingCylinder.utilisationLimit || 10000,
+      printing: canonicalJobPrinting(linkingCylinder.printing) || 'Reverse',
       creationDate: new Date().toISOString().split('T')[0]
     };
 
@@ -268,6 +270,7 @@ export default function CylinderManagement({
   const [utilisationLimit, setUtilisationLimit] = useState(10000);
   const [status, setStatus] = useState('Active In-Use');
   const [assignedPress, setAssignedPress] = useState('');
+  const [printing, setPrinting] = useState('');
   const [artworkUrl, setArtworkUrl] = useState('');
   const [isUploading, setIsUploading] = useState(false);
   const [autoCalculateCost, setAutoCalculateCost] = useState(true);
@@ -454,6 +457,7 @@ export default function CylinderManagement({
     setUtilisationLimit(10000);
     setStatus('Active In-Use');
     setAssignedPress(printingPresses[0] || '');
+    setPrinting('');
     setArtworkUrl('');
     setLayers([
       { id: 1, filmType: 'PET', micron: 12 },
@@ -533,6 +537,7 @@ export default function CylinderManagement({
     setUtilisationLimit(cyl.utilisationLimit || matchedJM?.utilisationLimit || 10000);
     setStatus(cyl.status || 'Active In-Use');
     setAssignedPress(cyl.assignedPress || printingPresses[0] || '');
+    setPrinting(canonicalJobPrinting(cyl.printing || matchedJM?.printing));
     const ownArtwork = displayArtworkUrl(cyl, cylinders);
     const linkedId = cyl.jobMasterId || cyl.job_master_id;
     const linkedArtwork = (linkedId && matchedJM && String(matchedJM.id) === String(linkedId))
@@ -684,6 +689,12 @@ export default function CylinderManagement({
       return;
     }
 
+    const normalizedPrinting = canonicalJobPrinting(printing);
+    if (!editingCylinder && createJobMaster && !normalizedPrinting) {
+      alert("Printing (Reverse or Surface) is required when auto-creating a Job Master!");
+      return;
+    }
+
     const skuToSave = editingCylinder ? editingCylinder.sku : sku.trim();
 
     if (editingCylinder && editingCylinder.isLocked && !isAdminOrPlantManager) {
@@ -744,6 +755,7 @@ export default function CylinderManagement({
       slittingMark: slittingMark || 'Yes',
       trackerLine: trackerLine || 'Yes',
       specialInstructions: specialInstructions || '',
+      ...(normalizedPrinting ? { printing: normalizedPrinting } : {}),
       isLocked: editingCylinder ? Boolean(editingCylinder.isLocked) : false,
       lockedBy: editingCylinder ? (editingCylinder.lockedBy || '') : '',
       lockedAt: editingCylinder ? (editingCylinder.lockedAt || '') : '',
@@ -797,6 +809,7 @@ export default function CylinderManagement({
           slittingMark: slittingMark || 'Yes',
           trackerLine: trackerLine || 'Yes',
           specialInstructions: specialInstructions || '',
+          printing: normalizedPrinting,
         creationDate: new Date().toISOString().split('T')[0]
       };
       try {
@@ -1076,6 +1089,7 @@ export default function CylinderManagement({
           engravuresName: job.engravuresName,
           costBorneBy: job.costBorneBy,
           utilisationLimit: job.utilisationLimit,
+          printing: canonicalJobPrinting(job.printing) || 'Reverse',
           artworkUrl: null,
           creationDate: new Date().toISOString().split('T')[0]
       }));
@@ -1828,6 +1842,23 @@ export default function CylinderManagement({
                   <div className="form-group">
                     <label style={{ fontWeight: '700' }}>Cylinder Circumference (mm) *</label>
                     <input type="number" className="form-control" required value={circumferenceMm} onChange={e => setCircumferenceMm(e.target.value)} placeholder="e.g. 400" />
+                  </div>
+
+                  <div className="form-group">
+                    <label style={{ fontWeight: '700' }}>
+                      Printing (Reverse / Surface){(!editingCylinder && createJobMaster) ? ' *' : ''}
+                    </label>
+                    <SearchableSelect
+                      className="form-control"
+                      data-testid="cylinder-printing"
+                      required={!editingCylinder && createJobMaster}
+                      value={printing}
+                      onChange={e => setPrinting(e.target.value)}
+                    >
+                      <option value="">-- Select Reverse or Surface --</option>
+                      <option value="Reverse">Reverse</option>
+                      <option value="Surface">Surface</option>
+                    </SearchableSelect>
                   </div>
                 </div>
               </div>

@@ -329,6 +329,7 @@ export const MODULES = [
       { section: 'email', segs: ['email'], legacy: { tab: 'email_config' } },
       { section: 'email-templates', segs: ['email-templates'], legacy: { tab: 'email_templates' } },
       { section: 'dispatch-gain-loss', segs: ['dispatch-gain-loss'], legacy: { tab: 'dispatch_gain_loss' } },
+      { section: 'wastage-allowances', segs: ['wastage-allowances'], legacy: { tab: 'wastage_allowances' } },
     ],
   },
   {

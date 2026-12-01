@@ -33,6 +33,12 @@ import {
   STOCK_RESERVATION_SETTING,
   normalizeStockReservationEnabled,
 } from './utils/stockReservation';
+import {
+  DEFAULT_WASTAGE_ALLOWANCES,
+  WASTAGE_ALLOWANCES_SETTING,
+  canEditWastageAllowances,
+  normalizeWastageAllowances,
+} from './utils/wastageAllowances';
 import { loggedInActorLabel } from './utils/recordedPerson';
 import { calculateGSTBreakdown } from './utils/pdfHelpers';
 import { syncChallansForShipment, tareEditSummary } from './utils/deliveryChallanGuard';
@@ -591,6 +597,7 @@ export default function App() {
   const [printingLeadDays, setPrintingLeadDays] = useState(DEFAULT_PRINTING_LEAD_DAYS);
   const [extraPrintPercent, setExtraPrintPercent] = useState(DEFAULT_EXTRA_PRINT_PERCENT);
   const [stockReservationEnabled, setStockReservationEnabled] = useState(DEFAULT_STOCK_RESERVATION_ENABLED);
+  const [wastageAllowances, setWastageAllowances] = useState(DEFAULT_WASTAGE_ALLOWANCES);
   const [metersVarianceTolerancePct, setMetersVarianceTolerancePct] = useState(8);
   const [deadlineSummary, setDeadlineSummary] = useState(null);
   const [deadlineDigestReady, setDeadlineDigestReady] = useState(false);
@@ -1862,6 +1869,9 @@ export default function App() {
           setPrintingLeadDays(normalizePrintingLeadDays(allSettings[PRINTING_LEAD_DAYS_SETTING]));
           setExtraPrintPercent(normalizeExtraPrintPercent(allSettings[EXTRA_PRINT_PERCENT_SETTING]));
           setStockReservationEnabled(normalizeStockReservationEnabled(allSettings[STOCK_RESERVATION_SETTING]));
+          if (allSettings[WASTAGE_ALLOWANCES_SETTING] !== undefined) {
+            setWastageAllowances(normalizeWastageAllowances(allSettings[WASTAGE_ALLOWANCES_SETTING]));
+          }
           const tol = Number(allSettings.meters_variance_tolerance_pct);
           if (Number.isFinite(tol) && tol > 0) setMetersVarianceTolerancePct(tol);
         }
@@ -2091,6 +2101,9 @@ export default function App() {
               }
               if (settings[STOCK_RESERVATION_SETTING] !== undefined) {
                 setStockReservationEnabled(normalizeStockReservationEnabled(settings[STOCK_RESERVATION_SETTING]));
+              }
+              if (settings[WASTAGE_ALLOWANCES_SETTING] !== undefined) {
+                setWastageAllowances(normalizeWastageAllowances(settings[WASTAGE_ALLOWANCES_SETTING]));
               }
             }
           }
@@ -3104,6 +3117,17 @@ export default function App() {
     await saveSystemSetting(STOCK_RESERVATION_SETTING, next);
     setStockReservationEnabled(next);
     await logAudit('UPDATE', 'Settings', `Stock reservation for orders is ${next ? 'on' : 'off'}.`, STOCK_RESERVATION_SETTING);
+    return next;
+  };
+
+  const handleSaveWastageAllowances = async (value) => {
+    if (!canEditWastageAllowances(currentUser)) {
+      throw new Error('Only an Admin can edit wastage allowances.');
+    }
+    const next = normalizeWastageAllowances(value);
+    await saveSystemSetting(WASTAGE_ALLOWANCES_SETTING, next);
+    setWastageAllowances(next);
+    await logAudit('UPDATE', 'Settings', 'Updated wastage allowances.', WASTAGE_ALLOWANCES_SETTING);
     return next;
   };
 
@@ -7145,6 +7169,8 @@ export default function App() {
             onSaveExtraPrintPercent={handleSaveExtraPrintPercent}
             stockReservationEnabled={stockReservationEnabled}
             onSaveStockReservation={handleSaveStockReservation}
+            wastageAllowances={wastageAllowances}
+            onSaveWastageAllowances={handleSaveWastageAllowances}
           />
         )}
 

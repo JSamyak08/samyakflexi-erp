@@ -555,6 +555,12 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
   const saveJobCardSpecs = async (customData = formData, customNotification = null) => {
     const reserved = { sku: '' };
     try {
+      const printingRaw = String(customData?.printing || '').trim();
+      const printingLower = printingRaw.toLowerCase();
+      if (!printingRaw || (!printingLower.includes('reverse') && !printingLower.includes('surface'))) {
+        alert('Printing Type (Reverse or Surface) is required.');
+        return false;
+      }
       const derivedStruct = (layers && layers.length > 0)
         ? layers.map(l => `${l.filmType} ${l.micron}µ`).join(' / ')
         : (customData.jobStructure || '—');

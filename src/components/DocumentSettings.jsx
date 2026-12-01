@@ -108,6 +108,11 @@ import {
   STOCK_RESERVATION_SETTING,
   normalizeStockReservationEnabled,
 } from '../utils/stockReservation';
+import WastageAllowancesSettings from './WastageAllowancesSettings';
+import {
+  DEFAULT_WASTAGE_ALLOWANCES,
+  canSeeWastageAllowances,
+} from '../utils/wastageAllowances';
 
 export default function DocumentSettings({
   machines = [],
@@ -122,6 +127,8 @@ export default function DocumentSettings({
   onSaveExtraPrintPercent,
   stockReservationEnabled = DEFAULT_STOCK_RESERVATION_ENABLED,
   onSaveStockReservation,
+  wastageAllowances = DEFAULT_WASTAGE_ALLOWANCES,
+  onSaveWastageAllowances,
 }) {
   // Navigation Sub-tab State
   const [activeTab, setActiveTab] = useState(urlParams?.tab || 'general');
@@ -926,6 +933,17 @@ export default function DocumentSettings({
                   onClick={() => chooseSettingsTab('dispatch_gain_loss')}
                 >
                   Dispatch gain/loss
+                </button>
+              )}
+              {canSeeWastageAllowances(currentUser) && (
+                <button
+                  type="button"
+                  data-testid="tab-wastage-allowances"
+                  className={`tab-button ${activeTab === 'wastage_allowances' ? 'active' : ''}`}
+                  style={{ padding: '6px 14px', fontSize: '0.82rem', fontWeight: '700', borderRadius: '6px', cursor: 'pointer', border: 'none', background: activeTab === 'wastage_allowances' ? '#ffffff' : 'transparent', color: activeTab === 'wastage_allowances' ? '#0f172a' : '#64748b', boxShadow: activeTab === 'wastage_allowances' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none' }}
+                  onClick={() => chooseSettingsTab('wastage_allowances')}
+                >
+                  Wastage allowances
                 </button>
               )}
               <button
@@ -1898,6 +1916,14 @@ export default function DocumentSettings({
               Only an Admin can change the dispatch packing gain/loss alert.
             </div>
           )
+      )}
+
+      {activeTab === 'wastage_allowances' && (
+        <WastageAllowancesSettings
+          currentUser={currentUser}
+          allowances={wastageAllowances}
+          onSave={onSaveWastageAllowances}
+        />
       )}
 
       {activeTab === 'inventory_ageing' && (

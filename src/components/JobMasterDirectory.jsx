@@ -53,6 +53,7 @@ import { showSuccessScreen, showErrorScreen } from '../context/SuccessModalConte
 import { openArtworkViewer } from '../services/supabaseStorageService';
 import { pushSlugState } from '../utils/slugRouter';
 import { formatInrAmount, parseInrAmount } from '../utils/cylinderCost';
+import { canonicalJobPrinting } from '../utils/wastageAllowances';
 
 /**
  * Helper: Auto-detect CSV Header Mapping for Job Masters Bulk Upload
@@ -69,6 +70,7 @@ function autoMapHeadersForJobMaster(headers = []) {
     else if (clean.includes('facelength') || clean.includes('shellsize') || clean.includes('length')) mapping[h] = 'faceLengthMm';
     else if (clean.includes('repeat') || clean.includes('circumference') || clean.includes('dia')) mapping[h] = 'repeatLengthMm';
     else if (clean.includes('structure') || clean.includes('laminate') || clean.includes('film')) mapping[h] = 'structure';
+    else if (clean === 'printing' || clean.includes('printingtype') || clean.includes('printingmode')) mapping[h] = 'printing';
     else if (clean.includes('cost') || clean.includes('rate') || clean.includes('price')) mapping[h] = 'cylinderCost';
     else if (clean.includes('engrav') || clean.includes('vendor') || clean.includes('maker')) mapping[h] = 'engravuresName';
   });
@@ -298,6 +300,7 @@ export default function JobMasterDirectory({
   const [pouchOpenWidth, setPouchOpenWidth] = useState('');
   const [pouchHeight, setPouchHeight] = useState('');
   const [materialForm, setMaterialForm] = useState('Reel Form');
+  const [printing, setPrinting] = useState('');
 
   // Unified Unique Clients Options (from clients prop + cached clients + orders + jobMasters)
   const allClientOptions = useMemo(() => {
@@ -420,6 +423,7 @@ export default function JobMasterDirectory({
       const faceLengthMm = parseInt(getVal('faceLengthMm')) || 1050;
       const repeatLengthMm = parseInt(getVal('repeatLengthMm')) || 400;
       const structure = getVal('structure') || 'PET 12µ / METPET 12µ / Natural GP LD 35µ';
+      const printingVal = canonicalJobPrinting(getVal('printing')) || 'Reverse';
       const cylinderCost = getVal('cylinderCost') || '₹ 0';
       const engravuresName = getVal('engravuresName') || '';
 
@@ -439,6 +443,7 @@ export default function JobMasterDirectory({
         pouchOpenWidth: printWidthMm,
         pouchHeight: 150,
         structure,
+        printing: printingVal,
         cylinderSku: skuCode,
         cylinderCost,
         costBorneBy: 'Client (100%)',
@@ -942,6 +947,7 @@ export default function JobMasterDirectory({
     setPouchOpenWidth('');
     setPouchHeight('');
     setMaterialForm('Reel Form');
+    setPrinting('');
     setColorsCount(6);
     setStationWiseInks([]);
     setCylinderCost('35000');
@@ -1014,6 +1020,7 @@ export default function JobMasterDirectory({
     setPouchHeight(job.pouchHeight ? String(job.pouchHeight) : '');
     const derivedForm = job.materialForm || (Array.isArray(job.processRouting) && job.processRouting.some(s => (s.operation || '').toLowerCase().includes('pouch')) ? 'Pouching Form' : 'Reel Form');
     setMaterialForm(derivedForm);
+    setPrinting(canonicalJobPrinting(job.printing));
     setColorsCount(job.colorsCount || 6);
     const matchedCyl = (cylinders || []).find(c => c.id === job.cylinderId || c.sku === job.cylinderSku || c.sku === job.skuCode);
     const existingStations = (job.stationWiseInks && job.stationWiseInks.length > 0)
@@ -1080,6 +1087,12 @@ export default function JobMasterDirectory({
       return;
     }
 
+    const normalizedPrinting = canonicalJobPrinting(printing);
+    if (!normalizedPrinting) {
+      alert("Printing (Reverse or Surface) is required in Job Master!");
+      return;
+    }
+
     if (!layers || layers.length === 0 || layers.some(l => !l.filmType || !l.micron || parseFloat(l.micron) <= 0)) {
       alert("Substrate Structure / Layers (Film Type & Micron Gauge) is a mandatory entry in Job Master! Please specify valid film type and micron for all layers.");
       return;
@@ -1119,6 +1132,8 @@ export default function JobMasterDirectory({
         materialForm: materialForm || (sanitizedRouting.some(s => (s.operation || '').toLowerCase().includes('pouch')) ? 'Pouching Form' : 'Reel Form'),
         orderType: materialForm === 'Pouching Form' ? 'Pouching' : 'Reel',
         materialFormat: materialForm === 'Pouching Form' ? 'Pouching' : 'Reel',
+        printing: normalizedPrinting,
+        printingProcess: normalizedPrinting === 'Surface' ? 'Rotogravure Surface' : 'Rotogravure Reverse',
         layers,
         inkGsm: parseGsmValue(inkGsm),
         adhesiveGsm: parseGsmValue(adhesiveGsm),
@@ -1155,6 +1170,7 @@ export default function JobMasterDirectory({
               pouchOpenWidth: updatedJobMaster.pouchOpenWidth,
               pouchHeight: updatedJobMaster.pouchHeight,
               specialInstructions: updatedJobMaster.specialInstructions,
+              printing: updatedJobMaster.printing,
               stationWiseInks,
               cylinderColors: stationWiseInks.map(s => s.shadeName).filter(Boolean),
               colorsCount: stationWiseInks.length > 0 ? stationWiseInks.length : (parseInt(colorsCount) || 6)
@@ -1216,6 +1232,8 @@ export default function JobMasterDirectory({
       materialForm: materialForm || (sanitizedRouting.some(s => (s.operation || '').toLowerCase().includes('pouch')) ? 'Pouching Form' : 'Reel Form'),
       orderType: materialForm === 'Pouching Form' ? 'Pouching' : 'Reel',
       materialFormat: materialForm === 'Pouching Form' ? 'Pouching' : 'Reel',
+      printing: normalizedPrinting,
+      printingProcess: normalizedPrinting === 'Surface' ? 'Rotogravure Surface' : 'Rotogravure Reverse',
       layers,
       inkGsm: parseGsmValue(inkGsm),
       adhesiveGsm: parseGsmValue(adhesiveGsm),
@@ -1269,7 +1287,8 @@ export default function JobMasterDirectory({
           arcMark: arcMark || 'Yes',
           slittingMark: slittingMark || 'Yes',
           trackerLine: trackerLine || 'Yes',
-          specialInstructions: specialInstructions || ''
+          specialInstructions: specialInstructions || '',
+          printing: normalizedPrinting
         });
       } catch (err) {
         alert(err?.name === 'PartialSaveError' ? err.message : `The job master was saved, but the linked cylinder was not: ${err.message || err}`);
@@ -1640,6 +1659,25 @@ export default function JobMasterDirectory({
                   >
                     <option value="Reel Form">📦 Reel Form (Roll Supply)</option>
                     <option value="Pouching Form">🛍️ Pouching Form (Pouch Line)</option>
+                  </SearchableSelect>
+                </div>
+
+                <div className="form-group">
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                    <span style={{ fontWeight: '700' }}>Printing (Reverse / Surface) *</span>
+                    <span style={{ fontSize: '0.72rem', color: '#64748b', fontWeight: 'normal' }}>Required for wastage allowances &amp; routing</span>
+                  </label>
+                  <SearchableSelect
+                    className="form-control"
+                    data-testid="job-master-printing"
+                    required
+                    value={printing}
+                    onChange={e => setPrinting(e.target.value)}
+                    style={{ fontWeight: '700' }}
+                  >
+                    <option value="">-- Select Reverse or Surface --</option>
+                    <option value="Reverse">Reverse</option>
+                    <option value="Surface">Surface</option>
                   </SearchableSelect>
                 </div>
 
@@ -2436,6 +2474,12 @@ export default function JobMasterDirectory({
                 <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '6px', border: '1px solid var(--border-color)' }}>
                   <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>Repeat Length (Circumference)</div>
                   <strong style={{ fontSize: '1rem', color: 'var(--text-primary)' }}>{selectedJob.repeatLengthMm} mm</strong>
+                </div>
+                <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '6px', border: '1px solid var(--border-color)' }}>
+                  <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>Printing Type</div>
+                  <strong data-testid="job-master-detail-printing" style={{ fontSize: '1rem', color: canonicalJobPrinting(selectedJob.printing) ? 'var(--text-primary)' : '#dc2626' }}>
+                    {canonicalJobPrinting(selectedJob.printing) || selectedJob.printing || 'Not set (Edit Specs)'}
+                  </strong>
                 </div>
                 {selectedJob.pouchOpenWidth > 0 && (
                   <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '6px', border: '1px solid var(--border-color)' }}>

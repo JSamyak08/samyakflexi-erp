@@ -26,6 +26,7 @@ import {
   storedMeasure,
   stripMissingOptionalColumns
 } from '../utils/productionRecordPersistence';
+import { canonicalJobPrinting, resolveJobMasterPrinting } from '../utils/wastageAllowances';
 export { uploadArtworkFile, uploadDocumentFile, openArtworkViewer, fileToDataUrl };
 
 /**
@@ -3132,7 +3133,7 @@ export async function fetchJobMasters() {
         approvedHeadName: j.approved_head_name || pm.approvedHeadName || '',
         approvedHeadDate: j.approved_head_date || pm.approvedHeadDate || '',
         variant: j.variant || pm.variant || 'Standard',
-        printing: j.printing_process || j.printing || pm.printing || 'Reverse',
+        printing: resolveJobMasterPrinting(j, pm),
         invoiceTo: j.invoice_to || pm.invoiceTo || 'Samyak International Ltd',
         shellSize: j.shell_size || pm.shellSize || '',
         petSize: j.pet_size || pm.petSize || '',
@@ -3187,6 +3188,16 @@ export async function saveJobMasterToSupabase(jobMaster, options = {}) {
   const inkGsmVal = parseGsm(jobMaster.inkGsm, 1.5);
   const adhesiveGsmVal = parseGsm(jobMaster.adhesiveGsm, 1.5);
 
+  const normalizedPrinting = canonicalJobPrinting(
+    jobMaster.printing || jobMaster.printingProcess || jobMaster.printing_process
+  );
+  if (!normalizedPrinting) {
+    throw new Error('Cannot save job master: Printing (Reverse or Surface) is required.');
+  }
+  const storedPrinting = String(jobMaster.printing || '').trim();
+  const printingValue = canonicalJobPrinting(storedPrinting) ? storedPrinting : normalizedPrinting;
+  const printingProcessValue = normalizedPrinting === 'Surface' ? 'Rotogravure Surface' : 'Rotogravure Reverse';
+
   const pressMarks = {
     silLogo: jobMaster.silLogo !== undefined && jobMaster.silLogo !== null ? jobMaster.silLogo : '',
     arcMark: jobMaster.arcMark || 'Yes',
@@ -3207,7 +3218,7 @@ export async function saveJobMasterToSupabase(jobMaster, options = {}) {
     approvedHeadName: jobMaster.approvedHeadName || '',
     approvedHeadDate: jobMaster.approvedHeadDate || '',
     variant: jobMaster.variant || 'Standard',
-    printing: jobMaster.printing || 'Reverse',
+    printing: printingValue,
     invoiceTo: jobMaster.invoiceTo || 'Samyak International Ltd',
     shellSize: jobMaster.shellSize || `${faceLengthMm} mm`,
     petSize: jobMaster.petSize || `${faceLengthMm + 10} mm`,
@@ -3272,6 +3283,7 @@ export async function saveJobMasterToSupabase(jobMaster, options = {}) {
     chk_eyemark: pressMarks.chkEyemark,
     variant: pressMarks.variant,
     printing: pressMarks.printing,
+    printing_process: printingProcessValue,
     invoice_to: pressMarks.invoiceTo,
     shell_size: pressMarks.shellSize,
     pet_size: pressMarks.petSize,
