@@ -32,7 +32,7 @@ SELECT
   o.job_name,
   elem.ordinality - 1 AS input_roll_index,
   elem.value ->> 'barcodeId' AS mother_barcode_id,
-  (elem.value ->> 'balanceLengthMeters')::numeric AS current_balance_length_meters,
+  nullif(btrim(elem.value ->> 'balanceLengthMeters'), '')::numeric AS current_balance_length_meters,
   17401 AS target_balance_length_meters,
   elem.value AS mother_element
 FROM public.orders AS o
@@ -58,7 +58,7 @@ WHERE o.id = 'ORD-2026-228'
 --     SELECT jsonb_agg(
 --       CASE
 --         WHEN lower(btrim(coalesce(elem ->> 'barcodeId', elem ->> 'barcode', ''))) = 'rm-bc-sil/grn/26-27/213-l1-r2'
---           AND coalesce((elem ->> 'balanceLengthMeters')::numeric, 0) = 6640
+--           AND coalesce(nullif(btrim(elem ->> 'balanceLengthMeters'), '')::numeric, 0) = 6640
 --         THEN jsonb_set(elem, '{balanceLengthMeters}', '17401'::jsonb, true)
 --         ELSE elem
 --       END
@@ -74,7 +74,7 @@ WHERE o.id = 'ORD-2026-228'
 --     SELECT 1
 --     FROM jsonb_array_elements(job_details -> 'inputRollsList') AS target(elem)
 --     WHERE lower(btrim(coalesce(target.elem ->> 'barcodeId', target.elem ->> 'barcode', ''))) = 'rm-bc-sil/grn/26-27/213-l1-r2'
---       AND coalesce((target.elem ->> 'balanceLengthMeters')::numeric, 0) = 6640
+--       AND coalesce(nullif(btrim(target.elem ->> 'balanceLengthMeters'), '')::numeric, 0) = 6640
 --   );
 --
 -- COMMIT;
@@ -97,7 +97,7 @@ WHERE o.id = 'ORD-2026-228'
 --     SELECT jsonb_agg(
 --       CASE
 --         WHEN lower(btrim(coalesce(elem ->> 'barcodeId', elem ->> 'barcode', ''))) = 'rm-bc-sil/grn/26-27/213-l1-r2'
---           AND coalesce((elem ->> 'balanceLengthMeters')::numeric, 0) = 17401
+--           AND coalesce(nullif(btrim(elem ->> 'balanceLengthMeters'), '')::numeric, 0) = 17401
 --         THEN jsonb_set(elem, '{balanceLengthMeters}', '6640'::jsonb, true)
 --         ELSE elem
 --       END
@@ -113,7 +113,7 @@ WHERE o.id = 'ORD-2026-228'
 --     SELECT 1
 --     FROM jsonb_array_elements(job_details -> 'inputRollsList') AS target(elem)
 --     WHERE lower(btrim(coalesce(target.elem ->> 'barcodeId', target.elem ->> 'barcode', ''))) = 'rm-bc-sil/grn/26-27/213-l1-r2'
---       AND coalesce((target.elem ->> 'balanceLengthMeters')::numeric, 0) = 17401
+--       AND coalesce(nullif(btrim(target.elem ->> 'balanceLengthMeters'), '')::numeric, 0) = 17401
 --   );
 --
 -- COMMIT;

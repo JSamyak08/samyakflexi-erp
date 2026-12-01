@@ -163,9 +163,15 @@ test('manual roll fix script runs only preview by default, updates exactly 1 rol
     VALUES (
       'ORD-2026-228',
       'Prime Corn On The Cob 1kg',
-      '{"inputRollsList":[{"barcodeId":"RM-BC-SIL/GRN/26-27/213-L1-R1-BAL","consumedWeightKg":88.70},{"barcodeId":"RM-BC-SIL/GRN/26-27/213-L1-R2","consumedWeightKg":54.00,"balanceLengthMeters":6640}]}'::jsonb
+      '{"inputRollsList":[{"barcodeId":"RM-BC-SIL/GRN/26-27/213-L1-R1-BAL","consumedWeightKg":88.70,"balanceLengthMeters":""},{"barcodeId":"RM-BC-SIL/GRN/26-27/213-L1-R2","consumedWeightKg":54.00,"balanceLengthMeters":6640}]}'::jsonb
     );
   `);
+
+  assert.doesNotMatch(
+    manualScriptSql,
+    /\((?:target\.)?elem(?:\.value)?\s*->>\s*'balanceLengthMeters'\)::numeric/,
+    'All balanceLengthMeters numeric casts must guard empty strings with nullif(btrim(...), \'\')'
+  );
 
   // Running the file as-is must be read-only (PREVIEW only)
   const previewResults = await db.exec(manualScriptSql);
@@ -198,7 +204,7 @@ test('manual roll fix script runs only preview by default, updates exactly 1 rol
     `SELECT job_details -> 'inputRollsList' AS list FROM public.orders WHERE id = 'ORD-2026-228'`
   );
   assert.equal(orderAfter.rows[0].list[0].barcodeId, 'RM-BC-SIL/GRN/26-27/213-L1-R1-BAL');
-  assert.equal(orderAfter.rows[0].list[0].balanceLengthMeters, undefined);
+  assert.equal(orderAfter.rows[0].list[0].balanceLengthMeters, '');
   assert.equal(Number(orderAfter.rows[0].list[1].balanceLengthMeters), 17401);
 
   // Uncomment Section 3 (ROLLBACK)
@@ -212,9 +218,10 @@ test('manual roll fix script runs only preview by default, updates exactly 1 rol
   );
   assert.equal(Number(rollRollback.rows[0].length_meters), 6640);
   const orderRollback = await db.query(
-    `SELECT job_details -> 'inputRollsList' -> 1 ->> 'balanceLengthMeters' AS bal FROM public.orders WHERE id = 'ORD-2026-228'`
+    `SELECT job_details -> 'inputRollsList' AS list FROM public.orders WHERE id = 'ORD-2026-228'`
   );
-  assert.equal(Number(orderRollback.rows[0].bal), 6640);
+  assert.equal(orderRollback.rows[0].list[0].balanceLengthMeters, '');
+  assert.equal(Number(orderRollback.rows[0].list[1].balanceLengthMeters), 6640);
 
   await db.close();
 });
