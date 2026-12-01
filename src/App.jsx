@@ -5254,6 +5254,27 @@ export default function App() {
     if (Array.isArray(shipments)) setDispatchShipments(shipments);
   };
 
+  const handleProductionRecordCorrected = async (result) => {
+    const [goods, items, rolls, records, ords, logs] = await Promise.all([
+      fetchSFGGoodsFromSupabase().catch(() => null),
+      fetchInventory().catch(() => null),
+      fetchInventoryRolls().catch(() => null),
+      fetchProductionRecords().catch(() => null),
+      fetchOrders().catch(() => null),
+      fetchAuditLogsFromSupabase().catch(() => null)
+    ]);
+    if (Array.isArray(goods)) setSfgGoods(goods);
+    if (Array.isArray(items)) setInventory(items);
+    if (Array.isArray(rolls)) setInventoryRolls(rolls);
+    if (Array.isArray(records)) setProductionRecords(records);
+    if (Array.isArray(ords)) setOrders(ords);
+    if (Array.isArray(logs)) setAuditLogs(pruneOldAuditLogs(logs));
+    if (Array.isArray(records) && result?.recordId) {
+      return records.find((r) => r.id === result.recordId) || null;
+    }
+    return null;
+  };
+
   const handleDeleteSFGGood = async (sfgId) => {
     assertSfgStoreEdit();
     requireDatabaseConnection('delete SFG item');
@@ -6687,6 +6708,7 @@ export default function App() {
             currentUser={currentUser}
             storeIssueTransactions={storeIssueTransactions}
             onSaveProductionRecord={handleSaveProductionRecord}
+            onRecordCorrected={handleProductionRecordCorrected}
             onSaveSFGGood={handleSaveSFGGood}
             onApproveProductionRecord={handleApproveProductionRecord}
             onUpdateJobMaster={handleUpdateJobMaster}

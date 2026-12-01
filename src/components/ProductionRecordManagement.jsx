@@ -65,6 +65,9 @@ import { calculateStationInksMetrics } from '../utils/inkStationCalculations';
 import { canSeeInkCosting, isInkCostItem } from '../utils/inkCostVisibility';
 import { derivedBalanceMeters, enteredMetersRun } from '../utils/printRunMeters';
 import { saveProductionRecordToSupabase } from '../services/supabaseDataService';
+import ProductionRecordCorrectionModal from './ProductionRecordCorrectionModal';
+import { fetchProductionRecordCorrections } from '../services/productionCorrections';
+import { canAdminCorrectEntry, formatCorrectionValue, isEntryLocked } from '../utils/productionCorrections';
 import { showSuccessScreen, showErrorScreen } from '../context/SuccessModalContext';
 import {
   NOT_RECORDED,
@@ -630,6 +633,7 @@ export default function ProductionRecordManagement({
   currentUser,
   storeIssueTransactions = [],
   onSaveProductionRecord,
+  onRecordCorrected,
   onSaveSFGGood,
   onApproveProductionRecord,
   onUpdateJobMaster,
@@ -647,11 +651,19 @@ export default function ProductionRecordManagement({
   const [selectedRecord, setSelectedRecord] = useState(null);
   const [showAllServerRules, setShowAllServerRules] = useState(false);
   const [rollWarnings, setRollWarnings] = useState([]);
+  const [isCorrectionModalOpen, setIsCorrectionModalOpen] = useState(false);
+  const [correctionHistory, setCorrectionHistory] = useState([]);
+  const [correctionSuccessNotice, setCorrectionSuccessNotice] = useState('');
   const [activeJobCardData, setActiveJobCardData] = useState(null);
   const [filterStatus, setFilterStatus] = useState('all');
 
+  const selectedRecordLocked = isEntryLocked(selectedRecord);
+  const canCorrectSelected = canAdminCorrectEntry(currentUser);
+
   React.useEffect(() => {
     setShowAllServerRules(false);
+    setIsCorrectionModalOpen(false);
+    setCorrectionSuccessNotice('');
   }, [selectedRecord?.id]);
 
   const flaggedRecordsCount = useMemo(() => {
@@ -722,7 +734,7 @@ export default function ProductionRecordManagement({
   const [materialRateSaveNotice, setMaterialRateSaveNotice] = useState(null);
 
   const handleInlineMaterialRateChange = (idx, val) => {
-    if (!selectedRecord) return;
+    if (!selectedRecord || selectedRecordLocked) return;
     const rateNum = parseFloat(val) || 0;
     const updatedMaterials = (selectedRecord.materialsList || []).map((m, i) => {
       if (i !== idx) return m;
@@ -744,7 +756,7 @@ export default function ProductionRecordManagement({
   };
 
   const handleSaveMaterialRates = async () => {
-    if (!selectedRecord) return;
+    if (!selectedRecord || selectedRecordLocked) return;
     try {
       const calculatedTotal = (selectedRecord.materialsList || []).reduce((sum, m) => sum + (parseFloat(m.totalMaterialCost) || 0), 0);
       const updated = {
@@ -1315,10 +1327,14 @@ export default function ProductionRecordManagement({
     let cancelled = false;
     if (!selectedRecord?.id) {
       setRollWarnings([]);
+      setCorrectionHistory([]);
       return undefined;
     }
     fetchRollConsumptionExceptions({ recordId: selectedRecord.id }).then((rows) => {
       if (!cancelled) setRollWarnings(openRollConsumptionWarnings(rows));
+    });
+    fetchProductionRecordCorrections(selectedRecord.id).then((rows) => {
+      if (!cancelled) setCorrectionHistory(rows);
     });
     return () => {
       cancelled = true;
@@ -1902,6 +1918,10 @@ export default function ProductionRecordManagement({
 
   // Step 2: Final Submit upon confirmation
   const handleFinalSubmitRecord = async () => {
+    if (isEntryLocked(selectedRecord)) {
+      alert('This saved production entry is locked. Only an Admin can correct saved figures using Correct Entry.');
+      return;
+    }
     const printInputs = selectedRecord?.inputRollsList || selectedOrder?.inputRollsList || [];
     const printInputKg = printInputs.reduce((sum, roll) => sum + (parseFloat(roll?.consumedWeightKg) || 0), 0);
     const dryPreview = describeSubstrateAnalysis({
@@ -2534,7 +2554,7 @@ export default function ProductionRecordManagement({
                               }
                             }}
                           >
-                            <Play size={13} fill="currentColor" /> {existingRecord ? 'View/Edit Record' : 'Start Production'}
+                            <Play size={13} fill="currentColor" /> {existingRecord ? 'View Locked Record 🔒' : 'Start Production'}
                           </button>
                         </td>
                       </tr>
@@ -2861,6 +2881,29 @@ export default function ProductionRecordManagement({
 
             {/* Approval Status Banner & Action */}
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                {selectedRecordLocked && (
+                  <span
+                    data-testid="pr-entry-locked-badge"
+                    className="badge"
+                    style={{ background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', display: 'inline-flex', alignItems: 'center', gap: '5px', fontWeight: 700, padding: '5px 10px' }}
+                    title="Saved entries are locked against direct edits"
+                  >
+                    <LockIcon size={13} /> Entry Locked
+                  </span>
+                )}
+                {canCorrectSelected && (
+                  <button
+                    type="button"
+                    data-testid="pr-correct-entry-btn"
+                    className="btn-primary"
+                    style={{ background: '#1e40af', borderColor: '#1e40af', padding: '7px 14px', fontSize: '0.82rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                    onClick={() => setIsCorrectionModalOpen(true)}
+                  >
+                    <LockIcon size={14} /> Correct Entry (Admin)
+                  </button>
+                )}
+              </div>
               {selectedRecord.status === 'Approved by Admin' ? (
                 <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', padding: '8px 14px', borderRadius: '8px', color: '#047857', textAlign: 'right' }}>
                   <div style={{ fontWeight: '700', fontSize: '0.85rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -3307,9 +3350,17 @@ export default function ProductionRecordManagement({
               📦 Ingredient Materials Issue & Return Record
             </h4>
             <span style={{ fontSize: '0.75rem', color: '#64748b' }}>
-              💡 If purchase rates are missing on inward rolls, edit rates directly below to calculate exact costing.
+              {selectedRecordLocked
+                ? '🔒 Saved entries are locked — only an Admin can adjust values using Correct Entry.'
+                : '💡 If purchase rates are missing on inward rolls, edit rates directly below to calculate exact costing.'}
             </span>
           </div>
+
+          {correctionSuccessNotice && (
+            <div data-testid="pr-correct-success-banner" style={{ background: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0', padding: '8px 12px', borderRadius: '8px', fontSize: '0.82rem', fontWeight: 700, marginBottom: '10px' }}>
+              {correctionSuccessNotice}
+            </div>
+          )}
 
           {materialRateSaveNotice && (
             <div style={{ background: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0', padding: '6px 12px', borderRadius: '6px', fontSize: '0.78rem', marginBottom: '8px' }}>
@@ -3385,6 +3436,7 @@ export default function ProductionRecordManagement({
                           type="number"
                           step="0.5"
                           min="0"
+                          disabled={selectedRecordLocked}
                           style={{ 
                             width: '85px', 
                             padding: '3px 6px', 
@@ -3392,13 +3444,14 @@ export default function ProductionRecordManagement({
                             fontWeight: '700', 
                             borderRadius: '4px', 
                             border: (!m.unitPricePerKg || Number(m.unitPricePerKg) <= 0) ? '1.5px solid #f59e0b' : '1px solid #cbd5e1', 
-                            background: (!m.unitPricePerKg || Number(m.unitPricePerKg) <= 0) ? '#fffbeb' : '#ffffff' 
+                            background: selectedRecordLocked ? '#f1f5f9' : ((!m.unitPricePerKg || Number(m.unitPricePerKg) <= 0) ? '#fffbeb' : '#ffffff'),
+                            cursor: selectedRecordLocked ? 'not-allowed' : 'text'
                           }}
                           value={m.unitPricePerKg !== undefined && m.unitPricePerKg !== null ? m.unitPricePerKg : ''}
                           onChange={(e) => handleInlineMaterialRateChange(idx, e.target.value)}
                           onBlur={handleSaveMaterialRates}
                           placeholder="Rate ₹"
-                          title="Click to enter/update purchase rate per kg for costing calculation"
+                          title={selectedRecordLocked ? 'Locked once saved' : 'Click to enter/update purchase rate per kg for costing calculation'}
                         />
                       </div>
                       {(!m.unitPricePerKg || Number(m.unitPricePerKg) <= 0) && (
@@ -3436,6 +3489,7 @@ export default function ProductionRecordManagement({
                 <StationWiseInksManager 
                   title={showInkCost ? 'Station-wise Inks Formulation & Dilution Costing' : 'Station-wise Inks'}
                   showInkCost={showInkCost}
+                  readOnly={selectedRecordLocked}
                   stationWiseInks={
                     (selectedRecord.stationWiseInks && selectedRecord.stationWiseInks.length > 0)
                       ? selectedRecord.stationWiseInks
@@ -4042,6 +4096,63 @@ export default function ProductionRecordManagement({
             <div style={{ marginTop: '20px', padding: '14px 18px', background: '#f8fafc', borderRadius: '8px', border: '1px solid #e2e8f0', fontSize: '0.85rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '8px' }}>
               <LockIcon size={16} /> <span>Financial Profitability, Revenue Margins & Cost Variance reports are restricted to the <b>Admin Role</b>.</span>
             </div>
+          )}
+
+          {/* PR-4: Correction & Audit History */}
+          {canViewFlags && correctionHistory.length > 0 && (
+            <div data-testid="pr-correction-history" className="glass-panel" style={{ marginTop: '20px', padding: '18px 20px', border: '1px solid #cbd5e1', borderRadius: '12px', background: '#f8fafc' }}>
+              <h4 style={{ fontSize: '0.98rem', fontWeight: 800, color: '#0f172a', margin: '0 0 12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <LockIcon size={16} /> Admin Correction &amp; Audit History ({correctionHistory.length})
+              </h4>
+              <div style={{ display: 'grid', gap: '10px' }}>
+                {correctionHistory.map((entry) => (
+                  <div key={entry.id} style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '12px 14px', fontSize: '0.82rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '6px' }}>
+                      <span style={{ fontWeight: 800, color: '#1e3a8a' }}>
+                        {entry.correctedByName} ({entry.correctedByRole || 'Admin'})
+                      </span>
+                      <span style={{ color: '#64748b', fontSize: '0.76rem' }}>
+                        {formatPlantDateTime(entry.correctedAt)}
+                      </span>
+                    </div>
+                    <div style={{ color: '#334155', marginBottom: '6px' }}>
+                      <strong>Reason:</strong> {entry.reason}
+                    </div>
+                    <div style={{ display: 'grid', gap: '4px', marginBottom: entry.downstreamChanges?.length ? '6px' : 0 }}>
+                      {(entry.changes || []).map((ch, idx) => (
+                        <div key={idx} style={{ color: '#0f172a' }}>
+                          • <b>{ch.label || ch.field}</b>: {formatCorrectionValue(ch.oldValue)} → <b>{formatCorrectionValue(ch.newValue)}</b>
+                        </div>
+                      ))}
+                    </div>
+                    {Array.isArray(entry.downstreamChanges) && entry.downstreamChanges.length > 0 && (
+                      <div style={{ fontSize: '0.75rem', color: '#475569' }}>
+                        Downstream updated: {entry.downstreamChanges.map((d) => `${d.table} (${d.id})`).join(', ')}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {isCorrectionModalOpen && canCorrectSelected && (
+            <ProductionRecordCorrectionModal
+              record={selectedRecord}
+              onClose={() => setIsCorrectionModalOpen(false)}
+              onApplied={async (result) => {
+                setIsCorrectionModalOpen(false);
+                const refreshed = onRecordCorrected ? await onRecordCorrected(result) : null;
+                if (refreshed) {
+                  setSelectedRecord(refreshed);
+                } else if (result?.serverChecks) {
+                  setSelectedRecord((prev) => (prev ? { ...prev, serverChecks: result.serverChecks } : prev));
+                }
+                const nextHistory = await fetchProductionRecordCorrections(selectedRecord.id);
+                setCorrectionHistory(nextHistory);
+                setCorrectionSuccessNotice(`✅ Correction applied across ${(result?.downstream || []).length} record(s) and logged to Audit Logs.`);
+              }}
+            />
           )}
         </div>
       )}
