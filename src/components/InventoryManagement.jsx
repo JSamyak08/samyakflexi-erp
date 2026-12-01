@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { anyAssignedRole } from '../assignedRoles';
+import { anyAssignedRole, assignedRolesOf } from '../assignedRoles';
 import { canDecideGrnQc } from '../approvalAccess';
 import { formatPlantDate, formatPlantDateTime } from '../utils/dbDates';
 import { loggedInActorLabel, printablePersonName } from '../utils/recordedPerson';
@@ -78,7 +78,7 @@ import {
 import { notifyGRNPendingQC, notifyGRNQCVarianceModified } from '../services/emailService';
 import { selectOverdueGrns, sendQcOverdueAlert } from '../services/qcEscalationDigest';
 
-import { sanitizeInventoryItem, sanitizeGRN, formatFilmItemName, allocateGrnNumber, allocateOrderIdFromServer, loadDeletedBarcodes, findDeletedBarcodeHits, previewInventoryItemDelete, deleteInwardQcInspection, setInventoryRollAvailability } from '../services/supabaseDataService';
+import { sanitizeInventoryItem, sanitizeGRN, formatFilmItemName, allocateGrnNumber, allocateOrderIdFromServer, loadDeletedBarcodes, findDeletedBarcodeHits, previewInventoryItemDelete, deleteInwardQcInspection, setInventoryRollAvailability, commitBarcodeReconciliationRpc, updateReconciliationPurchaseDetailsRpc } from '../services/supabaseDataService';
 import { grnInwardLedgerEntries, ledgerLineMatchesSearch, ledgerRowLink, ledgerRowRate, ledgerSearchText, rollBelongsOnItemLedger } from '../services/inventoryLedgerMatch';
 import { ledgerRollMeters, mapRollLedgerRow, materialCoveredByRollLedger, rollLedgerTransactions } from '../utils/rollLedger';
 import { isInventoryItemActive } from '../services/inventoryArchive';
@@ -156,6 +156,8 @@ import {
   isReconciliationSessionRecord,
   isReconciliationAddedAdjustment,
   isReconciliationDeductedAdjustment,
+  canRoleCommitReconciliation,
+  createReconciliationSessionId,
   buildReconciliationRollRows,
   getRowPhysicalCount,
   classifyRowVariance,
@@ -469,6 +471,11 @@ export default function InventoryManagement({
         groupKey = `ITEM_${String(item.category || item.id || '').toLowerCase().replace(/\s+/g, '')}`;
       }
 
+      const itemExplicitVal =
+        item.purchaseValuation !== undefined && item.purchaseValuation !== null && item.purchaseValuation !== '' && Number.isFinite(Number(item.purchaseValuation))
+          ? Number(item.purchaseValuation)
+          : (parseFloat(item.availableQtyKg) || 0) * (parseFloat(item.unitPrice || item.purchaseRatePerKg) || 0);
+
       if (!groupsMap.has(groupKey)) {
         groupsMap.set(groupKey, {
           ...item,
@@ -478,7 +485,7 @@ export default function InventoryManagement({
           availableQtyKg: Number(item.availableQtyKg || 0),
           allocatedQtyKg: Number(item.allocatedQtyKg || 0),
           reorderLevelKg: Number(item.reorderLevelKg || 100),
-          totalValuation: (parseFloat(item.availableQtyKg) || 0) * (parseFloat(item.unitPrice || item.purchaseRatePerKg) || 0),
+          totalValuation: itemExplicitVal,
           allLocations: new Set(item.location ? [item.location] : []),
           allVendors: new Set(item.lastVendor || item.vendor ? [item.lastVendor || item.vendor] : []),
           allBatches: new Set(item.lastBatch ? [item.lastBatch] : []),
@@ -492,7 +499,7 @@ export default function InventoryManagement({
         existing.availableQtyKg = Number((existing.availableQtyKg + (parseFloat(item.availableQtyKg) || 0)).toFixed(2));
         existing.allocatedQtyKg = Number((existing.allocatedQtyKg + (parseFloat(item.allocatedQtyKg) || 0)).toFixed(2));
         existing.reorderLevelKg = Math.max(existing.reorderLevelKg, Number(item.reorderLevelKg || 0));
-        existing.totalValuation += (parseFloat(item.availableQtyKg) || 0) * (parseFloat(item.unitPrice || item.purchaseRatePerKg) || 0);
+        existing.totalValuation += itemExplicitVal;
         if (item.location) existing.allLocations.add(item.location);
         if (item.lastVendor || item.vendor) existing.allVendors.add(item.lastVendor || item.vendor);
         if (item.lastBatch) existing.allBatches.add(item.lastBatch);
@@ -1736,7 +1743,12 @@ export default function InventoryManagement({
   }, [selectedInvItem, safeGrns, inventoryRolls]);
 
 
+  const actorRoles = useMemo(() => assignedRolesOf(currentUser), [currentUser]);
   const isAdmin = !currentUser || anyAssignedRole(currentUser, (_role, lower) => lower === 'admin' || lower === 'superadmin');
+  const canCommitReconciliation = useMemo(
+    () => (currentUser ? canRoleCommitReconciliation(actorRoles) : false),
+    [currentUser, actorRoles]
+  );
   const showInkCost = canSeeInkCosting(currentUser);
   const concealInkMoney = (item) => !showInkCost && isInkCostItem(item);
 
@@ -2782,6 +2794,8 @@ export default function InventoryManagement({
   const [recNotes, setRecNotes] = useState('');
   const [recCommitting, setRecCommitting] = useState(false);
   const [recCommitError, setRecCommitError] = useState('');
+  const [recDraftSessionId, setRecDraftSessionId] = useState(() => createReconciliationSessionId());
+  const recCommittingRef = useRef(false);
 
   // Add New Roll Barcode Modal State inside Reconciliation
   const [isAddRecRollModalOpen, setIsAddRecRollModalOpen] = useState(false);
@@ -4649,10 +4663,7 @@ export default function InventoryManagement({
       netWeightKg: '',
       lengthMeters: '',
       vendorName: firstFilmItem?.lastVendor || '',
-      purchaseRatePerKg:
-        Number(firstFilmItem?.unitPrice || firstFilmItem?.purchaseRatePerKg || 0) > 0
-          ? String(firstFilmItem.unitPrice || firstFilmItem.purchaseRatePerKg)
-          : '',
+      purchaseRatePerKg: '',
       invoiceNo: '',
       batchNo: '',
       locationBay: firstFilmItem?.location || 'Store Bay',
@@ -4727,12 +4738,12 @@ export default function InventoryManagement({
     setPhysicalCounts((prev) => ({ ...prev, [barcode]: 0 }));
   };
 
-  // Commit Barcode-Level Physical Stock Reconciliation -> Update Rolls, Inventory, Valuation, Item Ledgers & Generate Summary PDF
+  // Commit Barcode-Level Physical Stock Reconciliation -> Atomic Postgres RPC + Refresh + Summary PDF
   const handleCommitReconciliation = async () => {
-    if (recCommitting) return;
+    if (recCommittingRef.current || recCommitting) return;
     setRecCommitError('');
     const actor = loggedInActorLabel(currentUser);
-    const actorRole = anyAssignedRole(currentUser)?.[0] || currentUser?.role || '';
+    const actorRole = actorRoles[0] || currentUser?.role || '';
     const rowsForCommit = recIncludeZeroAndHold
       ? allReconciliationRollRows
       : allReconciliationRollRows.filter((r) => !r.isHoldOrZero || physicalCounts[r.barcode] !== undefined);
@@ -4746,6 +4757,8 @@ export default function InventoryManagement({
       notes: recNotes,
       actor,
       actorRole,
+      actorRoles,
+      sessionId: recDraftSessionId,
       now: new Date(),
       deletedBarcodes,
       generateBarcodeFn: generateBarcodeId
@@ -4756,71 +4769,45 @@ export default function InventoryManagement({
       return;
     }
 
+    recCommittingRef.current = true;
     setRecCommitting(true);
     try {
-      // 1. Save patched existing rolls (including any made 0)
-      if (plan.rollPatches.length > 0) {
-        const patchedRollObjects = plan.rollPatches.map((p) => p.roll);
-        if (onUpdateInventoryRolls) {
-          await onUpdateInventoryRolls(patchedRollObjects);
-        } else if (onPatchInventoryRoll) {
-          for (const p of plan.rollPatches) {
-            await onPatchInventoryRoll(p.barcode, p.patch);
-          }
-        } else {
-          for (const p of plan.rollPatches) {
-            await setInventoryRollAvailability(p.barcode, p.patch);
-          }
-        }
+      const rpcResult = await commitBarcodeReconciliationRpc(plan);
+      const committedSession = rpcResult?.sessionRecord || plan.sessionRecord;
+      const alreadyCommitted = Boolean(rpcResult?.alreadyCommitted);
+
+      if (onDirectSlitRefresh) {
+        await onDirectSlitRefresh();
       }
 
-      // 2. Save newly added film rolls
-      for (const addedRoll of plan.newRolls) {
-        if (onAddRoll) {
-          await onAddRoll(addedRoll);
-        }
+      const freshAdjustments = await fetchPayloadRecords(supabase, 'stock_adjustments').catch(() => null);
+      if (Array.isArray(freshAdjustments)) {
+        setStockLedgerAdjustments(freshAdjustments);
+      } else if (!alreadyCommitted) {
+        const recordsToSave = [...plan.newAdjustments, committedSession];
+        setStockLedgerAdjustments((prev) => [
+          committedSession,
+          ...plan.newAdjustments,
+          ...(prev || []).filter((existing) => !recordsToSave.some((r) => r.id === existing.id))
+        ]);
       }
 
-      // 3. Persist updated Inventory items & Purchase Valuations (plus any synthesized SKU items)
-      if (onUpdateInventory) {
-        await onUpdateInventory(plan.nextInventoryList);
-      } else if (onSaveInventoryItem) {
-        for (const itemObj of [...plan.updatedInventoryItems, ...plan.newInventoryItems]) {
-          await onSaveInventoryItem(itemObj);
-        }
-      }
-
-      // 4. Persist per-barcode Item Ledger Adjustments + Reconciliation Session Record
-      const recordsToSave = [...plan.newAdjustments, plan.sessionRecord];
-      const rowsForDb = recordsToSave.map((rec) => ({
-        ...payloadRow(rec, 'stock_adjustments'),
-        updated_at: new Date().toISOString()
-      }));
-      const { error: adjError } = await supabase
-        .from('stock_adjustments')
-        .upsert(rowsForDb, { onConflict: 'id' });
-      if (adjError) throw adjError;
-
-      setStockLedgerAdjustments((prev) => [
-        plan.sessionRecord,
-        ...plan.newAdjustments,
-        ...(prev || []).filter((existing) => !recordsToSave.some((r) => r.id === existing.id))
-      ]);
-
-      // Reset draft state & surface Summary PDF + Reconciliation Record link
+      // Rotate session id ONLY after successful/idempotent completion; retries keep the same REC- id.
+      setRecDraftSessionId(createReconciliationSessionId());
       setPhysicalCounts({});
       setRollRateEdits({});
       setPendingAddedRolls([]);
       setRecNotes('');
       setLastCommittedRecSession({
-        ...plan.sessionRecord,
-        createdRolls: plan.newRolls
+        ...committedSession,
+        createdRolls: alreadyCommitted ? [] : plan.newRolls
       });
-      setSelectedRecSessionForPDF(plan.sessionRecord);
+      setSelectedRecSessionForPDF(committedSession);
     } catch (err) {
       console.error(err);
       setRecCommitError(`Reconciliation commit failed: ${describeSaveError(err)}`);
     } finally {
+      recCommittingRef.current = false;
       setRecCommitting(false);
     }
   };
@@ -4876,6 +4863,7 @@ export default function InventoryManagement({
       );
       let updatedSession = null;
       if (parentSession && Array.isArray(parentSession.changes)) {
+        let valuationDeltaShift = 0;
         const nextChanges = parentSession.changes.map((c) => {
           if (c.adjustmentId !== result.updatedAdjustment.id && c.barcode !== result.updatedAdjustment.barcode) {
             return c;
@@ -4884,42 +4872,43 @@ export default function InventoryManagement({
           const nextRate = Number(result.updatedAdjustment.purchaseRatePerKg || 0);
           const nextValAfter = Number((afterKg * nextRate).toFixed(2));
           const valBefore = Number(c.valuationBefore || 0);
+          const oldValDelta = Number(c.valuationDelta || 0);
+          const nextValDelta = Number((nextValAfter - valBefore).toFixed(2));
+          valuationDeltaShift += nextValDelta - oldValDelta;
           return {
             ...c,
             ratePerKg: nextRate,
+            ratePendingEntry: Boolean(result.updatedAdjustment.ratePendingEntry),
             vendorName: result.updatedAdjustment.vendorName || '',
             invoiceNo: result.updatedAdjustment.invoiceNo || '',
             batchNo: result.updatedAdjustment.batchNo || '',
             valuationAfter: nextValAfter,
-            valuationDelta: Number((nextValAfter - valBefore).toFixed(2))
+            valuationDelta: nextValDelta
           };
         });
-        updatedSession = { ...parentSession, changes: nextChanges };
+        const prevSum = parentSession.summary || {};
+        const nextTotalAfterVal = Number((Number(prevSum.totalAfterValuation || 0) + valuationDeltaShift).toFixed(2));
+        const nextNetValDelta = Number((Number(prevSum.netValuationDelta || 0) + valuationDeltaShift).toFixed(2));
+        updatedSession = {
+          ...parentSession,
+          summary: {
+            ...prevSum,
+            totalAfterValuation: nextTotalAfterVal,
+            netValuationDelta: nextNetValDelta
+          },
+          changes: nextChanges
+        };
       }
 
-      const toUpsert = [result.updatedAdjustment, ...(updatedSession ? [updatedSession] : [])].map((rec) => ({
-        ...payloadRow(rec, 'stock_adjustments'),
-        updated_at: new Date().toISOString()
-      }));
-      const { error: upsertErr } = await supabase
-        .from('stock_adjustments')
-        .upsert(toUpsert, { onConflict: 'id' });
-      if (upsertErr) throw upsertErr;
+      await updateReconciliationPurchaseDetailsRpc({
+        updatedAdjustment: result.updatedAdjustment,
+        updatedSession,
+        updatedRoll: result.updatedRoll,
+        updatedItem: result.updatedItem
+      });
 
-      if (result.updatedRoll && onUpdateRoll) {
-        await onUpdateRoll(result.updatedRoll);
-      }
-
-      if (result.updatedItem) {
-        if (onSaveInventoryItem) {
-          await onSaveInventoryItem(result.updatedItem);
-        } else if (onUpdateInventory) {
-          await onUpdateInventory(
-            (inventory || []).map((inv) =>
-              String(inv.id) === String(result.updatedItem.id) ? result.updatedItem : inv
-            )
-          );
-        }
+      if (onDirectSlitRefresh) {
+        await onDirectSlitRefresh();
       }
 
       setStockLedgerAdjustments((prev) =>
@@ -7038,6 +7027,20 @@ export default function InventoryManagement({
               .filter(Boolean)
           )
         ).sort();
+        const hasPendingRatelessNewRolls = (pendingAddedRolls || []).some(
+          (r) => !(Number(r.purchaseRatePerKg) > 0)
+        );
+        const hasPendingRatelessSurplus = allReconciliationRollRows.some((r) => {
+          const phys = getRowPhysicalCount(r, physicalCounts);
+          if (!(phys > r.systemQtyKg)) return false;
+          const edit = rollRateEdits?.[r.barcode] || {};
+          const effRate = edit.purchaseRatePerKg !== undefined && edit.purchaseRatePerKg !== ''
+            ? Number(edit.purchaseRatePerKg)
+            : Number(r.purchaseRatePerKg || 0);
+          return !(effRate > 0);
+        });
+        const hasPendingRatelessAddition = hasPendingRatelessNewRolls || hasPendingRatelessSurplus;
+        const blockedRatelessForNonAdmin = canCommitReconciliation && !isAdmin && hasPendingRatelessAddition;
 
         return (
           <div className="glass-panel" style={{ padding: '24px' }} data-testid="barcode-reconciliation-panel">
@@ -7070,14 +7073,49 @@ export default function InventoryManagement({
                 <button
                   type="button"
                   className="btn-primary"
-                  style={{ background: '#059669', borderColor: '#059669' }}
+                  style={{ background: '#059669', borderColor: '#059669', opacity: canCommitReconciliation ? 1 : 0.55 }}
                   data-testid="rec-add-new-roll-btn"
+                  disabled={!canCommitReconciliation}
                   onClick={() => handleOpenAddRecRollModal()}
                 >
                   <Plus size={16} /> Add New Roll Barcode
                 </button>
               </div>
             </div>
+
+            {!canCommitReconciliation && (
+              <div
+                style={{
+                  marginBottom: '16px',
+                  padding: '10px 14px',
+                  borderRadius: '8px',
+                  background: '#fffbeb',
+                  border: '1px solid #fde68a',
+                  color: '#92400e',
+                  fontSize: '0.84rem',
+                  fontWeight: '700'
+                }}
+              >
+                Read-only view: Only Admin, Store Manager, or Plant Manager can modify counts or commit barcode stock reconciliation.
+              </div>
+            )}
+
+            {blockedRatelessForNonAdmin && (
+              <div
+                style={{
+                  marginBottom: '16px',
+                  padding: '10px 14px',
+                  borderRadius: '8px',
+                  background: '#fef2f2',
+                  border: '1px solid #fecaca',
+                  color: '#991b1b',
+                  fontSize: '0.84rem',
+                  fontWeight: '700'
+                }}
+              >
+                Admin approval required: One or more stock additions do not have a Purchase Rate (₹/kg). Enter a positive rate or ask an Admin to commit rate-less additions.
+              </div>
+            )}
 
             {/* Post-Commit Success Banner */}
             {lastCommittedRecSession && (
@@ -7497,7 +7535,7 @@ export default function InventoryManagement({
                                     min="0"
                                     className="form-control"
                                     style={{ padding: '2px 6px', fontSize: '0.78rem', width: '92px' }}
-                                    placeholder={String(row.purchaseRatePerKg || 0)}
+                                    placeholder={row.purchaseRatePerKg > 0 ? String(row.purchaseRatePerKg) : 'Rate pending'}
                                     value={rateEdit.purchaseRatePerKg ?? ''}
                                     onChange={(e) =>
                                       setRollRateEdits((prev) => ({
@@ -7648,8 +7686,8 @@ export default function InventoryManagement({
                 type="button"
                 className="btn-primary"
                 data-testid="commit-barcode-reconciliation-btn"
-                disabled={recCommitting || recSummary.changedCount === 0}
-                style={{ padding: '12px 24px', fontSize: '0.95rem', opacity: recCommitting || recSummary.changedCount === 0 ? 0.65 : 1 }}
+                disabled={!canCommitReconciliation || blockedRatelessForNonAdmin || recCommitting || recSummary.changedCount === 0}
+                style={{ padding: '12px 24px', fontSize: '0.95rem', opacity: !canCommitReconciliation || blockedRatelessForNonAdmin || recCommitting || recSummary.changedCount === 0 ? 0.65 : 1 }}
                 onClick={handleCommitReconciliation}
               >
                 <CheckCircle2 size={18} /> {recCommitting ? 'Committing Reconciliation…' : 'Commit Reconciliation, Update Ledgers & Generate PDF'}
@@ -7900,10 +7938,7 @@ export default function InventoryManagement({
                         micron: picked?.micron && picked.micron !== '-' ? String(picked.micron) : prev.micron,
                         widthMm: picked?.widthMm && picked.widthMm !== '-' ? String(picked.widthMm) : prev.widthMm,
                         vendorName: picked?.lastVendor || prev.vendorName,
-                        purchaseRatePerKg:
-                          Number(picked?.unitPrice || picked?.purchaseRatePerKg || 0) > 0
-                            ? String(picked.unitPrice || picked.purchaseRatePerKg)
-                            : prev.purchaseRatePerKg,
+                        purchaseRatePerKg: prev.purchaseRatePerKg,
                         locationBay: picked?.location || prev.locationBay
                       }));
                     }}
@@ -8145,7 +8180,11 @@ export default function InventoryManagement({
                         {Number(c.deltaQtyKg) >= 0 ? `+${Number(c.deltaQtyKg).toFixed(2)}` : Number(c.deltaQtyKg).toFixed(2)}
                       </td>
                       <td>
-                        <div>{Number(c.ratePerKg) > 0 ? `₹ ${Number(c.ratePerKg).toFixed(2)}/kg` : 'Pending'}</div>
+                        <div>
+                          {(c.ratePendingEntry || (Number(c.deltaQtyKg) > 0 && !(Number(c.ratePerKg) > 0)))
+                            ? <span style={{ color: '#d97706', fontWeight: '700' }}>Rate pending</span>
+                            : (Number(c.ratePerKg) > 0 ? `₹ ${Number(c.ratePerKg).toFixed(2)}/kg` : '—')}
+                        </div>
                         {(c.vendorName || c.invoiceNo) && (
                           <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
                             {c.vendorName || '—'}{c.invoiceNo ? ` · Inv: ${c.invoiceNo}` : ''}
@@ -11174,7 +11213,9 @@ export default function InventoryManagement({
                 adjQtyKg: 0,
                 ratePerKg: rate,
                 unitPrice: rate,
-                totalValue: sub.availableQtyKg * rate,
+                totalValue: (sub.purchaseValuation !== undefined && sub.purchaseValuation !== null && Number.isFinite(Number(sub.purchaseValuation)))
+                  ? Number(sub.purchaseValuation)
+                  : sub.availableQtyKg * rate,
                 barcode: barcodeVal,
                 batchNo: sub.lastBatch || `BATCH-${sub.id}`,
                 status: 'In Stock',
@@ -12308,7 +12349,7 @@ export default function InventoryManagement({
                                   <div style={{ fontSize: '0.72rem', color: tx.ratePendingEntry ? '#b45309' : 'var(--text-muted)' }}>
                                     {tx.ratePendingEntry ? 'Rate pending' : `₹ ${((tx.ratePerKg ?? 0)).toFixed(2)}/${unitStr}`}
                                   </div>
-                                  {tx.isReconciliationAdded && (
+                                  {tx.isReconciliationAdded && canCommitReconciliation && (
                                     <button
                                       type="button"
                                       className="btn-secondary"

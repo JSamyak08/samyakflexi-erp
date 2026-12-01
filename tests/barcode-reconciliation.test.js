@@ -370,3 +370,157 @@ test('recalculateItemAfterReconciliation keeps rate on deduction and weights rat
   assert.equal(res.unitPrice, 110);
   assert.equal(res.purchaseValuation, 22000);
 });
+
+test('planBarcodeReconciliationCommit blocks Operators and other unauthorized roles from committing', () => {
+  const rows = buildReconciliationRollRows({
+    inventoryRolls: sampleRolls,
+    inventory: sampleInventory,
+    includeZeroAndHold: false
+  });
+  for (const role of ['Printing Operator', 'Shop Floor Operator', 'Production Manager', 'Sales Manager', '']) {
+    const plan = planBarcodeReconciliationCommit({
+      rollRows: rows,
+      physicalCounts: { 'RM-BC-101': 240 },
+      inventory: sampleInventory,
+      inventoryRolls: sampleRolls,
+      actor: 'Test User',
+      actorRole: role
+    });
+    assert.equal(plan.ok, false, `Role "${role}" must be rejected`);
+    assert.match(plan.errors.join('\n'), /Admin, Store Manager, or Plant Manager/i);
+  }
+});
+
+test('planBarcodeReconciliationCommit allows rate-less additions ONLY for Admin and stores 0 / Rate pending (not item unitPrice)', () => {
+  const rows = buildReconciliationRollRows({
+    inventoryRolls: sampleRolls,
+    inventory: sampleInventory,
+    includeZeroAndHold: false
+  });
+
+  const draftNoRate = {
+    itemId: 'INVT-PET-12',
+    filmType: 'PET',
+    micron: 12,
+    widthMm: 1000,
+    netWeightKg: 50,
+    purchaseRatePerKg: ''
+  };
+
+  // Store Manager cannot commit a rate-less new roll
+  const smBlocked = planBarcodeReconciliationCommit({
+    rollRows: rows,
+    pendingAddedRolls: [draftNoRate],
+    inventory: sampleInventory,
+    inventoryRolls: sampleRolls,
+    actor: 'Store User',
+    actorRole: 'Store Manager',
+    sessionId: 'REC-20261201-000001'
+  });
+  assert.equal(smBlocked.ok, false);
+  assert.match(smBlocked.errors.join('\n'), /can only be committed by an Admin/i);
+
+  // Store Manager cannot commit a rate-less existing-roll surplus either
+  const zeroRateRoll = {
+    ...sampleRolls[0],
+    id: 'RM-BC-000',
+    barcodeId: 'RM-BC-000',
+    availableWeightKg: 20,
+    netWeightKg: 20,
+    purchaseRatePerKg: 0
+  };
+  const zeroRows = buildReconciliationRollRows({
+    inventoryRolls: [zeroRateRoll],
+    inventory: sampleInventory,
+    includeZeroAndHold: false
+  });
+  const smSurplusBlocked = planBarcodeReconciliationCommit({
+    rollRows: zeroRows,
+    physicalCounts: { 'RM-BC-000': 35 },
+    inventory: sampleInventory,
+    inventoryRolls: [zeroRateRoll],
+    actor: 'Store User',
+    actorRole: 'Store Manager',
+    sessionId: 'REC-20261201-000002'
+  });
+  assert.equal(smSurplusBlocked.ok, false);
+  assert.match(smSurplusBlocked.errors.join('\n'), /can only be committed by an Admin/i);
+
+  // Store Manager WITH explicit rate succeeds
+  const smAllowed = planBarcodeReconciliationCommit({
+    rollRows: rows,
+    pendingAddedRolls: [{ ...draftNoRate, purchaseRatePerKg: 140 }],
+    inventory: sampleInventory,
+    inventoryRolls: sampleRolls,
+    actor: 'Store User',
+    actorRole: 'Store Manager',
+    sessionId: 'REC-20261201-000003',
+    generateBarcodeFn: () => 'RM-BC-20261201-8888'
+  });
+  assert.equal(smAllowed.ok, true);
+
+  // Admin commits rate-less addition -> stores 0 / ratePendingEntry: true (NOT item's ₹120 unitPrice) and does not inflate valuation
+  const adminOk = planBarcodeReconciliationCommit({
+    rollRows: rows,
+    pendingAddedRolls: [draftNoRate],
+    inventory: sampleInventory,
+    inventoryRolls: sampleRolls,
+    actor: 'Samyak Admin',
+    actorRole: 'Admin',
+    sessionId: 'REC-20261201-000004',
+    generateBarcodeFn: () => 'RM-BC-20261201-9999'
+  });
+  assert.equal(adminOk.ok, true);
+  assert.equal(adminOk.reconciliationNo, 'REC-20261201-000004');
+  assert.equal(adminOk.newRolls[0].purchaseRatePerKg, 0);
+  assert.equal(adminOk.newRolls[0].unitPrice, 0);
+  assert.equal(adminOk.newRolls[0].ratePendingEntry, true);
+
+  const adj = adminOk.newAdjustments[0];
+  assert.equal(adj.id, 'ADJ-REC-NEW-REC-20261201-000004-0');
+  assert.equal(adj.purchaseRatePerKg, 0);
+  assert.equal(adj.unitPrice, 0);
+  assert.equal(adj.ratePerKg, 0);
+  assert.equal(adj.ratePendingEntry, true);
+
+  const chg = adminOk.sessionRecord.changes[0];
+  assert.equal(chg.ratePerKg, 0);
+  assert.equal(chg.ratePendingEntry, true);
+  assert.equal(chg.valuationAfter, 0);
+  assert.equal(chg.valuationDelta, 0);
+
+  // INVT-PET-12 was 350 @ 120 = 42,000; adding 50 kg rate-less makes 400 kg with valuation STILL 42,000 (not 48,000)
+  const petItem = adminOk.updatedInventoryItems.find((i) => i.id === 'INVT-PET-12');
+  assert.equal(petItem.availableQtyKg, 400);
+  assert.equal(petItem.purchaseValuation, 42000);
+});
+
+test('Rounding preserves exact total valuation (e.g. 450 kg with 58,000 valuation & unitPrice 128.89 does not become 58,000.50)', () => {
+  // Case A: 350 @ 120 (42,000) + 100 @ 160 (16,000) = 450 kg, 58,000 valuation -> unitPrice = 128.89
+  const res = recalculateItemAfterReconciliation({
+    item: { availableQtyKg: 350, unitPrice: 120, purchaseValuation: 42000 },
+    changes: [{ deltaQtyKg: 100, ratePerKg: 160 }]
+  });
+  assert.equal(res.availableQtyKg, 450);
+  assert.equal(res.unitPrice, 128.89);
+  assert.equal(res.purchaseValuation, 58000);
+
+  // Case B: 200 @ 100 (20,000) + 250 pending -> later rate entered @ 152 (38,000) => 450 kg @ 128.89, total 58,000
+  const deferredItem = {
+    id: 'INVT-ROUND',
+    availableQtyKg: 450,
+    unitPrice: 44.44,
+    purchaseRatePerKg: 44.44,
+    purchaseValuation: 20000
+  };
+  const deferredUpdate = applyReconciliationPurchaseDetailsUpdate({
+    adjustment: { id: 'ADJ-R1', qtyKg: 250, purchaseRatePerKg: 0, ratePendingEntry: true },
+    item: deferredItem,
+    inventoryRolls: [],
+    vendorName: 'SRF',
+    purchaseRatePerKg: 152,
+    actor: 'Admin'
+  });
+  assert.equal(deferredUpdate.updatedItem.unitPrice, 128.89);
+  assert.equal(deferredUpdate.updatedItem.purchaseValuation, 58000);
+});

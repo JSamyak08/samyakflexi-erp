@@ -21,6 +21,7 @@ import { findRetiredBarcode } from './barcodeRegistry.js';
 export const RECONCILIATION_DEDUCTED_LABEL = 'Deducted in Physical Reconciliation';
 export const RECONCILIATION_ADDED_LABEL = 'Added in Physical Reconciliation';
 export const RECONCILIATION_SESSION_TYPE = 'reconciliation_session';
+export const RECONCILIATION_COMMIT_ROLES = ['Admin', 'Store Manager', 'Plant Manager'];
 
 const round2 = (value) => {
   const num = Number(value);
@@ -33,6 +34,37 @@ const toNum = (value, fallback = 0) => {
 };
 
 const cleanText = (value) => String(value ?? '').trim();
+
+function normalizedRoleList(roleOrRoles) {
+  const rawList = Array.isArray(roleOrRoles) ? roleOrRoles : [roleOrRoles];
+  return rawList
+    .flat()
+    .map((r) => cleanText(r).toLowerCase())
+    .filter(Boolean);
+}
+
+export function canRoleCommitReconciliation(roleOrRoles) {
+  const roles = normalizedRoleList(roleOrRoles);
+  return roles.some((r) =>
+    r === 'admin' ||
+    r === 'superadmin' ||
+    r === 'store manager' ||
+    r === 'plant manager'
+  );
+}
+
+export function isAdminCommitRole(roleOrRoles) {
+  const roles = normalizedRoleList(roleOrRoles);
+  return roles.some((r) => r === 'admin' || r === 'superadmin');
+}
+
+export function createReconciliationSessionId(now = new Date()) {
+  const when = now instanceof Date ? now : new Date(now || Date.now());
+  const isoNow = Number.isFinite(when.getTime()) ? when.toISOString() : new Date().toISOString();
+  const ymd = isoNow.slice(0, 10).replace(/-/g, '');
+  const rand = Math.floor(100000 + Math.random() * 900000);
+  return `REC-${ymd}-${rand}`;
+}
 
 export function isReconciliationSessionRecord(row) {
   return cleanText(row?.recordType).toLowerCase() === RECONCILIATION_SESSION_TYPE;
@@ -388,36 +420,43 @@ export function generateUniqueReconciliationBarcode(
  */
 export function recalculateItemAfterReconciliation({ item, changes = [] } = {}) {
   let qty = round2(Math.max(0, toNum(item?.availableQtyKg, 0)));
-  let rate = round2(Math.max(0, toNum(item?.unitPrice ?? item?.purchaseRatePerKg, 0)));
+  const rawRate = Math.max(0, toNum(item?.unitPrice ?? item?.purchaseRatePerKg, 0));
+  const explicitVal = item?.purchaseValuation !== undefined && item?.purchaseValuation !== null && item?.purchaseValuation !== ''
+    ? Number(item.purchaseValuation)
+    : NaN;
+  let totalValue = qty > 0 && Number.isFinite(explicitVal) && explicitVal >= 0
+    ? explicitVal
+    : qty * rawRate;
+  let exactRate = qty > 0 ? totalValue / qty : rawRate;
 
   // Process deductions first so remaining base stock before new additions is weighted accurately
   const deductions = (changes || []).filter((c) => c.deltaQtyKg < 0);
   const additions = (changes || []).filter((c) => c.deltaQtyKg > 0);
 
   for (const d of deductions) {
-    qty = round2(Math.max(0, qty + d.deltaQtyKg));
+    const dedKg = Math.min(qty, Math.abs(round2(d.deltaQtyKg)));
+    qty = round2(Math.max(0, qty - dedKg));
+    totalValue = qty <= 0 ? 0 : Math.max(0, totalValue - dedKg * exactRate);
   }
 
   for (const a of additions) {
     const addKg = round2(a.deltaQtyKg);
     if (addKg <= 0) continue;
-    const addRate = round2(Math.max(0, toNum(a.ratePerKg, 0)));
+    const addRate = Math.max(0, toNum(a.ratePerKg, 0));
+    const nextQty = round2(qty + addKg);
     if (addRate > 0) {
-      const currentValue = qty * rate;
-      const addedValue = addKg * addRate;
-      const nextQty = round2(qty + addKg);
-      rate = nextQty > 0 ? round2((currentValue + addedValue) / nextQty) : addRate;
-      qty = nextQty;
-    } else {
-      qty = round2(qty + addKg);
+      totalValue = totalValue + addKg * addRate;
     }
+    qty = nextQty;
+    exactRate = qty > 0 ? totalValue / qty : addRate;
   }
 
-  const valuation = round2(qty * rate);
+  const finalRate = qty > 0 ? round2(totalValue / qty) : round2(exactRate);
+  const valuation = qty > 0 ? round2(totalValue) : 0;
   return {
     availableQtyKg: qty,
-    unitPrice: rate,
-    purchaseRatePerKg: rate,
+    unitPrice: finalRate,
+    purchaseRatePerKg: finalRate,
     purchaseValuation: valuation
   };
 }
@@ -460,6 +499,8 @@ export function planBarcodeReconciliationCommit({
   notes = '',
   actor = '',
   actorRole = '',
+  actorRoles = null,
+  sessionId = '',
   now = new Date(),
   deletedBarcodes = [],
   generateBarcodeFn = generateBarcodeId
@@ -469,7 +510,22 @@ export function planBarcodeReconciliationCommit({
   const stamp = Number.isFinite(when.getTime()) ? when.getTime() : Date.now();
   const ymd = isoNow.slice(0, 10).replace(/-/g, '');
   const randSuffix = String(Math.floor(1000 + (stamp % 9000)));
-  const reconciliationNo = `REC-${ymd}-${randSuffix}`;
+  const reconciliationNo = cleanText(sessionId) || `REC-${ymd}-${randSuffix}`;
+
+  const effectiveRoles = [
+    ...(Array.isArray(actorRoles) ? actorRoles : []),
+    ...(cleanText(actorRole) ? [cleanText(actorRole)] : [])
+  ];
+  const isAuthorizedCommitRole = canRoleCommitReconciliation(effectiveRoles);
+  const isAdminActor = isAdminCommitRole(effectiveRoles);
+
+  if (!isAuthorizedCommitRole) {
+    return {
+      ok: false,
+      errors: ['Only Admin, Store Manager, or Plant Manager can commit barcode stock reconciliation.'],
+      changedCount: 0
+    };
+  }
 
   const errors = [];
   const rollPatches = [];
@@ -477,6 +533,7 @@ export function planBarcodeReconciliationCommit({
   const newAdjustments = [];
   const changeEntries = [];
   const changesByItemId = new Map();
+  let hasRatelessAddition = false;
 
   // Track used barcodes & working inventory to keep new IDs guaranteed unique
   const workingRolls = [...(inventoryRolls || [])];
@@ -505,6 +562,10 @@ export function planBarcodeReconciliationCommit({
         ? round2(Math.max(0, toNum(edit.purchaseRatePerKg, baseRate)))
         : baseRate;
     const effectiveRate = isDeduction ? baseRate : editedRate;
+    const isRatePendingAddition = !isDeduction && !(effectiveRate > 0);
+    if (isRatePendingAddition) {
+      hasRatelessAddition = true;
+    }
     const effectiveVendor = cleanText(edit.vendorName) || row.vendorName || '';
     const effectiveInvoice = cleanText(edit.invoiceNo) || row.invoiceNo || '';
     const effectiveBatch = cleanText(edit.batchNo) || row.batchNo || '';
@@ -540,7 +601,7 @@ export function planBarcodeReconciliationCommit({
       }
     });
 
-    const adjId = `ADJ-REC-${stamp}-${i}`;
+    const adjId = `ADJ-REC-${reconciliationNo}-${i}`;
     const adjType = isDeduction ? RECONCILIATION_DEDUCTED_LABEL : RECONCILIATION_ADDED_LABEL;
     const actionKind = isRemoval ? 'removed' : isDeduction ? 'deducted' : 'added_qty';
 
@@ -567,9 +628,10 @@ export function planBarcodeReconciliationCommit({
       rollKgBefore: beforeQty,
       rollKgAfter: afterQty,
       barcode: row.barcode,
-      purchaseRatePerKg: effectiveRate,
-      unitPrice: effectiveRate,
-      ratePerKg: effectiveRate,
+      purchaseRatePerKg: isRatePendingAddition ? 0 : effectiveRate,
+      unitPrice: isRatePendingAddition ? 0 : effectiveRate,
+      ratePerKg: isRatePendingAddition ? 0 : effectiveRate,
+      ratePendingEntry: isRatePendingAddition,
       vendorName: effectiveVendor,
       invoiceNo: effectiveInvoice,
       batchNo: effectiveBatch,
@@ -599,7 +661,8 @@ export function planBarcodeReconciliationCommit({
       beforeQtyKg: beforeQty,
       afterQtyKg: afterQty,
       deltaQtyKg: delta,
-      ratePerKg: effectiveRate,
+      ratePerKg: isRatePendingAddition ? 0 : effectiveRate,
+      ratePendingEntry: isRatePendingAddition,
       valuationBefore: valBefore,
       valuationAfter: valAfter,
       valuationDelta: round2(valAfter - valBefore),
@@ -613,7 +676,10 @@ export function planBarcodeReconciliationCommit({
 
     if (row.itemId) {
       if (!changesByItemId.has(row.itemId)) changesByItemId.set(row.itemId, []);
-      changesByItemId.get(row.itemId).push({ deltaQtyKg: delta, ratePerKg: effectiveRate || itemRate });
+      changesByItemId.get(row.itemId).push({
+        deltaQtyKg: delta,
+        ratePerKg: isRatePendingAddition ? 0 : (effectiveRate || itemRate)
+      });
     }
   }
 
@@ -638,22 +704,17 @@ export function planBarcodeReconciliationCommit({
     }
 
     let matchedItem = resolveItemForAddedRoll(added, workingInventory);
-    const rate = round2(
-      Math.max(
-        0,
-        toNum(
-          added.purchaseRatePerKg !== '' && added.purchaseRatePerKg !== undefined
-            ? added.purchaseRatePerKg
-            : matchedItem?.unitPrice ?? matchedItem?.purchaseRatePerKg,
-          0
-        )
-      )
-    );
-    const hasExplicitRate =
+    const parsedExplicit =
       added.purchaseRatePerKg !== '' &&
       added.purchaseRatePerKg !== undefined &&
-      added.purchaseRatePerKg !== null &&
-      toNum(added.purchaseRatePerKg, 0) > 0;
+      added.purchaseRatePerKg !== null
+        ? toNum(added.purchaseRatePerKg, NaN)
+        : NaN;
+    const hasExplicitRate = Number.isFinite(parsedExplicit) && round2(parsedExplicit) > 0;
+    const rate = hasExplicitRate ? round2(parsedExplicit) : 0;
+    if (!hasExplicitRate) {
+      hasRatelessAddition = true;
+    }
 
     const barcode =
       cleanText(added.barcode) ||
@@ -725,13 +786,15 @@ export function planBarcodeReconciliationCommit({
       invoiceNo,
       batchNo,
       purchaseRatePerKg: rate,
+      unitPrice: rate,
+      ratePendingEntry: !hasExplicitRate,
       remarks: cleanText(added.notes || notes) || `Added in Physical Reconciliation (${reconciliationNo})`,
       stationId: 'PHYSICAL_RECONCILIATION'
     };
     workingRolls.push(newRollObj);
     newRolls.push(newRollObj);
 
-    const adjId = `ADJ-REC-NEW-${stamp}-${j}`;
+    const adjId = `ADJ-REC-NEW-${reconciliationNo}-${j}`;
     newAdjustments.push({
       id: adjId,
       reconciliationId: reconciliationNo,
@@ -785,6 +848,7 @@ export function planBarcodeReconciliationCommit({
       afterQtyKg: kg,
       deltaQtyKg: kg,
       ratePerKg: rate,
+      ratePendingEntry: !hasExplicitRate,
       valuationBefore: 0,
       valuationAfter: valAfter,
       valuationDelta: valAfter,
@@ -802,6 +866,10 @@ export function planBarcodeReconciliationCommit({
         ratePerKg: hasExplicitRate ? rate : 0
       });
     }
+  }
+
+  if (hasRatelessAddition && !isAdminActor) {
+    errors.push('Rate-less stock additions can only be committed by an Admin. Enter a positive Purchase Rate (₹/kg) or ask an Admin to commit.');
   }
 
   if (errors.length > 0) {
@@ -825,7 +893,13 @@ export function planBarcodeReconciliationCommit({
   const nextInventoryList = workingInventory.map((item) => {
     const qtyBefore = round2(Math.max(0, toNum(item.availableQtyKg, 0)));
     const rateBefore = round2(Math.max(0, toNum(item.unitPrice ?? item.purchaseRatePerKg, 0)));
-    const valBefore = round2(qtyBefore * rateBefore);
+    const explicitBeforeVal =
+      item?.purchaseValuation !== undefined && item?.purchaseValuation !== null && item?.purchaseValuation !== ''
+        ? Number(item.purchaseValuation)
+        : NaN;
+    const valBefore = qtyBefore > 0 && Number.isFinite(explicitBeforeVal) && explicitBeforeVal >= 0
+      ? round2(explicitBeforeVal)
+      : round2(qtyBefore * rateBefore);
     totalInventoryKgBefore += qtyBefore;
     totalInventoryValuationBefore += valBefore;
 
@@ -968,8 +1042,12 @@ export function applyReconciliationPurchaseDetailsUpdate({
   let updatedItem = null;
   if (item) {
     const qty = round2(Math.max(0, toNum(item.availableQtyKg, 0)));
-    const curRate = round2(Math.max(0, toNum(item.unitPrice ?? item.purchaseRatePerKg, 0)));
-    const curVal = qty * curRate;
+    const curRate = Math.max(0, toNum(item.unitPrice ?? item.purchaseRatePerKg, 0));
+    const explicitCurVal =
+      item?.purchaseValuation !== undefined && item?.purchaseValuation !== null && item?.purchaseValuation !== ''
+        ? Number(item.purchaseValuation)
+        : NaN;
+    const curVal = qty > 0 && Number.isFinite(explicitCurVal) && explicitCurVal >= 0 ? explicitCurVal : qty * curRate;
     const rateDelta = parsedRate - oldRate;
     const adjustedVal = Math.max(0, round2(curVal + addedKg * rateDelta));
     const nextUnitPrice = qty > 0 ? round2(adjustedVal / qty) : parsedRate;
@@ -977,7 +1055,7 @@ export function applyReconciliationPurchaseDetailsUpdate({
       ...item,
       unitPrice: nextUnitPrice,
       purchaseRatePerKg: nextUnitPrice,
-      purchaseValuation: round2(qty * nextUnitPrice),
+      purchaseValuation: qty > 0 ? adjustedVal : 0,
       ...(nextVendor ? { lastVendor: nextVendor } : {})
     };
   }

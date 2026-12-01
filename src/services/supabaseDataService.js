@@ -1024,6 +1024,9 @@ export function mapInventoryItemToDbPayload(item) {
     allocatedQtyKg: clean.allocatedQtyKg,
     reorderLevelKg: clean.reorderLevelKg,
     unitPrice: clean.unitPrice,
+    ...(clean.purchaseValuation !== undefined && clean.purchaseValuation !== null && Number.isFinite(Number(clean.purchaseValuation))
+      ? { purchaseValuation: Number(clean.purchaseValuation) }
+      : {}),
     unit: clean.unit,
     density: clean.density,
     location: clean.location,
@@ -2703,6 +2706,47 @@ export async function setInventoryRollAvailability(barcodeId, { availableWeightK
   if (qcStatus) patch.qc_status = qcStatus;
   const { error } = await supabase.from('inventory_rolls').update(patch).eq('barcode_id', barcodeId);
   if (error) handleSupabaseError(error, 'inventory_rolls');
+}
+
+export async function commitBarcodeReconciliationRpc(plan) {
+  if (!isSupabaseConfigured()) {
+    throw new Error('Cannot commit reconciliation: Supabase database connection is not available.');
+  }
+  await ensureValidSession();
+  const payload = {
+    reconciliationNo: plan?.reconciliationNo,
+    rollPatches: plan?.rollPatches || [],
+    newRolls: plan?.newRolls || [],
+    newInventoryItems: plan?.newInventoryItems || [],
+    updatedInventoryItems: plan?.updatedInventoryItems || [],
+    newAdjustments: plan?.newAdjustments || [],
+    sessionRecord: plan?.sessionRecord || {}
+  };
+  const { data, error } = await supabase.rpc('commit_barcode_reconciliation', { p_payload: payload });
+  if (error) handleSupabaseError(error, 'commit_barcode_reconciliation');
+  return data;
+}
+
+export async function updateReconciliationPurchaseDetailsRpc({
+  updatedAdjustment,
+  updatedSession = null,
+  updatedRoll = null,
+  updatedItem = null
+}) {
+  if (!isSupabaseConfigured()) {
+    throw new Error('Cannot update purchase details: Supabase database connection is not available.');
+  }
+  await ensureValidSession();
+  const { data, error } = await supabase.rpc('update_reconciliation_purchase_details', {
+    p_payload: {
+      updatedAdjustment,
+      updatedSession,
+      updatedRoll,
+      updatedItem
+    }
+  });
+  if (error) handleSupabaseError(error, 'update_reconciliation_purchase_details');
+  return data;
 }
 
 // ============================================================================

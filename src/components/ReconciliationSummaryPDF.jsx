@@ -259,7 +259,9 @@ export default function ReconciliationSummaryPDF({ record, onClose }) {
                       </td>
                       <td>
                         <div style={{ fontWeight: '700' }}>
-                          {Number(c.ratePerKg) > 0 ? `₹ ${Number(c.ratePerKg).toFixed(2)}/kg` : 'Rate pending'}
+                          {(c.ratePendingEntry || (delta > 0 && !(Number(c.ratePerKg) > 0)))
+                            ? 'Rate pending'
+                            : (Number(c.ratePerKg) > 0 ? `₹ ${Number(c.ratePerKg).toFixed(2)}/kg` : '₹ 0.00/kg')}
                         </div>
                         {(c.vendorName || c.invoiceNo) && (
                           <div style={{ fontSize: '6.8pt', color: '#475569' }}>
