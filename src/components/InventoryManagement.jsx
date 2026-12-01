@@ -115,6 +115,7 @@ import { canSeeInkCosting, isInkCostItem } from '../utils/inkCostVisibility';
 import { canDeleteInwardQcInspection, canManageInwardGrn, cancelInwardGrn, deleteInwardQcBlockReason, grnChangeBlockReason, isGrnDeleted, receiptKg, rollsForGrn } from '../services/grnLifecycle';
 import { supabase } from '../services/supabaseClient';
 import { fetchPayloadRecords, replacePayloadRecords, describeSaveError, payloadRow } from '../services/businessRecords';
+import { chunkValues, paginateQuery } from '../utils/supabasePagination';
 import {
   correctionUnit,
   formatStockKg,
@@ -680,16 +681,30 @@ export default function InventoryManagement({
       .filter(Boolean);
 
     const queries = [
-      supabase.from('inventory_ledger_entries').select('*').in('stock_item_id', ids)
+      paginateQuery(() =>
+        supabase
+          .from('inventory_ledger_entries')
+          .select('*')
+          .in('stock_item_id', ids)
+          .order('id', { ascending: true })
+      )
     ];
-    if (rollCodes.length > 0 && rollCodes.length <= 150) {
-      queries.push(supabase.from('inventory_ledger_entries').select('*').in('barcode', rollCodes));
-    }
+    chunkValues(rollCodes, 150).forEach((batch) => {
+      queries.push(
+        paginateQuery(() =>
+          supabase
+            .from('inventory_ledger_entries')
+            .select('*')
+            .in('barcode', batch)
+            .order('id', { ascending: true })
+        )
+      );
+    });
 
     Promise.all(queries)
       .then((results) => {
         if (cancelled) return;
-        const combined = results.flatMap((r) => r.data || []);
+        const combined = results.flat();
         const seen = new Set();
         const deduped = combined.filter((row) => {
           if (!row || !row.id || seen.has(row.id)) return false;
@@ -5061,8 +5076,9 @@ export default function InventoryManagement({
     }
     setBulkImporting(true);
     try {
-      const { data: existingItems, error: existingItemError } = await supabase.from('inventory').select('id');
-      if (existingItemError) throw existingItemError;
+      const existingItems = await paginateQuery(() =>
+        supabase.from('inventory').select('id').order('id', { ascending: true })
+      );
       reassignNewInventoryIds(payload, {
         existingIds: (existingItems || []).map((row) => row.id),
         updatingIds: (bulkPlan.groups || [])
@@ -5070,8 +5086,9 @@ export default function InventoryManagement({
           .map((group) => group.plannedId)
       });
       if (payload.rolls.length > 0) {
-        const { data: existingRolls, error: existingRollError } = await supabase.from('inventory_rolls').select('barcode_id');
-        if (existingRollError) throw existingRollError;
+        const existingRolls = await paginateQuery(() =>
+          supabase.from('inventory_rolls').select('barcode_id').order('barcode_id', { ascending: true })
+        );
         const takenBarcodes = new Set((existingRolls || []).map((row) => String(row.barcode_id || '').trim().toLowerCase()).filter(Boolean));
         const clashes = payload.rolls.filter((roll) => takenBarcodes.has(String(roll.barcodeId || '').trim().toLowerCase()));
         const deletedRolls = [];

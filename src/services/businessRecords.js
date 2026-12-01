@@ -7,6 +7,7 @@
 import { toDatabaseTimestamp } from '../utils/dbDates.js';
 import { normalizePressQueue } from '../utils/pressQueueReorder.js';
 import { preserveLegacyScrapFields } from '../utils/scrapIdentity.js';
+import { paginateQuery } from '../utils/supabasePagination.js';
 import {
   applyScrapFilters,
   applyScrapServerPlan,
@@ -249,9 +250,10 @@ export function rowsMissingFrom(existingIds, rows) {
 }
 
 async function existingIds(supabase, table, column = 'id') {
-  const { data, error } = await supabase.from(table).select(column);
-  if (error) throw error;
-  return (data || []).map((row) => row[column]).filter(Boolean);
+  const data = await paginateQuery(() =>
+    supabase.from(table).select(column).order(column, { ascending: true })
+  );
+  return data.map((row) => row[column]).filter(Boolean);
 }
 
 function dedupeBy(rows, key) {
@@ -282,9 +284,14 @@ async function insertMissing(supabase, table, rows, onConflict = 'id') {
 }
 
 export async function fetchPayloadRecords(supabase, table) {
-  const { data, error } = await supabase.from(table).select('id, payload').order('created_at', { ascending: false });
-  if (error) throw error;
-  return (data || []).map((row) => ({ ...(row.payload || {}), id: row.payload?.id || row.id }));
+  const data = await paginateQuery(() =>
+    supabase
+      .from(table)
+      .select('id, payload')
+      .order('created_at', { ascending: false, nullsFirst: false })
+      .order('id', { ascending: true })
+  );
+  return data.map((row) => ({ ...(row.payload || {}), id: row.payload?.id || row.id }));
 }
 
 async function countPayloadRows(supabase, table) {
@@ -330,10 +337,14 @@ export async function fetchScrapStoreItems(supabase, filters = {}, context = bui
     return finish(rows, 'all');
   }
   try {
-    let query = supabase.from('sfg_scrap_items').select('id, payload').order('created_at', { ascending: false });
-    query = applyScrapServerPlan(query, plan);
-    const { data, error } = await query;
-    if (error) throw error;
+    const data = await paginateQuery(() => applyScrapServerPlan(
+      supabase
+        .from('sfg_scrap_items')
+        .select('id, payload')
+        .order('created_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true }),
+      plan
+    ));
     return finish(payloadRows(data), 'server');
   } catch (err) {
     console.warn('[scrap store] server filter failed; filtering the full scrap store instead.', err?.message || err);
