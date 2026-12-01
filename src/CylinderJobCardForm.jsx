@@ -323,7 +323,7 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
     partyName: '',
     invoiceTo: 'Samyak International Ltd',
     variant: '',
-    printing: 'Reverse',
+    printing: '',
     pouchOpenWidth: '',
     pouchHeight: '',
     numberOfCylinders: '',
@@ -640,7 +640,7 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
         trackerLine: customData.trackerLine || 'Yes',
         specialInstructions: customData.specialInstructions || '',
         variant: customData.variant || 'Standard',
-        printing: customData.printing || 'Reverse',
+        printing: String(customData.printing || '').trim(),
         invoiceTo: customData.invoiceTo || 'Samyak International Ltd',
         shellSize: customData.shellSize || `${faceLengthNum} mm`,
         petSize: customData.petSize || `${faceLengthNum + 10} mm`,
@@ -694,7 +694,7 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
         approvedHeadName: customData.approvedHeadName || '',
         approvedHeadDate: customData.approvedHeadDate || '',
         variant: customData.variant || 'Standard',
-        printing: customData.printing || 'Reverse',
+        printing: String(customData.printing || '').trim(),
         invoiceTo: customData.invoiceTo || 'Samyak International Ltd',
         shellSize: customData.shellSize || `${faceLengthNum} mm`,
         petSize: customData.petSize || `${faceLengthNum + 10} mm`,
@@ -1128,10 +1128,11 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
             <SearchableSelect 
               className="form-control" 
               name="printing" 
-              value={formData.printing || 'Reverse'} 
+              value={formData.printing || ''} 
               onChange={handleChange}
               triggerStyle={{ fontWeight: '700', background: '#ffffff' }}
             >
+              <option value="">-- Select Reverse or Surface --</option>
               <option value="Reverse">Reverse (Standard Flexible Packaging)</option>
               <option value="Surface">Surface</option>
               <option value="Surface Gloss">Surface Gloss</option>

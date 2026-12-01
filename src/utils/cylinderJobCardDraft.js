@@ -82,7 +82,7 @@ export function buildCylinderJobCardDraft(initialData, matchingJM) {
       partyName: src.clientGroup || src.partyName || src.clientName || '',
       invoiceTo: src.invoiceTo || 'Samyak International Ltd',
       variant: src.variant || '',
-      printing: src.printing || 'Reverse',
+      printing: src.printing || '',
       pouchOpenWidth: rawPouchOpenWidth ? (String(rawPouchOpenWidth).includes('mm') ? rawPouchOpenWidth : `${rawPouchOpenWidth} mm`) : '',
       pouchHeight: rawPouchHeight ? (String(rawPouchHeight).includes('mm') ? rawPouchHeight : `${rawPouchHeight} mm`) : '',
       numberOfCylinders: src.colorsCount || src.numberOfCylinders ? `${src.colorsCount || src.numberOfCylinders}` : '',

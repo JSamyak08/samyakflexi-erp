@@ -19,9 +19,15 @@ const {
   resolveStageAllowance,
   validateWastageAllowances
 } = await import('../src/utils/wastageAllowances.js');
+const { autoMapCylinderCsvHeaders } = await import('../src/utils/cylinderCost.js');
+const { buildCylinderJobCardDraft } = await import('../src/utils/cylinderJobCardDraft.js');
 
 const migrationSql = fs.readFileSync(
   new URL('../supabase/migrations/20261202100000_wastage_allowances_and_job_printing.sql', import.meta.url),
+  'utf8'
+);
+const validateConstraintSql = fs.readFileSync(
+  new URL('../supabase/manual/20261202_validate_job_masters_printing_constraint.sql', import.meta.url),
   'utf8'
 );
 
@@ -176,6 +182,7 @@ test('migration is idempotent, enforces Admin-only write, hides wastage_allowanc
 
     CREATE TABLE IF NOT EXISTS public.job_masters (
       id text PRIMARY KEY,
+      sku_code text,
       job_name text NOT NULL,
       client_name text NOT NULL,
       printing_process text DEFAULT 'Rotogravure Reverse'::text,
@@ -333,5 +340,38 @@ test('migration is idempotent, enforces Admin-only write, hides wastage_allowanc
   const afterRerun = await db.query(`SELECT setting_value FROM public.system_settings WHERE setting_key = $1`, [WASTAGE_ALLOWANCES_SETTING]);
   assert.equal(JSON.parse(afterRerun.rows[0].setting_value).printing.surfacePct, 2.5);
 
+  // Validate script is read-only by default and VALIDATE CONSTRAINT marks convalidated = true
+  const previewResults = await db.exec(validateConstraintSql);
+  assert.equal(previewResults[0].rows.length, 1);
+  assert.equal(previewResults[0].rows[0].convalidated, false);
+  assert.equal(previewResults[1].rows.length, 0);
+
+  const validateMatch = validateConstraintSql.match(/-- 2\. VALIDATE[\s\S]*?\n(--\s*ALTER TABLE[\s\S]*)$/);
+  assert.ok(validateMatch, 'VALIDATE block missing');
+  const validateStmt = validateMatch[1].replace(/^--\s?/gm, '');
+  await db.exec(validateStmt);
+
+  const validatedCheck = await db.query(
+    `SELECT convalidated FROM pg_constraint WHERE conrelid = 'public.job_masters'::regclass AND conname = 'job_masters_printing_required'`
+  );
+  assert.equal(validatedCheck.rows[0].convalidated, true);
+
   await db.close();
+});
+
+test('CSV bulk upload, cylinder auto-link, and job card draft do not silently default Printing to Reverse', () => {
+  const mapped = autoMapCylinderCsvHeaders(['SKU', 'Job Name', 'Printing']);
+  assert.equal(mapped.printing, 'Printing');
+
+  const emptyDraft = buildCylinderJobCardDraft({ jobName: 'New Job' }, null);
+  assert.equal(emptyDraft.formData.printing, '');
+
+  for (const relPath of [
+    '../src/components/JobMasterDirectory.jsx',
+    '../src/components/CylinderManagement.jsx',
+    '../src/utils/cylinderJobCardDraft.js'
+  ]) {
+    const src = fs.readFileSync(new URL(relPath, import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /printing[^;\n]*\|\|\s*['"]Reverse['"]/, relPath);
+  }
 });

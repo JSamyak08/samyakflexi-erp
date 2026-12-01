@@ -113,6 +113,7 @@ export default function JobMasterDirectory({
   const [bulkParsedHeaders, setBulkParsedHeaders] = useState([]);
   const [bulkParsedRows, setBulkParsedRows] = useState([]);
   const [bulkHeaderMapping, setBulkHeaderMapping] = useState({});
+  const [bulkPrintingOverrides, setBulkPrintingOverrides] = useState({});
   const [bulkAutoCreateCylinders, setBulkAutoCreateCylinders] = useState(true);
 
   // Interactive Link / Create Cylinder Modal State
@@ -198,6 +199,7 @@ export default function JobMasterDirectory({
       costBorneBy: linkingJobMaster.costBorneBy || 'Client (100%)',
       jobMasterId: linkingJobMaster.id,
       job_master_id: linkingJobMaster.id,
+      ...(canonicalJobPrinting(linkingJobMaster.printing) ? { printing: canonicalJobPrinting(linkingJobMaster.printing) } : {}),
       status: 'Active In-Use',
       dispatchedQty: 0,
       utilisationLimit: linkingJobMaster.utilisationLimit || 10000,
@@ -353,13 +355,14 @@ export default function JobMasterDirectory({
       "faceLengthMm",
       "repeatLengthMm",
       "structure",
+      "printing",
       "cylinderCost",
       "engravuresName"
     ];
     const rows = [
-      ["JM-2026-001", "500g Atta Pouch", "Amul Packaging", "6", "1050", "450", "450", "12µ PET / 12µ METPET / 30µ Natural LDPE", "28500", "Janata Engravers"],
-      ["JM-2026-002", "1kg Sugar Bag", "Fortune Foods", "5", "920", "520", "520", "12µ PET / 40µ LLDPE", "24000", "Pioneer Engravures"],
-      ["JM-2026-003", "250g Namkeen Foil", "Haldiram Snacks", "7", "850", "380", "380", "12µ PET / 7µ AL FOIL / 25µ CAST PP", "32000", "Calico Engraving"]
+      ["JM-2026-001", "500g Atta Pouch", "Amul Packaging", "6", "1050", "450", "450", "12µ PET / 12µ METPET / 30µ Natural LDPE", "Reverse", "28500", "Janata Engravers"],
+      ["JM-2026-002", "1kg Sugar Bag", "Fortune Foods", "5", "920", "520", "520", "12µ PET / 40µ LLDPE", "Surface", "24000", "Pioneer Engravures"],
+      ["JM-2026-003", "250g Namkeen Foil", "Haldiram Snacks", "7", "850", "380", "380", "12µ PET / 7µ AL FOIL / 25µ CAST PP", "Reverse", "32000", "Calico Engraving"]
     ];
     const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map(r => r.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(","))].join("\n");
     const encodedUri = encodeURI(csvContent);
@@ -400,6 +403,7 @@ export default function JobMasterDirectory({
 
       setBulkParsedRows(rows);
       setBulkHeaderMapping(autoMapHeadersForJobMaster(headers));
+      setBulkPrintingOverrides({});
       setIsBulkModalOpen(true);
     };
     reader.readAsText(file);
@@ -423,7 +427,8 @@ export default function JobMasterDirectory({
       const faceLengthMm = parseInt(getVal('faceLengthMm')) || 1050;
       const repeatLengthMm = parseInt(getVal('repeatLengthMm')) || 400;
       const structure = getVal('structure') || 'PET 12µ / METPET 12µ / Natural GP LD 35µ';
-      const printingVal = canonicalJobPrinting(getVal('printing')) || 'Reverse';
+      const rawPrinting = bulkPrintingOverrides[idx] !== undefined ? bulkPrintingOverrides[idx] : getVal('printing');
+      const printingVal = canonicalJobPrinting(rawPrinting);
       const cylinderCost = getVal('cylinderCost') || '₹ 0';
       const engravuresName = getVal('engravuresName') || '';
 
@@ -444,6 +449,7 @@ export default function JobMasterDirectory({
         pouchHeight: 150,
         structure,
         printing: printingVal,
+        printingMissing: !printingVal,
         cylinderSku: skuCode,
         cylinderCost,
         costBorneBy: 'Client (100%)',
@@ -452,11 +458,17 @@ export default function JobMasterDirectory({
         creationDate: new Date().toISOString().split('T')[0]
       };
     });
-  }, [bulkParsedRows, bulkHeaderMapping, jobMasters]);
+  }, [bulkParsedRows, bulkHeaderMapping, bulkPrintingOverrides, jobMasters]);
 
   const handleConfirmBulkUploadJobMasters = async () => {
     if (bulkPreviewJobs.length === 0) {
       alert("No valid Job Masters to import.");
+      return;
+    }
+
+    const missingPrintingRows = bulkPreviewJobs.filter(job => !canonicalJobPrinting(job.printing));
+    if (missingPrintingRows.length > 0) {
+      alert(`Printing (Reverse or Surface) is required for every Job Master row (${missingPrintingRows.length} row(s) missing Printing).`);
       return;
     }
 
@@ -513,6 +525,7 @@ export default function JobMasterDirectory({
           engravuresName: job.engravuresName,
           jobMasterId: job.id,
           job_master_id: job.id,
+          printing: job.printing,
           status: 'Active In-Use',
           dispatchedQty: 0,
           utilisationLimit: job.utilisationLimit || 10000
@@ -1375,7 +1388,7 @@ export default function JobMasterDirectory({
       approvedHeadName: job.approvedHeadName || (linkedCyl?.approvedHeadName || ''),
       approvedHeadDate: job.approvedHeadDate || (linkedCyl?.approvedHeadDate || ''),
       variant: job.variant || 'Standard',
-      printing: job.printing || 'Reverse',
+      printing: canonicalJobPrinting(job.printing) || job.printing || '',
       invoiceTo: job.invoiceTo || 'Samyak International Ltd',
       shellSize: job.shellSize || '',
       petSize: job.petSize || ''
@@ -2192,6 +2205,7 @@ export default function JobMasterDirectory({
                   { key: 'faceLengthMm', label: 'Face Length (mm)' },
                   { key: 'repeatLengthMm', label: 'Repeat Length (mm)' },
                   { key: 'structure', label: 'Film Structure' },
+                  { key: 'printing', label: 'Printing (Reverse / Surface) *' },
                   { key: 'cylinderCost', label: 'Cylinder Cost (₹)' },
                   { key: 'engravuresName', label: 'Engraver Name' }
                 ].map(field => (
@@ -2246,21 +2260,39 @@ export default function JobMasterDirectory({
                       <th>Job Name</th>
                       <th>Client Name</th>
                       <th>Colors</th>
+                      <th>Printing *</th>
                       <th>Dimensions</th>
                       <th>Status</th>
                     </tr>
                   </thead>
                   <tbody>
                     {bulkPreviewJobs.map((job, idx) => (
-                      <tr key={idx}>
+                      <tr key={idx} style={{ background: job.printingMissing ? '#fef2f2' : 'transparent' }}>
                         <td>{idx + 1}</td>
                         <td style={{ fontWeight: '700', color: 'var(--primary-brand)' }}>{job.skuPending ? 'Assigned on import' : job.skuCode}</td>
                         <td style={{ fontWeight: '700' }}>{job.jobName}</td>
                         <td>{job.clientName}</td>
                         <td>🎨 {job.colorsCount} C</td>
+                        <td>
+                          <select
+                            className="form-control"
+                            data-testid={`jm-bulk-printing-${idx}`}
+                            value={job.printing || ''}
+                            onChange={e => setBulkPrintingOverrides(prev => ({ ...prev, [idx]: e.target.value }))}
+                            style={{ padding: '2px 6px', fontSize: '0.78rem', minWidth: '110px' }}
+                          >
+                            <option value="">-- Select --</option>
+                            <option value="Reverse">Reverse</option>
+                            <option value="Surface">Surface</option>
+                          </select>
+                        </td>
                         <td>{job.printWidthMm}W × {job.repeatLengthMm}R mm</td>
                         <td>
-                          <span className="badge badge-success" style={{ fontSize: '0.7rem' }}>Ready to Import</span>
+                          {job.printingMissing ? (
+                            <span className="badge badge-warning" style={{ fontSize: '0.7rem' }}>Missing Printing</span>
+                          ) : (
+                            <span className="badge badge-success" style={{ fontSize: '0.7rem' }}>Ready to Import</span>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -2276,8 +2308,14 @@ export default function JobMasterDirectory({
               </div>
               <div style={{ display: 'flex', gap: '10px' }}>
                 <button type="button" className="btn-secondary" onClick={() => setIsBulkModalOpen(false)}>Cancel</button>
-                <button type="button" className="btn-primary" onClick={handleConfirmBulkUploadJobMasters}>
-                  <CheckCircle2 size={16} /> Confirm & Ingest {bulkPreviewJobs.length} Job Master(s)
+                <button
+                  type="button"
+                  className="btn-primary"
+                  data-testid="confirm-jm-csv"
+                  disabled={bulkPreviewJobs.length === 0 || bulkPreviewJobs.some(job => job.printingMissing)}
+                  onClick={handleConfirmBulkUploadJobMasters}
+                >
+                  <CheckCircle2 size={16} /> Confirm & Ingest {bulkPreviewJobs.filter(job => !job.printingMissing).length} Job Master(s)
                 </button>
               </div>
             </div>

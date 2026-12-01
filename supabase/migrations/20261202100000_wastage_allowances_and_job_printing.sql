@@ -157,3 +157,6 @@ END $$;
 
 COMMENT ON COLUMN public.job_masters.printing IS
   'Required Reverse or Surface printing classification used for wastage allowances and routing.';
+
+-- Post-migration step for production (run after verifying existing rows):
+-- ALTER TABLE public.job_masters VALIDATE CONSTRAINT job_masters_printing_required;
