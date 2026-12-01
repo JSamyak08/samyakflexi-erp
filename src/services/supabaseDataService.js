@@ -27,6 +27,7 @@ import {
   stripMissingOptionalColumns
 } from '../utils/productionRecordPersistence';
 import { canonicalJobPrinting, resolveJobMasterPrinting } from '../utils/wastageAllowances';
+import { fetchAllPages, paginateQuery } from '../utils/supabasePagination';
 export { uploadArtworkFile, uploadDocumentFile, openArtworkViewer, fileToDataUrl };
 
 /**
@@ -152,8 +153,13 @@ export async function fetchOrders() {
   }
   console.log('[ORDERS][FETCH] Starting Supabase fetch');
   try {
-    const { data, error } = await supabase.from('orders').select('*').order('created_at', { ascending: false });
-    if (error) throw error;
+    const data = await paginateQuery(
+      () => supabase
+        .from('orders')
+        .select('*')
+        .order('created_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true })
+    );
     if (!data || !Array.isArray(data) || data.length === 0) {
       const jobs = await fetchDispatchProductionJobs();
       console.log(`[ORDERS][FETCH] Received ${jobs.length} dispatch job names`);
@@ -1057,10 +1063,14 @@ export async function fetchInventory() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const { data, error } = await supabase.from('inventory').select('*').order('item_name');
-    if (error) {
-      handleSupabaseError(error, 'inventory');
-    }
+    const data = await paginateQuery(
+      () => supabase
+        .from('inventory')
+        .select('*')
+        .order('item_name', { ascending: true })
+        .order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'inventory') }
+    );
     if (!data) return [];
 
     return data.map(i => sanitizeInventoryItem(i));
@@ -1191,13 +1201,18 @@ export async function writeOffInventoryItemsFromSupabase(itemIds, reason, barcod
 
 export async function loadDeletedBarcodes() {
   if (!isSupabaseConfigured()) return [];
-  const { data, error } = await supabase.rpc('list_deleted_barcodes');
-  if (!error && Array.isArray(data)) {
-    return data.map(normalizeDeletedBarcode).filter(Boolean);
+  const rpcRows = await fetchAllPages(
+    (from, to) => supabase.rpc('list_deleted_barcodes').range(from, to),
+    { onError: () => null }
+  ).catch(() => null);
+  if (Array.isArray(rpcRows)) {
+    return rpcRows.map(normalizeDeletedBarcode).filter(Boolean);
   }
-  const table = await supabase.from('deleted_barcodes').select('*');
-  if (table.error || !Array.isArray(table.data)) return [];
-  return table.data.map(normalizeDeletedBarcode).filter(Boolean);
+  const rows = await paginateQuery(
+    () => supabase.from('deleted_barcodes').select('*').order('id', { ascending: true }),
+    { onError: () => [] }
+  ).catch(() => []);
+  return rows.map(normalizeDeletedBarcode).filter(Boolean);
 }
 
 export async function findDeletedBarcodeHits(codes) {
@@ -1218,20 +1233,28 @@ export async function fetchGRNs() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const { data, error } = await supabase.from('grns').select('*').order('created_at', { ascending: false });
-    if (error) throw error;
-    if (!data) return [];
+    const data = await paginateQuery(() =>
+      supabase
+        .from('grns')
+        .select('*')
+        .order('created_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true })
+    );
+    if (!data || data.length === 0) return [];
 
-    let lineRows = [];
-    const { data: lines, error: lineError } = await supabase
-      .from('grn_line_items')
-      .select('*')
-      .order('line_no', { ascending: true });
-    if (lineError) {
-      console.warn('[GRNs] Line items are not available yet; each receipt is read as one line from its header:', lineError.message);
-    } else if (Array.isArray(lines)) {
-      lineRows = lines;
-    }
+    const lineRows = await paginateQuery(
+      () => supabase
+        .from('grn_line_items')
+        .select('*')
+        .order('line_no', { ascending: true })
+        .order('id', { ascending: true }),
+      {
+        onError: (lineError) => {
+          console.warn('[GRNs] Line items are not available yet; each receipt is read as one line from its header:', lineError.message);
+          return [];
+        }
+      }
+    );
 
     const grouped = groupGrnLineItems(lineRows);
     return data.map(g => sanitizeGRN({
@@ -1664,22 +1687,14 @@ export async function fetchCylinders() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const pageSize = 1000;
-    const data = [];
-    for (let from = 0; from < 50000; from += pageSize) {
-      const { data: batch, error } = await supabase
+    const data = await paginateQuery(
+      () => supabase
         .from('cylinders')
         .select('*')
-        .order('created_at', { ascending: false })
-        .order('id', { ascending: true })
-        .range(from, from + pageSize - 1);
-      if (error) {
-        handleSupabaseError(error, 'cylinders');
-      }
-      const rows = Array.isArray(batch) ? batch : [];
-      data.push(...rows);
-      if (rows.length < pageSize) break;
-    }
+        .order('created_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true }),
+      { pageSize: 1000, maxRows: 50000, onError: (error) => handleSupabaseError(error, 'cylinders') }
+    );
     if (data.length === 0) return [];
 
     return data.map(c => {
@@ -1962,12 +1977,19 @@ export async function fetchProductionRecordFlags(recordIds = null) {
   if (!isSupabaseConfigured()) return {};
   if (Array.isArray(recordIds) && recordIds.length === 0) return {};
   try {
-    let query = supabase.from('production_record_flags').select('*');
-    if (Array.isArray(recordIds) && recordIds.length > 0) {
-      query = query.in('record_id', recordIds.map((id) => String(id)));
-    }
-    const { data, error } = await query;
-    if (error || !Array.isArray(data)) return {};
+    const data = await paginateQuery(
+      () => {
+        let query = supabase
+          .from('production_record_flags')
+          .select('*')
+          .order('record_id', { ascending: true });
+        if (Array.isArray(recordIds) && recordIds.length > 0) {
+          query = query.in('record_id', recordIds.map((id) => String(id)));
+        }
+        return query;
+      },
+      { onError: () => [] }
+    );
     const flagsByRecordId = {};
     data.forEach((row) => {
       if (row?.record_id) {
@@ -1985,11 +2007,15 @@ export async function fetchProductionRecords() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const { data, error } = await supabase.from('production_records').select('*').order('recorded_at', { ascending: false });
-    if (error) {
-      handleSupabaseError(error, 'production_records');
-    }
-    if (!data) return [];
+    const data = await paginateQuery(
+      () => supabase
+        .from('production_records')
+        .select('*')
+        .order('recorded_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'production_records') }
+    );
+    if (!data || data.length === 0) return [];
 
     const flagsByRecordId = await fetchProductionRecordFlags();
 
@@ -2499,11 +2525,19 @@ export async function fetchInventoryRolls() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const { data, error } = await supabase.from('inventory_rolls').select('*').order('inward_datetime', { ascending: false });
-    if (error) {
-      handleSupabaseError(error, 'inventory_rolls');
-    }
-    if (!data) return [];
+    const data = await fetchAllPages(
+      (from) => supabase
+        .from('inventory_rolls')
+        .select('*')
+        .order('inward_datetime', { ascending: false, nullsFirst: false })
+        .order('barcode_id', { ascending: true })
+        .range(from, from + 999),
+      {
+        pageSize: 1000,
+        onError: (error) => handleSupabaseError(error, 'inventory_rolls')
+      }
+    );
+    if (!data || data.length === 0) return [];
 
     return data.map(r => {
       const meta = r.metadata && typeof r.metadata === 'object' ? r.metadata : {};
@@ -2577,15 +2611,20 @@ export async function fetchInventoryRolls() {
 export async function fetchRollConsumptionExceptions({ recordId, orderId } = {}) {
   if (!isSupabaseConfigured() || (!recordId && !orderId)) return [];
   try {
-    let query = supabase
-      .from('roll_consumption_exceptions')
-      .select('id, production_record_id, order_id, barcode, line_key, status, reason, detail, updated_at')
-      .eq('status', 'open')
-      .order('barcode');
-    if (recordId) query = query.eq('production_record_id', recordId);
-    else query = query.eq('order_id', orderId);
-    const { data, error } = await query;
-    if (error || !Array.isArray(data)) return [];
+    const data = await paginateQuery(
+      () => {
+        let query = supabase
+          .from('roll_consumption_exceptions')
+          .select('id, production_record_id, order_id, barcode, line_key, status, reason, detail, updated_at')
+          .eq('status', 'open')
+          .order('barcode', { ascending: true })
+          .order('id', { ascending: true });
+        if (recordId) query = query.eq('production_record_id', recordId);
+        else query = query.eq('order_id', orderId);
+        return query;
+      },
+      { onError: () => [] }
+    );
     return data.map((row) => ({
       id: row.id,
       productionRecordId: row.production_record_id || '',
@@ -2619,12 +2658,15 @@ export async function resolveRollConsumptionException(id) {
 export async function fetchRecordBalanceRolls(recordId) {
   if (!isSupabaseConfigured() || !recordId) return [];
   try {
-    const { data, error } = await supabase
-      .from('inventory_ledger_entries')
-      .select('barcode, qty_kg, stage, order_id, job_name, film_type, micron, width_mm, item_name, stock_item_id, parent_barcode, vendor_name, batch_no, purchase_rate, grn_no, parent_net_kg, parent_inward_at')
-      .eq('production_record_id', recordId)
-      .eq('entry_kind', 'balance_receipt');
-    if (error || !Array.isArray(data)) return [];
+    const data = await paginateQuery(
+      () => supabase
+        .from('inventory_ledger_entries')
+        .select('barcode, qty_kg, stage, order_id, job_name, film_type, micron, width_mm, item_name, stock_item_id, parent_barcode, vendor_name, batch_no, purchase_rate, grn_no, parent_net_kg, parent_inward_at')
+        .eq('production_record_id', recordId)
+        .eq('entry_kind', 'balance_receipt')
+        .order('id', { ascending: true }),
+      { onError: () => [] }
+    );
     return data.map((row) => ({
       id: row.barcode,
       barcodeId: row.barcode,
@@ -2763,45 +2805,46 @@ export async function fetchDispatchShipments() {
   }
   try {
     let tableRecords = [];
-    try {
-      const { data, error } = await supabase.from('dispatch_shipments').select('*').order('dispatch_date', { ascending: false });
-      if (!error && Array.isArray(data)) {
-        tableRecords = data.map(d => {
-          const columnStatus = d.packing_status ?? null;
-          const record = (d.payload && typeof d.payload === 'object')
-            ? {
-              ...d.payload,
-              id: d.payload.id || d.id || d.dispatch_id,
-              dispatchId: d.payload.dispatchId || d.dispatch_id,
-              packing_status: columnStatus
-            }
-            : {
-              id: d.id || d.dispatch_id,
-              dispatchId: d.dispatch_id,
-              orderId: d.order_id,
-              jobName: d.job_name,
-              clientName: d.client_name,
-              vehicleNo: d.vehicle_no,
-              lrNo: d.lr_no,
-              transporterName: d.transporter_name || '',
-              poNo: d.po_no || '',
-              invoiceNo: d.invoice_no || '',
-              dispatchDate: d.dispatch_date,
-              totalRolls: Number(d.total_rolls) || 0,
-              totalNetWeightKg: Number(d.total_net_weight_kg) || 0,
-              totalGrossWeightKg: Number(d.total_gross_weight_kg) || 0,
-              items: Array.isArray(d.items) ? d.items : [],
-              hideBranding: d.hide_branding || false,
-              packing_status: columnStatus,
-              packingStatus: columnStatus
-            };
-          return withStoredShipmentNames(record, d);
-        });
-      } else if (error) {
-        handleSupabaseError(error, 'dispatch_shipments');
-      }
-    } catch (err) {
-      throw err;
+    const data = await paginateQuery(
+      () => supabase
+        .from('dispatch_shipments')
+        .select('*')
+        .order('dispatch_date', { ascending: false, nullsFirst: false })
+        .order('dispatch_id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'dispatch_shipments') }
+    );
+    if (Array.isArray(data)) {
+      tableRecords = data.map(d => {
+        const columnStatus = d.packing_status ?? null;
+        const record = (d.payload && typeof d.payload === 'object')
+          ? {
+            ...d.payload,
+            id: d.payload.id || d.id || d.dispatch_id,
+            dispatchId: d.payload.dispatchId || d.dispatch_id,
+            packing_status: columnStatus
+          }
+          : {
+            id: d.id || d.dispatch_id,
+            dispatchId: d.dispatch_id,
+            orderId: d.order_id,
+            jobName: d.job_name,
+            clientName: d.client_name,
+            vehicleNo: d.vehicle_no,
+            lrNo: d.lr_no,
+            transporterName: d.transporter_name || '',
+            poNo: d.po_no || '',
+            invoiceNo: d.invoice_no || '',
+            dispatchDate: d.dispatch_date,
+            totalRolls: Number(d.total_rolls) || 0,
+            totalNetWeightKg: Number(d.total_net_weight_kg) || 0,
+            totalGrossWeightKg: Number(d.total_gross_weight_kg) || 0,
+            items: Array.isArray(d.items) ? d.items : [],
+            hideBranding: d.hide_branding || false,
+            packing_status: columnStatus,
+            packingStatus: columnStatus
+          };
+        return withStoredShipmentNames(record, d);
+      });
     }
 
     tableRecords.sort((a, b) => {
@@ -2811,8 +2854,13 @@ export async function fetchDispatchShipments() {
     });
     let consumptionRows = [];
     try {
-      const { data: rows, error: consumptionError } = await supabase.from('packing_list_consumptions').select('*');
-      if (!consumptionError && Array.isArray(rows)) consumptionRows = rows;
+      consumptionRows = await paginateQuery(
+        () => supabase
+          .from('packing_list_consumptions')
+          .select('*')
+          .order('id', { ascending: true }),
+        { onError: () => [] }
+      );
     } catch (consumptionErr) {
       console.warn('[dispatch] packing list consumptions are not available yet:', consumptionErr?.message || consumptionErr);
     }
@@ -3100,10 +3148,14 @@ export async function fetchJobMasters() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const { data, error } = await supabase.from('job_masters').select('*').order('created_at', { ascending: false });
-    if (error) {
-      handleSupabaseError(error, 'job_masters');
-    }
+    const data = await paginateQuery(
+      () => supabase
+        .from('job_masters')
+        .select('*')
+        .order('created_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'job_masters') }
+    );
     if (!data) return [];
 
     return data.map(j => {
@@ -4154,10 +4206,12 @@ export async function fetchSFGGoodsFromSupabase() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const { data, error } = await supabase.from('sfg_goods').select('*').order('created_at', { ascending: false });
-    if (error) {
-      handleSupabaseError(error, 'sfg_goods');
-    }
+    const data = await paginateQuery(
+      () => supabase.from('sfg_goods').select('*')
+        .order('created_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'sfg_goods') }
+    );
     if (!data) return [];
     return data.map(item => {
       let extra = {};
@@ -4795,12 +4849,14 @@ export async function fetchPurchaseOrders() {
     throw new Error("Supabase is not configured.");
   }
 
-  const { data, error } = await supabase
-    .from('purchase_orders')
-    .select('*')
-    .order('po_date', { ascending: false });
-
-  if (error) handleSupabaseError(error, 'purchase_orders');
+  const data = await paginateQuery(
+    () => supabase
+      .from('purchase_orders')
+      .select('*')
+      .order('po_date', { ascending: false, nullsFirst: false })
+      .order('id', { ascending: true }),
+    { onError: (error) => handleSupabaseError(error, 'purchase_orders') }
+  );
 
   const list = (data || [])
     .map(row => sanitizePurchaseOrder(row))
@@ -5014,15 +5070,13 @@ export async function fetchOrderConfirmations() {
   if (!isSupabaseConfigured()) return cached;
 
   try {
-    const { data, error } = await supabase
-      .from('order_confirmations')
-      .select('*')
-      .order('created_at', { ascending: false });
-
-    if (error) {
-      console.warn('[order_confirmations fetch]', error.message || error);
-      return cached;
-    }
+    const data = await paginateQuery(() =>
+      supabase
+        .from('order_confirmations')
+        .select('*')
+        .order('created_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true })
+    );
 
     const remote = (data || []).map(row => {
       const payload = row.payload || {};

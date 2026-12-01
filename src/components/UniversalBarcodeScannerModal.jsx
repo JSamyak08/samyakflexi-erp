@@ -48,6 +48,7 @@ import { displayItemName } from '../services/inventoryIdentity';
 import { loadDeletedBarcodes } from '../services/supabaseDataService';
 import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
 import { fetchPayloadRecords } from '../services/businessRecords';
+import { paginateQuery } from '../utils/supabasePagination';
 import { findScrapForScan, legacyScrapBarcode, scrapScanCard } from '../utils/scrapIdentity';
 import { isFinishedGoodsStock } from '../utils/finishedGoods';
 import {
@@ -180,26 +181,22 @@ export default function UniversalBarcodeScannerModal({
   useEffect(() => {
     if (!isOpen || !isSupabaseConfigured()) return undefined;
     let active = true;
-    const readPages = async (table, columns, apply) => {
-      const rows = [];
-      for (let from = 0; from < 20000; from += 1000) {
-        let query = supabase.from(table).select(columns).range(from, from + 999);
-        if (apply) query = apply(query);
-        const { data, error } = await query;
-        if (error) throw error;
-        const batch = Array.isArray(data) ? data : [];
-        rows.push(...batch);
-        if (batch.length < 1000) break;
-      }
-      return rows;
-    };
     Promise.all([
-      readPages(
-        'inventory_ledger_entries',
-        'entry_kind, barcode, parent_barcode, order_id, production_record_id, job_name, item_name, film_type, category, vendor_name, batch_no, grn_no, micron',
-        (query) => query.eq('entry_kind', 'issue')
+      paginateQuery(
+        () => supabase
+          .from('inventory_ledger_entries')
+          .select('entry_kind, barcode, parent_barcode, order_id, production_record_id, job_name, item_name, film_type, category, vendor_name, batch_no, grn_no, micron')
+          .eq('entry_kind', 'issue')
+          .order('id', { ascending: true }),
+        { maxRows: 20000 }
       ),
-      readPages('store_issue_transactions', 'id, payload')
+      paginateQuery(
+        () => supabase
+          .from('store_issue_transactions')
+          .select('id, payload')
+          .order('id', { ascending: true }),
+        { maxRows: 20000 }
+      )
     ]).then(([ledgerRows, issueRows]) => {
       if (!active) return;
       setLedgerEntries(ledgerRows);
