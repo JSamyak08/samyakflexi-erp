@@ -2740,7 +2740,8 @@ export default function ProductionScheduler({
                             const stageInfo = getOrderStageInfo(order, sfgGoods, productionRecords, {
                               challans: deliveryChallans,
                               shipments: dispatchShipments,
-                              settings: orderCloseSettings
+                              settings: orderCloseSettings,
+                              jobMasters
                             });
                             if (stageInfo.stage !== 'Dispatched' && stageInfo.stage !== 'Completed' && stageInfo.stage !== 'Balance Dispatch Pending') return null;
                             return (

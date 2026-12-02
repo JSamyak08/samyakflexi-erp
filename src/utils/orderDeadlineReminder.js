@@ -14,6 +14,7 @@ import { isCylinderOrder } from './orderAutoClose.js';
 import { assignedRolesOf } from '../assignedRoles.js';
 import { resolveJobMaster } from './jobMasterGuardrails.js';
 import { linkedRequirementMatches, matchRequirementToInventoryItem } from '../factoryStore.js';
+import { recordBelongsToOrder } from './jobRouting.js';
 
 export const DEFAULT_PRINTING_LEAD_DAYS = 3;
 export const PRINTING_LEAD_DAYS_SETTING = 'printing_deadline_lead_days';
@@ -163,11 +164,7 @@ function sameId(left, right) {
 }
 
 function recordMatchesOrder(record, order) {
-  if (!record || !order) return false;
-  if (sameId(record.orderId, order.id) || sameId(record.order_id, order.id) || sameId(record.id, order.id)) return true;
-  const code = String(order.jobCode || '').trim().toLowerCase();
-  const recordCode = String(record.jobCode || record.job_code || '').trim().toLowerCase();
-  return Boolean(code) && code === recordCode;
+  return recordBelongsToOrder(record, order, { includeBatchId: false, matchJobName: false });
 }
 
 function sourceHasPrintRun(source) {

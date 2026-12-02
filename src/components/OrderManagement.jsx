@@ -700,7 +700,8 @@ export default function OrderManagement({
       getStageInfo: (order) => getOrderStageInfo(order, sfgGoods, productionRecords, {
         challans: deliveryChallans,
         shipments: dispatchShipments,
-        settings: orderCloseSettings
+        settings: orderCloseSettings,
+        jobMasters
       }),
     });
   }, [orders, sfgGoods, productionRecords, deliveryChallans, dispatchShipments, orderCloseSettings, currentUser, printingLeadDays, reminderContext]);
@@ -1926,7 +1927,8 @@ export default function OrderManagement({
                 const stageInfo = getOrderStageInfo(order, sfgGoods, productionRecords, {
                   challans: deliveryChallans,
                   shipments: dispatchShipments,
-                  settings: orderCloseSettings
+                  settings: orderCloseSettings,
+                  jobMasters
                 });
                 const isOverdue = statusInfo.isOverdue;
                 const isNearing = statusInfo.isNearingDeadline;
@@ -3211,7 +3213,8 @@ export default function OrderManagement({
                                 const rStageInfo = parentOrder ? getOrderStageInfo(parentOrder, sfgGoods, productionRecords, {
                                   challans: deliveryChallans,
                                   shipments: dispatchShipments,
-                                  settings: orderCloseSettings
+                                  settings: orderCloseSettings,
+                                  jobMasters
                                 }) : null;
                                 if (!rStageInfo) return <span style={{ color: 'var(--text-muted)' }}>—</span>;
                                 return (

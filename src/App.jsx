@@ -2524,7 +2524,8 @@ export default function App() {
       getStageInfo: (order) => getOrderStageInfo(order, sfgGoods, productionRecords, {
         challans: deliveryChallans,
         shipments: dispatchShipments,
-        settings: orderCloseSettings
+        settings: orderCloseSettings,
+        jobMasters
       }),
     });
   }, [orders, sfgGoods, productionRecords, deliveryChallans, dispatchShipments, orderCloseSettings, currentUser, printingDeadlineContext]);
@@ -6490,7 +6491,8 @@ export default function App() {
                         const stageInfo = getOrderStageInfo(o, sfgGoods, productionRecords, {
                           challans: deliveryChallans,
                           shipments: dispatchShipments,
-                          settings: orderCloseSettings
+                          settings: orderCloseSettings,
+                          jobMasters
                         });
                         const isOverdue = statusInfo.isOverdue;
                         const isNearing = statusInfo.isNearingDeadline;

@@ -2545,7 +2545,8 @@ export default function ProductionRecordManagement({
                             const stageInfo = getOrderStageInfo(ord, sfgGoods, productionRecords, {
                               challans: deliveryChallans,
                               shipments: dispatchShipments,
-                              settings: orderCloseSettings
+                              settings: orderCloseSettings,
+                              jobMasters
                             });
                             return (
                               <span style={{ ...stageInfo.badgeStyle, display: 'inline-flex', padding: '3px 8px', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 800 }}>
@@ -2728,7 +2729,8 @@ export default function ProductionRecordManagement({
                                 const stageInfo = getOrderStageInfo(linkedOrder, sfgGoods, productionRecords, {
                                   challans: deliveryChallans,
                                   shipments: dispatchShipments,
-                                  settings: orderCloseSettings
+                                  settings: orderCloseSettings,
+                                  jobMasters
                                 });
                                 return (
                                   <span style={{ ...stageInfo.badgeStyle, display: 'inline-flex', padding: '2px 8px', borderRadius: '6px', fontSize: '0.7rem', fontWeight: 800 }}>

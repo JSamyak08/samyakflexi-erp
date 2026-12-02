@@ -21,6 +21,7 @@ import { isFinishedGoodsStock, DISPATCH_READY_DUST_KG } from './utils/finishedGo
 import { dispatchedKgForOrder, normalizeAutoCloseSettings } from './utils/orderAutoClose.js';
 import { calculateStationInksMetrics } from './utils/inkStationCalculations.js';
 import { stockReservationsRequested } from './utils/stockReservation.js';
+import { recordBelongsToOrder, resolveOrderPipelineSteps } from './utils/jobRouting.js';
 
 export const getFilmSubstrateMap = () => {
   const substrates = getFilmSubstrates();
@@ -1233,7 +1234,10 @@ export const isOrderNearingDeadline = (order) => {
   return getOrderStatusInfo(order).isNearingDeadline;
 };
 
-function printedStockAwaitsLamination(order, lots) {
+function printedStockAwaitsLamination(order, lots, pipelineSteps = null) {
+  const hasLamination = !Array.isArray(pipelineSteps)
+    || pipelineSteps.some((step) => step.id === 'lamination');
+  if (!hasLamination) return false;
   const printed = (lots || []).filter((lot) => (
     lot.rollType !== 'FG'
     && Number(lot.availableKg) > DISPATCH_READY_DUST_KG
@@ -1324,25 +1328,7 @@ export const getOrderStageInfo = (order, sfgGoods = [], productionRecords = [], 
     };
   }
 
-  const cleanId = (id) => String(id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-  const cleanStr = (s) => String(s || '').trim().toLowerCase();
-
-  const oId = cleanId(order.id);
-  const oJobCode = cleanStr(order.jobCode);
-  const oJobName = cleanStr(order.jobName);
-
-  const isMatch = (item) => {
-    if (!item) return false;
-    const itemId = cleanId(item.orderId || item.order_id);
-    const itemJobCode = cleanStr(item.jobCode || item.job_code);
-    const itemJobName = cleanStr(item.jobName || item.job_name);
-    const itemBatch = cleanStr(item.sfgBatchCode || item.barcodeId || item.barcode || item.id);
-
-    return (oId && itemId && itemId === oId) ||
-           (oId && itemBatch && itemBatch.includes(oId)) ||
-           (oJobCode && itemJobCode && itemJobCode === oJobCode) ||
-           (oJobName && itemJobName && (itemJobName === oJobName || itemJobName.includes(oJobName) || oJobName.includes(itemJobName)));
-  };
+  const isMatch = (item) => recordBelongsToOrder(item, order);
 
   const matchedSfg = (sfgGoods || []).filter(isMatch);
   const matchedRecs = (productionRecords || []).filter(isMatch);
@@ -1416,6 +1402,28 @@ export const getOrderStageInfo = (order, sfgGoods = [], productionRecords = [], 
   );
   const documentShort = documentRatio === null || documentRatio + 1e-9 < lowBand;
 
+  const hasPouchWork = (
+    matchedSfg.some(s => (s.stage || '').includes('Pouching') || (s.sfgType || '').includes('Pouch')) ||
+    matchedRecs.some(r => (parseFloat(r.qtyPouching) > 0 || (r.stages?.pouching?.pouchCount > 0)))
+  );
+  const hasSlittingWork = (
+    matchedSfg.some(s => (s.stage || '').includes('Slitting') || (s.sfgType || '').includes('Slit')) ||
+    matchedRecs.some(r => (parseFloat(r.qtySlitting) > 0 || r.stages?.slitting))
+  );
+  const hasLamPass2Work = (
+    matchedSfg.some(s => (s.stage || '').includes('Lamination (Pass 2)')) ||
+    matchedRecs.some(r => parseFloat(r.qtySecondPassL2) > 0)
+  );
+  const hasLamPass1Work = (
+    matchedSfg.some(s => (s.stage || '').includes('Lamination')) ||
+    matchedRecs.some(r => parseFloat(r.qtyLaminationL1) > 0 || r.stages?.lamination)
+  );
+  const hasLaminationWork = hasLamPass2Work || hasLamPass1Work;
+  const hasPrintingWork = (
+    matchedSfg.some(s => (s.stage || '').includes('Printing') || (s.sfgType || '').includes('Printed')) ||
+    matchedRecs.some(r => parseFloat(r.qtyFirstPassL1) > 0 || r.stages?.printing || (r.outputRolls || []).length > 0)
+  );
+
   if (documentMovesStage) {
     if (isOrderCompleted || !documentShort) {
       currentStage = 'Completed';
@@ -1433,40 +1441,32 @@ export const getOrderStageInfo = (order, sfgGoods = [], productionRecords = [], 
   } else if (fgAvailableKg > DISPATCH_READY_DUST_KG) {
     currentStage = 'Ready for Dispatch';
     stageIndex = 4;
-  } else if (
-    matchedSfg.some(s => (s.stage || '').includes('Pouching') || (s.sfgType || '').includes('Pouch')) ||
-    matchedRecs.some(r => (parseFloat(r.qtyPouching) > 0 || (r.stages?.pouching?.pouchCount > 0)))
-  ) {
+  } else if (hasPouchWork) {
     currentStage = 'Pouching / Bag Making';
     stageIndex = 4;
-  } else if (
-    matchedSfg.some(s => (s.stage || '').includes('Slitting') || (s.sfgType || '').includes('Slit')) ||
-    matchedRecs.some(r => (parseFloat(r.qtySlitting) > 0 || r.stages?.slitting))
-  ) {
+  } else if (hasSlittingWork) {
     currentStage = 'Slitting & Rewinding';
     stageIndex = 3;
-  } else if (
-    matchedSfg.some(s => (s.stage || '').includes('Lamination (Pass 2)')) ||
-    matchedRecs.some(r => parseFloat(r.qtySecondPassL2) > 0)
-  ) {
+  } else if (hasLamPass2Work) {
     currentStage = 'Lamination (Pass 2)';
     stageIndex = 2;
-  } else if (
-    matchedSfg.some(s => (s.stage || '').includes('Lamination')) ||
-    matchedRecs.some(r => parseFloat(r.qtyLaminationL1) > 0 || r.stages?.lamination)
-  ) {
+  } else if (hasLamPass1Work) {
     currentStage = 'Lamination (Pass 1)';
     stageIndex = 2;
-  } else if (
-    matchedSfg.some(s => (s.stage || '').includes('Printing') || (s.sfgType || '').includes('Printed')) ||
-    matchedRecs.some(r => parseFloat(r.qtyFirstPassL1) > 0 || r.stages?.printing || (r.outputRolls || []).length > 0)
-  ) {
+  } else if (hasPrintingWork) {
     currentStage = 'Printing (Pass 1)';
     stageIndex = 1;
   } else {
     currentStage = 'Pre-Production';
     stageIndex = 0;
   }
+
+  const pipelineSteps = resolveOrderPipelineSteps(order, dispatchContext, {
+    printing: hasPrintingWork,
+    lamination: hasLaminationWork,
+    slitting: hasSlittingWork,
+    pouching_fg: hasPouchWork,
+  });
 
   // Assign Badge Styles & Icons
   let stageLabel = currentStage;
@@ -1510,7 +1510,7 @@ export const getOrderStageInfo = (order, sfgGoods = [], productionRecords = [], 
       badgeStyle = { background: '#f0f9ff', color: '#0369a1', border: '1px solid #bae6fd' };
       break;
     case 'Printing (Pass 1)':
-      stageLabel = printedStockAwaitsLamination(order, activeLots)
+      stageLabel = printedStockAwaitsLamination(order, activeLots, pipelineSteps)
         ? '🖨️ Printed — awaiting lamination'
         : '🖨️ Printing (Pass 1)';
       badgeStyle = { background: '#fff7ed', color: '#c2410c', border: '1px solid #fed7aa' };
@@ -1521,18 +1521,8 @@ export const getOrderStageInfo = (order, sfgGoods = [], productionRecords = [], 
       break;
   }
 
-  // Build standard multi-stage pipeline definition
-  const standardSteps = [
-    { id: 'planning', label: 'Planning', stepNum: 0 },
-    { id: 'printing', label: 'Printing', stepNum: 1 },
-    { id: 'lamination', label: 'Lamination', stepNum: 2 },
-    { id: 'slitting', label: 'Slitting', stepNum: 3 },
-    { id: 'pouching_fg', label: 'Pouching / FG', stepNum: 4 },
-    { id: 'dispatch', label: 'Dispatch', stepNum: 5 }
-  ];
-
   const balanceDispatch = currentStage === 'Balance Dispatch Pending';
-  const pipeline = standardSteps.map(step => {
+  const pipeline = pipelineSteps.map(step => {
     const isCompleted = balanceDispatch
       ? step.stepNum < 5
       : (stageIndex > step.stepNum || (stageIndex === 5 && step.stepNum === 5));
