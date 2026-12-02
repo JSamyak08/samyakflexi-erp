@@ -396,19 +396,115 @@ export function summarizeReconciliationRows(
   };
 }
 
+function extractEntryBarcode(entry) {
+  if (!entry) return '';
+  if (typeof entry === 'string') return cleanText(entry);
+  return cleanText(entry.barcodeId || entry.barcode || entry.id);
+}
+
+/**
+ * Validates a candidate new reconciliation barcode against in-memory rolls,
+ * pending added rolls, resolved historical inventory_rolls rows, deleted_barcodes,
+ * barcode_registry rows, and server conflict records.
+ */
+export function validateCandidateReconciliationBarcode(
+  barcode,
+  {
+    existingRolls = [],
+    pendingAddedRolls = [],
+    historicalRolls = [],
+    deletedBarcodes = [],
+    barcodeRegistry = [],
+    conflictingBarcodes = []
+  } = {}
+) {
+  const clean = cleanText(barcode);
+  if (!clean) {
+    return { ok: false, barcode: '', reason: 'Barcode is required.' };
+  }
+  const key = clean.toLowerCase();
+
+  for (const roll of existingRolls || []) {
+    const code = rollBarcode(roll);
+    if (code && code.toLowerCase() === key) {
+      const status = cleanText(roll?.status || roll?.qcStatus) || 'Exists';
+      return {
+        ok: false,
+        barcode: clean,
+        reason: `Barcode "${clean}" already exists (${status}) and cannot be added or overwritten.`,
+        conflict: { source: 'inventory_rolls', status, barcode: code }
+      };
+    }
+  }
+
+  for (const roll of historicalRolls || []) {
+    const code = rollBarcode(roll);
+    if (code && code.toLowerCase() === key) {
+      const status = cleanText(roll?.status || roll?.qcStatus) || 'Historical';
+      return {
+        ok: false,
+        barcode: clean,
+        reason: `Barcode "${clean}" already exists as a historical roll (${status}) and cannot be reused or overwritten.`,
+        conflict: { source: 'inventory_rolls', status, barcode: code }
+      };
+    }
+  }
+
+  for (const roll of pendingAddedRolls || []) {
+    const code = rollBarcode(roll);
+    if (code && code.toLowerCase() === key) {
+      return {
+        ok: false,
+        barcode: clean,
+        reason: `Barcode "${clean}" is already queued in this reconciliation batch.`,
+        conflict: { source: 'pending', status: 'Pending', barcode: code }
+      };
+    }
+  }
+
+  const retiredHit = findRetiredBarcode(deletedBarcodes, clean);
+  if (retiredHit) {
+    return {
+      ok: false,
+      barcode: clean,
+      reason: `Barcode "${clean}" is marked Deleted and cannot be reused or overwritten.`,
+      conflict: { source: 'deleted_barcodes', status: 'Deleted', barcode: clean, deletedHit: retiredHit }
+    };
+  }
+
+  for (const entry of [...(conflictingBarcodes || []), ...(barcodeRegistry || [])]) {
+    const code = extractEntryBarcode(entry);
+    if (code && code.toLowerCase() === key) {
+      const status = typeof entry === 'object' ? cleanText(entry.status || entry.sourceModule) : '';
+      const source = typeof entry === 'object' ? cleanText(entry.source || entry.sourceTable) : '';
+      return {
+        ok: false,
+        barcode: clean,
+        reason: status
+          ? `Barcode "${clean}" already exists in ${source || 'registry'} (${status}) and cannot be reused or overwritten.`
+          : `Barcode "${clean}" already exists in the barcode registry and cannot be reused or overwritten.`,
+        conflict: { source: source || 'barcode_registry', status: status || 'Exists', barcode: code }
+      };
+    }
+  }
+
+  return { ok: true, barcode: clean };
+}
+
 export function generateUniqueReconciliationBarcode(
   existingRolls = [],
   pendingAddedRolls = [],
   deletedBarcodes = [],
-  generator = generateBarcodeId
+  generator = generateBarcodeId,
+  extraTakenBarcodes = []
 ) {
   const taken = new Set();
-  for (const roll of existingRolls || []) {
+  for (const roll of [...(existingRolls || []), ...(pendingAddedRolls || [])]) {
     const code = rollBarcode(roll);
     if (code) taken.add(code.toLowerCase());
   }
-  for (const roll of pendingAddedRolls || []) {
-    const code = rollBarcode(roll);
+  for (const entry of extraTakenBarcodes || []) {
+    const code = extractEntryBarcode(entry);
     if (code) taken.add(code.toLowerCase());
   }
 
@@ -416,7 +512,7 @@ export function generateUniqueReconciliationBarcode(
   let guard = 0;
   while (
     guard < 50 &&
-    (taken.has(candidate.toLowerCase()) || Boolean(findRetiredBarcode(deletedBarcodes, candidate)))
+    (!cleanText(candidate) || taken.has(cleanText(candidate).toLowerCase()) || Boolean(findRetiredBarcode(deletedBarcodes, candidate)))
   ) {
     candidate = generator('RM-BC');
     guard += 1;
@@ -502,6 +598,9 @@ export function planBarcodeReconciliationCommit({
   pendingAddedRolls = [],
   inventory = [],
   inventoryRolls = [],
+  historicalRolls = [],
+  barcodeRegistry = [],
+  conflictingBarcodes = [],
   notes = '',
   actor = '',
   actorRole = '',
@@ -700,9 +799,41 @@ export function planBarcodeReconciliationCommit({
       added.purchaseRatePerKg !== null &&
       toNum(added.purchaseRatePerKg, 0) > 0;
 
-    const barcode =
-      cleanText(added.barcode) ||
-      generateUniqueReconciliationBarcode(workingRolls, [], deletedBarcodes, generateBarcodeFn);
+    const explicitBarcode = cleanText(added.barcode);
+    let barcode = explicitBarcode;
+    if (explicitBarcode) {
+      const check = validateCandidateReconciliationBarcode(explicitBarcode, {
+        existingRolls: workingRolls,
+        historicalRolls,
+        deletedBarcodes,
+        barcodeRegistry,
+        conflictingBarcodes
+      });
+      if (!check.ok) {
+        errors.push(`New roll #${j + 1}: ${check.reason}`);
+        continue;
+      }
+      barcode = check.barcode;
+    } else {
+      barcode = generateUniqueReconciliationBarcode(
+        workingRolls,
+        [],
+        deletedBarcodes,
+        generateBarcodeFn,
+        [...(historicalRolls || []), ...(barcodeRegistry || []), ...(conflictingBarcodes || [])]
+      );
+      const generatedCheck = validateCandidateReconciliationBarcode(barcode, {
+        existingRolls: workingRolls,
+        historicalRolls,
+        deletedBarcodes,
+        barcodeRegistry,
+        conflictingBarcodes
+      });
+      if (!generatedCheck.ok) {
+        errors.push(`New roll #${j + 1}: ${generatedCheck.reason}`);
+        continue;
+      }
+    }
 
     const itemName =
       cleanText(added.itemName) ||
@@ -850,13 +981,15 @@ export function planBarcodeReconciliationCommit({
   }
 
   if (errors.length > 0) {
-    return { ok: false, errors, changedCount: 0 };
+    return { ok: false, errors, changedCount: 0, newRolls: [], newAdjustments: [] };
   }
   if (changeEntries.length === 0) {
     return {
       ok: false,
       errors: ['No barcode quantities changed and no new rolls were added. Adjust at least one roll count or add a new roll before committing.'],
-      changedCount: 0
+      changedCount: 0,
+      newRolls: [],
+      newAdjustments: []
     };
   }
 

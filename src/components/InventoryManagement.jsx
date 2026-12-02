@@ -78,7 +78,7 @@ import {
 import { notifyGRNPendingQC, notifyGRNQCVarianceModified } from '../services/emailService';
 import { selectOverdueGrns, sendQcOverdueAlert } from '../services/qcEscalationDigest';
 
-import { sanitizeInventoryItem, sanitizeGRN, formatFilmItemName, allocateGrnNumber, allocateOrderIdFromServer, loadDeletedBarcodes, findDeletedBarcodeHits, previewInventoryItemDelete, deleteInwardQcInspection, setInventoryRollAvailability, fetchHistoricalInventoryRolls } from '../services/supabaseDataService';
+import { sanitizeInventoryItem, sanitizeGRN, formatFilmItemName, allocateGrnNumber, allocateOrderIdFromServer, loadDeletedBarcodes, findDeletedBarcodeHits, previewInventoryItemDelete, deleteInwardQcInspection, setInventoryRollAvailability, fetchHistoricalInventoryRolls, findBarcodeConflictsInDatabase, formatBarcodeConflictMessage, generateFreshDatabaseBarcode, resolveMissingInventoryRolls } from '../services/supabaseDataService';
 import { HISTORICAL_INVENTORY_ROLL_STATUSES } from '../utils/inventoryRollStatuses';
 import { grnInwardLedgerEntries, ledgerLineMatchesSearch, ledgerRowLink, ledgerRowRate, ledgerSearchText, rollBelongsOnItemLedger } from '../services/inventoryLedgerMatch';
 import { ledgerRollMeters, mapRollLedgerRow, materialCoveredByRollLedger, rollLedgerTransactions } from '../utils/rollLedger';
@@ -165,6 +165,7 @@ import {
   filterReconciliationRows,
   summarizeReconciliationRows,
   generateUniqueReconciliationBarcode,
+  validateCandidateReconciliationBarcode,
   planBarcodeReconciliationCommit,
   applyReconciliationPurchaseDetailsUpdate,
   buildBarcodeReconciliationCsv,
@@ -1068,14 +1069,17 @@ export default function InventoryManagement({
     let plan;
     let newRoll = null;
     if (adjAction === 'added') {
-      let barcode = generateBarcodeId('RM-BC');
-      const taken = new Set((inventoryRolls || []).map((roll) => rollBarcode(roll).toLowerCase()).filter(Boolean));
-      while (taken.has(barcode.toLowerCase())) barcode = generateBarcodeId('RM-BC');
+      let barcode = '';
       try {
-        const retired = await findDeletedBarcodeHits([barcode]);
-        if (retired[0]) barcode = generateBarcodeId('RM-BC');
-      } catch {
-        // The save still uses a freshly generated RM-BC code.
+        barcode = await generateFreshDatabaseBarcode({
+          existingRolls: inventoryRolls,
+          deletedBarcodes,
+          generator: generateBarcodeId,
+          prefix: 'RM-BC'
+        });
+      } catch (genErr) {
+        setAdjError(genErr?.message || 'Could not allocate a unique roll barcode from the database.');
+        return;
       }
       const length = String(adjLength).trim()
         ? adjLength
@@ -1158,7 +1162,7 @@ export default function InventoryManagement({
     try {
       if (newRoll) {
         if (!onAddRoll) throw new Error('Saving a roll is not available.');
-        await onAddRoll(newRoll);
+        await onAddRoll(newRoll, { insertOnly: true });
         rollSaved = true;
       } else if (adjAction === 'removed') {
         await patchRoll(plan.adjustment.barcode, 0, 'Written Off', 'Void');
@@ -2865,6 +2869,7 @@ export default function InventoryManagement({
     notes: ''
   });
   const [newRecRollError, setNewRecRollError] = useState('');
+  const [recRollChecking, setRecRollChecking] = useState(false);
 
   // Reconciliation Summary PDF & Records History State
   const [selectedRecSessionForPDF, setSelectedRecSessionForPDF] = useState(null);
@@ -4106,7 +4111,7 @@ export default function InventoryManagement({
         } else if (onUpdateRoll) {
           for (const roll of updatedRollsList) await onUpdateRoll(roll);
         } else if (onAddRoll) {
-          for (const roll of updatedRollsList) await onAddRoll(roll);
+          for (const roll of updatedRollsList) await onAddRoll(roll, { insertOnly: false });
         }
       } catch (err) {
         if (savedGrn?.stockPosted !== true) {
@@ -4725,10 +4730,26 @@ export default function InventoryManagement({
     });
     setNewRecRollError('');
     setIsAddRecRollModalOpen(true);
+
+    // Verify prefilled barcode against historical inventory_rolls, deleted_barcodes & barcode_registry
+    findBarcodeConflictsInDatabase([generatedBarcode])
+      .then(async (conflicts) => {
+        if (!conflicts.length) return;
+        const fresh = await generateFreshDatabaseBarcode({
+          existingRolls: inventoryRolls,
+          pendingAddedRolls,
+          deletedBarcodes,
+          generator: generateBarcodeId,
+          prefix: 'RM-BC'
+        });
+        setNewRecRollDraft((prev) => (prev.barcode === generatedBarcode ? { ...prev, barcode: fresh } : prev));
+      })
+      .catch(() => {});
   };
 
-  const handleSaveNewRecRoll = (e) => {
+  const handleSaveNewRecRoll = async (e) => {
     if (e) e.preventDefault();
+    if (recRollChecking) return;
     const weight = parseFloat(newRecRollDraft.netWeightKg);
     const micron = parseFloat(newRecRollDraft.micron);
     const widthMm = parseFloat(newRecRollDraft.widthMm);
@@ -4745,6 +4766,60 @@ export default function InventoryManagement({
       setNewRecRollError('Net Weight (Kg) must be greater than 0.');
       return;
     }
+
+    const typedBarcode = String(newRecRollDraft.barcode || '').trim();
+    setRecRollChecking(true);
+    setNewRecRollError('');
+    let finalBarcode = typedBarcode;
+    try {
+      if (typedBarcode) {
+        const localCheck = validateCandidateReconciliationBarcode(typedBarcode, {
+          existingRolls: inventoryRolls,
+          pendingAddedRolls,
+          deletedBarcodes
+        });
+        if (!localCheck.ok) {
+          setNewRecRollError(localCheck.reason);
+          return;
+        }
+        const [conflicts, missingHistorical] = await Promise.all([
+          findBarcodeConflictsInDatabase([typedBarcode]),
+          resolveMissingInventoryRolls([typedBarcode], inventoryRolls)
+        ]);
+        const fullCheck = validateCandidateReconciliationBarcode(typedBarcode, {
+          existingRolls: inventoryRolls,
+          pendingAddedRolls,
+          historicalRolls: missingHistorical,
+          deletedBarcodes,
+          conflictingBarcodes: conflicts
+        });
+        if (!fullCheck.ok) {
+          setNewRecRollError(
+            conflicts[0]
+              ? formatBarcodeConflictMessage(typedBarcode, conflicts[0])
+              : fullCheck.reason
+          );
+          return;
+        }
+        finalBarcode = fullCheck.barcode;
+      } else {
+        finalBarcode = await generateFreshDatabaseBarcode({
+          existingRolls: inventoryRolls,
+          pendingAddedRolls,
+          deletedBarcodes,
+          generator: generateBarcodeId,
+          prefix: 'RM-BC'
+        });
+      }
+    } catch (lookupErr) {
+      setNewRecRollError(
+        `Could not verify barcode uniqueness with the database: ${lookupErr?.message || lookupErr}`
+      );
+      return;
+    } finally {
+      setRecRollChecking(false);
+    }
+
     const matchedItem = (safeInventory || []).find(
       (i) => String(i.id) === String(newRecRollDraft.selectedItemId)
     );
@@ -4772,9 +4847,7 @@ export default function InventoryManagement({
       invoiceNo: String(newRecRollDraft.invoiceNo || '').trim(),
       batchNo: String(newRecRollDraft.batchNo || '').trim(),
       locationBay: String(newRecRollDraft.locationBay || 'Store Bay').trim(),
-      barcode:
-        String(newRecRollDraft.barcode || '').trim() ||
-        generateUniqueReconciliationBarcode(inventoryRolls, pendingAddedRolls, deletedBarcodes, generateBarcodeId),
+      barcode: finalBarcode,
       notes: String(newRecRollDraft.notes || '').trim()
     };
 
@@ -4798,6 +4871,26 @@ export default function InventoryManagement({
     const actor = loggedInActorLabel(currentUser);
     const actorRole = anyAssignedRole(currentUser)?.[0] || currentUser?.role || '';
     const rowsForCommit = realStockRows;
+
+    const candidateBarcodes = (pendingAddedRolls || [])
+      .map((r) => String(r?.barcode || '').trim())
+      .filter(Boolean);
+    let resolvedHistorical = [];
+    let serverConflicts = [];
+    if (candidateBarcodes.length > 0) {
+      try {
+        [serverConflicts, resolvedHistorical] = await Promise.all([
+          findBarcodeConflictsInDatabase(candidateBarcodes),
+          resolveMissingInventoryRolls(candidateBarcodes, inventoryRolls)
+        ]);
+      } catch (lookupErr) {
+        setRecCommitError(
+          `Could not verify new roll barcodes against the database: ${lookupErr?.message || lookupErr}`
+        );
+        return;
+      }
+    }
+
     const plan = planBarcodeReconciliationCommit({
       rollRows: rowsForCommit,
       physicalCounts,
@@ -4805,6 +4898,8 @@ export default function InventoryManagement({
       pendingAddedRolls,
       inventory,
       inventoryRolls,
+      historicalRolls: resolvedHistorical,
+      conflictingBarcodes: serverConflicts,
       notes: recNotes,
       actor,
       actorRole,
@@ -4836,10 +4931,10 @@ export default function InventoryManagement({
         }
       }
 
-      // 2. Save newly added film rolls
+      // 2. Save newly added film rolls (insert-only: never overwrite historical rows)
       for (const addedRoll of plan.newRolls) {
         if (onAddRoll) {
-          await onAddRoll(addedRoll);
+          await onAddRoll(addedRoll, { insertOnly: true });
         }
       }
 
@@ -8183,7 +8278,10 @@ export default function InventoryManagement({
                     className="form-control"
                     required
                     value={newRecRollDraft.barcode}
-                    onChange={(e) => setNewRecRollDraft((p) => ({ ...p, barcode: e.target.value }))}
+                    onChange={(e) => {
+                      setNewRecRollError('');
+                      setNewRecRollDraft((p) => ({ ...p, barcode: e.target.value }));
+                    }}
                   />
                 </div>
 
@@ -8328,8 +8426,8 @@ export default function InventoryManagement({
                 <button type="button" className="btn-secondary" onClick={() => setIsAddRecRollModalOpen(false)}>
                   Cancel
                 </button>
-                <button type="submit" className="btn-primary" data-testid="rec-save-new-roll-btn" style={{ background: '#059669', borderColor: '#059669' }}>
-                  <Plus size={16} /> Add Roll to Reconciliation Sheet
+                <button type="submit" disabled={recRollChecking} className="btn-primary" data-testid="rec-save-new-roll-btn" style={{ background: '#059669', borderColor: '#059669' }}>
+                  <Plus size={16} /> {recRollChecking ? 'Checking Barcode...' : 'Add Roll to Reconciliation Sheet'}
                 </button>
               </div>
             </form>

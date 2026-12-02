@@ -21,8 +21,11 @@ import {
 import { buildRollLineage } from '../src/utils/rollLineage.js';
 import {
   buildReconciliationRollRows,
+  generateUniqueReconciliationBarcode,
   partitionReconciliationRolls,
-  summarizeReconciliationRows
+  planBarcodeReconciliationCommit,
+  summarizeReconciliationRows,
+  validateCandidateReconciliationBarcode
 } from '../src/utils/physicalReconciliation.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -330,4 +333,165 @@ test('Truncation checks never fail silently when server limits or guard caps are
   assert.equal(/\.limit\(500\)/.test(bugs), false);
   assert.equal(/\.limit\(500\)/.test(chg), false);
   assert.equal(/for\s*\(\s*let\s+from\s*=\s*0;\s*from\s*<\s*20000/.test(sds), false);
+});
+
+test('Historical Consumed or Deleted barcodes cannot be added in Reconciliation or overwritten via saveInventoryRollToSupabase', async () => {
+  const { mod, close } = await loadDataService();
+  const {
+    findBarcodeConflictsInDatabase,
+    generateFreshDatabaseBarcode,
+    resolveMissingInventoryRolls,
+    saveInventoryRollToSupabase
+  } = mod;
+
+  const inventoryRollsTable = [
+    { barcode_id: 'RM-LIVE-01', roll_type: 'RAW_MATERIAL', item_id: 'ITEM-PET', film_type: 'PET', micron: 12, width_mm: 1000, net_weight_kg: 120, available_weight_kg: 120, status: 'In Stock (RM)', qc_status: 'Approved' },
+    { barcode_id: 'RM-HIST-CONSUMED', roll_type: 'RAW_MATERIAL', item_id: 'ITEM-PET', film_type: 'PET', micron: 12, width_mm: 1000, net_weight_kg: 100, available_weight_kg: 0, status: 'Consumed', qc_status: 'Approved' },
+    { barcode_id: 'RM-HIST-DELETED', roll_type: 'RAW_MATERIAL', item_id: 'ITEM-PET', film_type: 'PET', micron: 12, width_mm: 1000, net_weight_kg: 90, available_weight_kg: 0, status: 'Deleted', qc_status: 'Approved' }
+  ];
+  const deletedBarcodesTable = [
+    { barcode: 'RM-DEL-ONLY', source_module: 'Raw Material', description: 'Deleted roll', deleted_reason: 'Duplicate' }
+  ];
+  const barcodeRegistryTable = [
+    ...inventoryRollsTable.map((r) => ({ barcode: r.barcode_id, source_module: 'Raw Material', status: r.status, source_table: 'inventory_rolls' })),
+    { barcode: 'RM-DEL-ONLY', source_module: 'Deleted', status: 'Deleted', source_table: 'deleted_barcodes' },
+    { barcode: 'RM-REG-ONLY', source_module: 'SFG Store', status: 'Consumed', source_table: 'sfg_goods' }
+  ];
+
+  const writeOps = { insert: [], upsert: [] };
+  const client = {
+    from(table) {
+      const rowsByTable = {
+        inventory_rolls: inventoryRollsTable,
+        deleted_barcodes: deletedBarcodesTable,
+        barcode_registry: barcodeRegistryTable
+      };
+      const tableRows = rowsByTable[table] || [];
+      const state = { inFilters: [], ilikeFilter: null };
+      const api = {
+        select() { return api; },
+        in(col, vals) { state.inFilters.push({ col, vals }); return api; },
+        ilike(col, pat) { state.ilikeFilter = { col, pat: String(pat || '').toLowerCase() }; return api; },
+        order() { return api; },
+        limit() {
+          const filtered = tableRows.filter((r) => !state.ilikeFilter || String(r[state.ilikeFilter.col] || '').toLowerCase() === state.ilikeFilter.pat);
+          return Promise.resolve({ data: filtered, error: null });
+        },
+        range(from, to) {
+          let filtered = [...tableRows];
+          for (const { col, vals } of state.inFilters) {
+            filtered = filtered.filter((r) => vals.includes(r[col]));
+          }
+          return Promise.resolve({ data: filtered.slice(from, to + 1), error: null });
+        },
+        insert(payload) {
+          writeOps.insert.push({ table, payload });
+          if (table === 'inventory_rolls') inventoryRollsTable.push(payload);
+          return Promise.resolve({ error: null });
+        },
+        upsert(payload) {
+          writeOps.upsert.push({ table, payload });
+          return Promise.resolve({ error: null });
+        }
+      };
+      return api;
+    }
+  };
+
+  try {
+    // 1. Live list intentionally does NOT include Consumed or Deleted rows
+    const liveInventoryRolls = [
+      { barcodeId: 'RM-LIVE-01', status: 'In Stock (RM)', availableWeightKg: 120, netWeightKg: 120, itemId: 'ITEM-PET' }
+    ];
+
+    // 2. Full-table lookup catches Consumed (case-insensitive), Deleted, and Registry barcodes
+    const conflicts = await findBarcodeConflictsInDatabase(
+      ['rm-hist-consumed', 'RM-DEL-ONLY', 'RM-REG-ONLY', 'RM-FRESH-999'],
+      { client }
+    );
+    assert.deepEqual(
+      conflicts.map((c) => c.key).sort(),
+      ['rm-del-only', 'rm-hist-consumed', 'rm-reg-only']
+    );
+
+    // 3. Auto-generation skips historical Consumed / Deleted / Registry codes even when live list lacks them
+    const seq = ['RM-HIST-CONSUMED', 'RM-DEL-ONLY', 'RM-REG-ONLY', 'RM-FRESH-777'];
+    let idx = 0;
+    const allocated = await generateFreshDatabaseBarcode({
+      existingRolls: liveInventoryRolls,
+      deletedBarcodes: [],
+      generator: () => seq[idx++],
+      client
+    });
+    assert.equal(allocated, 'RM-FRESH-777');
+
+    // Also ensure helper generateUniqueReconciliationBarcode respects extraTakenBarcodes
+    assert.equal(
+      generateUniqueReconciliationBarcode(liveInventoryRolls, [], [], (() => {
+        const list = ['RM-HIST-CONSUMED', 'RM-CLEAN-1'];
+        let k = 0;
+        return () => list[k++];
+      })(), conflicts),
+      'RM-CLEAN-1'
+    );
+
+    // 4. Reconciliation plan MUST reject typed Consumed or Deleted barcodes (never enter newRolls)
+    const missingHist = await resolveMissingInventoryRolls(['RM-HIST-CONSUMED', 'RM-HIST-DELETED', 'RM-DEL-ONLY'], liveInventoryRolls, { client });
+    const recConflicts = await findBarcodeConflictsInDatabase(['RM-HIST-CONSUMED', 'RM-DEL-ONLY'], { client });
+
+    assert.equal(
+      validateCandidateReconciliationBarcode('RM-HIST-CONSUMED', {
+        existingRolls: liveInventoryRolls,
+        historicalRolls: missingHist,
+        conflictingBarcodes: recConflicts
+      }).ok,
+      false
+    );
+
+    const commitWithHistorical = planBarcodeReconciliationCommit({
+      rollRows: [],
+      pendingAddedRolls: [
+        { barcode: 'RM-HIST-CONSUMED', filmType: 'PET', micron: 12, widthMm: 1000, netWeightKg: 55 },
+        { barcode: 'RM-DEL-ONLY', filmType: 'PET', micron: 12, widthMm: 1000, netWeightKg: 60 }
+      ],
+      inventory: [{ id: 'ITEM-PET', itemName: 'PET 12u', filmType: 'PET', micron: 12, widthMm: 1000, availableQtyKg: 120, unitPrice: 100 }],
+      inventoryRolls: liveInventoryRolls,
+      historicalRolls: missingHist,
+      conflictingBarcodes: recConflicts
+    });
+    assert.equal(commitWithHistorical.ok, false);
+    assert.equal(commitWithHistorical.newRolls.length, 0, 'Consumed or Deleted barcode must NOT enter newRolls');
+    assert.equal(commitWithHistorical.newAdjustments.length, 0);
+    assert.ok(commitWithHistorical.errors.some((e) => /RM-HIST-CONSUMED/i.test(e)));
+    assert.ok(commitWithHistorical.errors.some((e) => /RM-DEL-ONLY/i.test(e)));
+
+    // 5. saveInventoryRollToSupabase with insertOnly=true aborts before write and NEVER upserts over historical rows
+    await assert.rejects(
+      saveInventoryRollToSupabase(
+        { barcodeId: 'RM-HIST-CONSUMED', itemId: 'ITEM-PET', netWeightKg: 55, availableWeightKg: 55, status: 'In Stock (RM)' },
+        { insertOnly: true, client }
+      ),
+      /already exists|cannot be reused or overwritten/i
+    );
+    await assert.rejects(
+      saveInventoryRollToSupabase(
+        { barcodeId: 'RM-DEL-ONLY', itemId: 'ITEM-PET', netWeightKg: 60, availableWeightKg: 60, status: 'In Stock (RM)' },
+        { insertOnly: true, client }
+      ),
+      /Deleted|cannot be reused or overwritten/i
+    );
+    assert.equal(writeOps.upsert.length, 0, 'Historical rows must NEVER be upserted');
+    assert.equal(writeOps.insert.length, 0);
+
+    // 6. Truly new barcode inserts cleanly without calling upsert
+    await saveInventoryRollToSupabase(
+      { barcodeId: 'RM-FRESH-999', itemId: 'ITEM-PET', netWeightKg: 45, availableWeightKg: 45, status: 'In Stock (RM)' },
+      { insertOnly: true, client }
+    );
+    assert.equal(writeOps.insert.length, 1);
+    assert.equal(writeOps.insert[0].payload.barcode_id, 'RM-FRESH-999');
+    assert.equal(writeOps.upsert.length, 0);
+  } finally {
+    await close();
+  }
 });

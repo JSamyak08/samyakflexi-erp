@@ -2702,6 +2702,217 @@ export async function resolveMissingInventoryRolls(
   return fetchInventoryRollsByBarcodes(missing, { client });
 }
 
+function isMissingRelationOrRpcError(error) {
+  const msg = String(error?.message || error?.details || '');
+  return (
+    String(error?.code || '') === '42P01' ||
+    /does not exist|could not find the table|could not find the function|schema cache/i.test(msg)
+  );
+}
+
+export function formatBarcodeConflictMessage(barcode, conflict = null) {
+  const code = String(barcode || conflict?.barcode || '').trim();
+  const status = String(conflict?.status || '').trim();
+  if (conflict?.source === 'deleted_barcodes' || status.toLowerCase() === 'deleted') {
+    return `Barcode "${code}" is marked Deleted and cannot be reused or overwritten.`;
+  }
+  if (status) {
+    return `Barcode "${code}" already exists in ${conflict?.source || 'inventory_rolls'} (${status}) and cannot be reused or overwritten.`;
+  }
+  return `Barcode "${code}" already exists in the barcode registry and cannot be reused or overwritten.`;
+}
+
+/**
+ * Checks candidate barcodes against ALL rows of `inventory_rolls` (including Consumed,
+ * Void, Deleted, Reversed, Dispatched), `deleted_barcodes`, and `barcode_registry`.
+ */
+export async function findBarcodeConflictsInDatabase(barcodes = [], { client = supabase } = {}) {
+  if (client === supabase && !isSupabaseConfigured()) {
+    return [];
+  }
+  const uniqueCodes = [];
+  const expandedCodes = [];
+  const seenKeys = new Set();
+  const seenExpanded = new Set();
+
+  for (const raw of barcodes || []) {
+    const clean = String(raw || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      uniqueCodes.push(clean);
+    }
+    for (const variant of [clean, clean.toUpperCase(), clean.toLowerCase()]) {
+      if (!seenExpanded.has(variant)) {
+        seenExpanded.add(variant);
+        expandedCodes.push(variant);
+      }
+    }
+  }
+  if (uniqueCodes.length === 0) return [];
+
+  const conflictsByKey = new Map();
+  const recordConflict = (rawCode, conflict) => {
+    const clean = String(rawCode || '').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (!seenKeys.has(key)) return;
+    if (!conflictsByKey.has(key)) {
+      conflictsByKey.set(key, { barcode: clean, key, ...conflict });
+    }
+  };
+
+  // 1. Full inventory_rolls lookup (all statuses, no live-only filter)
+  const rollHits = await fetchInventoryRollsByBarcodes(expandedCodes, { client });
+  for (const roll of rollHits || []) {
+    const code = roll.barcodeId || roll.barcode || roll.id;
+    recordConflict(code, {
+      source: 'inventory_rolls',
+      status: roll.status || 'Exists',
+      roll
+    });
+  }
+
+  // Case-insensitive catch for mixed-case existing barcode_id values not covered by upper/lower
+  const remainingForIlike = uniqueCodes.filter((c) => !conflictsByKey.has(c.toLowerCase()));
+  if (remainingForIlike.length > 0 && remainingForIlike.length <= 25) {
+    for (const code of remainingForIlike) {
+      const q = client.from('inventory_rolls').select('barcode_id, status');
+      if (typeof q?.ilike === 'function') {
+        const literal = code.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+        const { data, error } = await q.ilike('barcode_id', literal).limit(5);
+        if (error) {
+          handleSupabaseError(error, 'inventory_rolls');
+        }
+        for (const row of data || []) {
+          recordConflict(row.barcode_id, {
+            source: 'inventory_rolls',
+            status: row.status || 'Exists',
+            roll: mapInventoryRollRow(row)
+          });
+        }
+      }
+    }
+  }
+
+  // 2. deleted_barcodes lookup
+  let checkedDeletedViaRpc = false;
+  if (client === supabase && typeof client.rpc === 'function') {
+    const { data, error } = await client.rpc('deleted_barcode_hits', { p_codes: uniqueCodes });
+    if (!error && Array.isArray(data)) {
+      checkedDeletedViaRpc = true;
+      for (const row of data) {
+        const norm = normalizeDeletedBarcode(row);
+        if (norm) {
+          recordConflict(norm.barcode, {
+            source: 'deleted_barcodes',
+            status: 'Deleted',
+            deletedHit: norm
+          });
+        }
+      }
+    } else if (error && !isMissingRelationOrRpcError(error)) {
+      // Fallback to direct deleted_barcodes table query below
+      checkedDeletedViaRpc = false;
+    }
+  }
+  if (!checkedDeletedViaRpc) {
+    const deletedBatches = chunkValues(expandedCodes, 150);
+    for (const batch of deletedBatches) {
+      const q = client.from('deleted_barcodes').select('barcode, source_module, description, deleted_reason');
+      if (q && typeof q.in === 'function') {
+        const res = await q.in('barcode', batch).order('barcode', { ascending: true }).range(0, 999);
+        if (res?.error) {
+          if (!isMissingRelationOrRpcError(res.error)) handleSupabaseError(res.error, 'deleted_barcodes');
+        } else {
+          for (const row of res?.data || []) {
+            recordConflict(row.barcode, {
+              source: 'deleted_barcodes',
+              status: 'Deleted',
+              deletedHit: normalizeDeletedBarcode(row)
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // 3. barcode_registry lookup (spans RM, SFG, FG, Deleted, Balance, etc.)
+  const registryBatches = chunkValues(expandedCodes, 150);
+  for (const batch of registryBatches) {
+    try {
+      const rows = await paginateQuery(
+        () => client
+          .from('barcode_registry')
+          .select('barcode, source_module, description, status, source_table')
+          .in('barcode', batch)
+          .order('barcode', { ascending: true }),
+        {
+          pageSize: SUPABASE_PAGE_SIZE,
+          label: 'barcode_registry lookup',
+          onError: (error) => {
+            if (isMissingRelationOrRpcError(error)) return;
+            handleSupabaseError(error, 'barcode_registry');
+          }
+        }
+      );
+      for (const row of rows || []) {
+        recordConflict(row.barcode, {
+          source: row.source_table || 'barcode_registry',
+          status: row.status || row.source_module || 'Exists'
+        });
+      }
+    } catch (err) {
+      if (!isMissingRelationOrRpcError(err)) throw err;
+    }
+  }
+
+  return Array.from(conflictsByKey.values());
+}
+
+/**
+ * Generates a fresh barcode guaranteed not to collide with local state or any row
+ * in inventory_rolls (including historical), deleted_barcodes, or barcode_registry.
+ */
+export async function generateFreshDatabaseBarcode({
+  existingRolls = [],
+  pendingAddedRolls = [],
+  deletedBarcodes = [],
+  generator,
+  prefix = 'RM-BC',
+  client = supabase,
+  maxAttempts = 20
+} = {}) {
+  if (typeof generator !== 'function') {
+    throw new Error('A barcode generator function is required.');
+  }
+  const taken = new Set();
+  for (const roll of [...(existingRolls || []), ...(pendingAddedRolls || [])]) {
+    const code = String(roll?.barcodeId || roll?.barcode || roll?.id || '').trim().toLowerCase();
+    if (code) taken.add(code);
+  }
+  for (const entry of deletedBarcodes || []) {
+    const code = String(typeof entry === 'string' ? entry : (entry?.barcode || entry?.barcodeId || entry?.id || ''))
+      .trim()
+      .toLowerCase();
+    if (code) taken.add(code);
+  }
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const candidate = String(generator(prefix) || '').trim();
+    if (!candidate) continue;
+    const key = candidate.toLowerCase();
+    if (taken.has(key)) continue;
+    taken.add(key);
+    const conflicts = await findBarcodeConflictsInDatabase([candidate], { client });
+    if (conflicts.length === 0) {
+      return candidate;
+    }
+  }
+  throw new Error(`Could not allocate a unique ${prefix} barcode after ${maxAttempts} attempts. Please retry.`);
+}
+
 /**
  * On-demand paginated fetch for historical / non-live inventory rolls
  * (Consumed, Void, Deleted, Reversed, Dispatched, or all rolls for a job/order).
@@ -2845,16 +3056,22 @@ export async function fetchRecordBalanceRolls(recordId) {
   }
 }
 
-export async function saveInventoryRollToSupabase(roll) {
-  if (!isSupabaseConfigured() || !roll) {
+export async function saveInventoryRollToSupabase(roll, { insertOnly = false, client = supabase } = {}) {
+  if ((client === supabase && !isSupabaseConfigured()) || !roll) {
     throw new Error("Cannot save inventory roll: Supabase database connection is not available.");
   }
-  await ensureValidSession();
+  if (client === supabase) {
+    await ensureValidSession();
+  }
+  const barcodeId = String(roll.barcodeId || roll.id || '').trim();
+  if (!barcodeId) {
+    throw new Error('Cannot save inventory roll: barcode_id is required.');
+  }
   const netWeight = Number(roll.netWeightKg) || 0;
   const availableWeight = Number(roll.availableWeightKg ?? roll.availableKg ?? netWeight) || 0;
 
   const fullPayload = {
-    barcode_id: roll.barcodeId || roll.id,
+    barcode_id: barcodeId,
     roll_type: roll.rollType || 'RAW_MATERIAL',
     item_id: roll.itemId || '',
     item_name: roll.itemName || '',
@@ -2922,8 +3139,17 @@ export async function saveInventoryRollToSupabase(roll) {
       ...(roll.grnNo || roll.grn_no ? { grnNo: roll.grnNo || roll.grn_no } : {})
     }
   };
-  console.log('[inventory_rolls] Saving barcode:', roll.barcodeId || roll.id);
-  const { error: fullErr } = await supabase.from('inventory_rolls').upsert(fullPayload, { onConflict: 'barcode_id' });
+  console.log('[inventory_rolls] Saving barcode:', barcodeId, insertOnly ? '(insert-only)' : '');
+  if (insertOnly) {
+    const conflicts = await findBarcodeConflictsInDatabase([barcodeId], { client });
+    if (conflicts.length > 0) {
+      throw new Error(formatBarcodeConflictMessage(barcodeId, conflicts[0]));
+    }
+    const { error: insertErr } = await client.from('inventory_rolls').insert(fullPayload);
+    if (insertErr) handleSupabaseError(insertErr, 'inventory_rolls');
+    return;
+  }
+  const { error: fullErr } = await client.from('inventory_rolls').upsert(fullPayload, { onConflict: 'barcode_id' });
   if (fullErr) handleSupabaseError(fullErr, 'inventory_rolls');
 }
 
