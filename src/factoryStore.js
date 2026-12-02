@@ -1811,6 +1811,7 @@ export const ALL_MODULES = [
   { key: "user_management", label: "User Management & RBAC", category: "Administration" },
   { key: "cylinders", label: "Rotogravure Cylinders", category: "Pre-Press & Tooling" },
   { key: "printing_scheduler", label: "Printing Machine Scheduler", category: "Shop Floor & Planning" },
+  { key: "lamination", label: "Lamination", category: "Shop Floor & Planning" },
   { key: "supabase", label: "Supabase DB Connection", category: "Administration" },
   { key: "doc_settings", label: "Letterhead & Signatures", category: "Administration" },
   { key: "scrap_analytics", label: "Scrap & Wastage Analysis", category: "Core Operations" },
@@ -1819,6 +1820,7 @@ export const ALL_MODULES = [
 ];
 
 export const PRINT_RUN_ANALYTICS_ROLES = ['Admin', 'Plant Manager', 'Production Manager'];
+export const LAMINATION_EDIT_ROLES = ['Admin', 'Plant Manager', 'Production Manager', 'Lamination Operator'];
 
 export const generateFullRolePermissions = (allowAll = false) => {
   const perm = {};
@@ -1826,11 +1828,14 @@ export const generateFullRolePermissions = (allowAll = false) => {
     perm[r] = {};
     ALL_MODULES.forEach(m => {
       // Printing Operator and Shop Floor Operator open only Inventory,
-      // Printing Scheduler, and SFG / FG Store. The first two stay full
-      // write. sfg_store is the string "view": the screen opens, and store
-      // mutations stay off. Every other module remains a boolean.
+      // Printing Scheduler, and SFG / FG Store. Lamination Operator opens
+      // only Lamination (write) and SFG / FG Store ("view").
       if (r === "Printing Operator" || r === "Shop Floor Operator") {
         if (m.key === "inventory" || m.key === "printing_scheduler") perm[r][m.key] = true;
+        else if (m.key === "sfg_store") perm[r][m.key] = "view";
+        else perm[r][m.key] = false;
+      } else if (r === "Lamination Operator") {
+        if (m.key === "lamination") perm[r][m.key] = true;
         else if (m.key === "sfg_store") perm[r][m.key] = "view";
         else perm[r][m.key] = false;
       } else if (r === "Admin" || r === "Plant Manager" || r === "HR & Payroll Manager") {
@@ -1880,6 +1885,9 @@ export const generateFullRolePermissions = (allowAll = false) => {
     // Direct slitting moves film kilograms between widths. It is not a sidebar
     // screen in this release. Operators keep inventory write and stay off this key.
     perm[r].direct_slitting = DIRECT_SLITTING_ROLES.includes(r);
+    perm[r].lamination = r === "Store Manager"
+      ? "view"
+      : (LAMINATION_EDIT_ROLES.includes(r) ? true : Boolean(allowAll));
   });
   if (perm["Accounts Manager"]) {
     perm["Accounts"] = { ...perm["Accounts Manager"] };
@@ -1975,6 +1983,21 @@ export function applyPrintRunAnalyticsBoundary(rolePermissions) {
       ...(permissions || {}),
       print_run_analytics: PRINT_RUN_ANALYTICS_ROLES.includes(role)
     };
+  });
+  return next;
+}
+
+/** Fill missing lamination key without overwriting explicit permissions. */
+export function applyLaminationDefaults(matrix) {
+  if (!matrix || typeof matrix !== 'object' || Array.isArray(matrix)) return matrix;
+  const next = {};
+  Object.entries(matrix).forEach(([role, permissions]) => {
+    const row = { ...(permissions || {}) };
+    if (row.lamination !== true && row.lamination !== false && row.lamination !== 'view') {
+      if (role === 'Store Manager') row.lamination = 'view';
+      else row.lamination = LAMINATION_EDIT_ROLES.includes(role);
+    }
+    next[role] = row;
   });
   return next;
 }

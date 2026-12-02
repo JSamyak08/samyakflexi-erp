@@ -18,7 +18,7 @@ export const WASTAGE_ALLOWANCES_SETTING = 'wastage_allowances';
 export const WASTAGE_ALLOWANCE_MAX_PCT = 100;
 
 export const ALLOWANCE_VIEWER_ROLES = ['Admin', 'Plant Manager'];
-export const ALLOWANCE_HIDDEN_ROLES = ['Printing Operator', 'Shop Floor Operator'];
+export const ALLOWANCE_HIDDEN_ROLES = ['Printing Operator', 'Shop Floor Operator', 'Lamination Operator'];
 
 export const WASTAGE_ALLOWANCE_STAGES = [
   {

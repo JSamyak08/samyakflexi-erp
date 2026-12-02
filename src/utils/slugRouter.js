@@ -132,6 +132,16 @@ export const MODULES = [
     ],
   },
   {
+    key: 'lamination',
+    path: '/lamination',
+    legacy: ['/lamination'],
+    patterns: [
+      { section: 'queue', segs: [], default: true },
+      { section: 'job', segs: ['jobs', ':orderId'], idParam: 'orderId' },
+      { section: 'completed', segs: ['completed'] },
+    ],
+  },
+  {
     key: 'production_records',
     path: '/production',
     legacy: ['/production-records', '/production'],
@@ -628,7 +638,7 @@ function detailPatternFor(mod, section, id) {
       if (section === 'inward') return pattern.section === 'inward-item';
       if (section === 'indents' || section === 'indent') return pattern.section === 'indent';
       if (section === 'machines' || section === 'machine') return pattern.section === 'machine';
-      if ((section === 'queue' || section === 'job') && mod.key === 'printing_scheduler') return pattern.section === 'job';
+      if ((section === 'queue' || section === 'job') && (mod.key === 'printing_scheduler' || mod.key === 'lamination')) return pattern.section === 'job';
       if (section === 'job-data-sheets' || section === 'sheet') return pattern.section === 'sheet';
       return false;
     });

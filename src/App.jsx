@@ -6,6 +6,7 @@ import {
   DEFAULT_ROLE_PERMISSIONS,
   applyBarcodePermissionDefaults,
   applyDirectSlittingDefaults,
+  applyLaminationDefaults,
   applyOperatorSfgViewBoundary,
   applyPrintRunAnalyticsDefaults,
   isOrderOverdue,
@@ -123,6 +124,7 @@ import ChangelogScreen from './components/ChangelogScreen';
 import InkManagement from './components/InkManagement';
 import DispatchManagement from './components/DispatchManagement';
 import SFGStoreManagement from './components/SFGStoreManagement';
+import LaminationQueue from './components/LaminationQueue';
 import ExecutiveAlertsSection from './components/ExecutiveAlertsSection';
 import PurchaseOrderManagement from './components/PurchaseOrderManagement';
 import WeighingScaleWidget from './components/WeighingScaleWidget';
@@ -135,7 +137,7 @@ import {
 import UniversalBarcodeScannerModal from './components/UniversalBarcodeScannerModal';
 import Preloader from './components/Preloader';
 import { bootLoaderIsReady, shouldShowBootLoader } from './bootLoader';
-import { roleHasModule, roleNeedsAny, canReadPayroll, cachesToDrop, BOOT_NEEDS, firstAllowedModule, nextModuleForDeniedTab, roleCanEditSfgStore } from './bootAccess';
+import { roleHasModule, roleNeedsAny, canReadPayroll, cachesToDrop, BOOT_NEEDS, firstAllowedModule, nextModuleForDeniedTab, roleCanEditSfgStore, roleCanEditLamination } from './bootAccess';
 import { assignedRolesOf, hasOnlyRole, rawRoleNames, userHasRole } from './assignedRoles';
 import { canRevertConsumption } from './utils/revertConsumption';
 import ConsumptionRevertNotices from './components/ConsumptionRevertNotices';
@@ -646,7 +648,7 @@ export default function App() {
   const [rolePermissions, setRolePermissions] = useState(() => {
     const cached = safeLocalStorageGet('samyak_cache_role_permissions', null);
     if (cached && typeof cached === 'object' && !Array.isArray(cached) && Object.keys(cached).length > 0) {
-      return applyPrintRunAnalyticsDefaults(applyDirectSlittingDefaults(applyBarcodePermissionDefaults(cached)));
+      return applyLaminationDefaults(applyPrintRunAnalyticsDefaults(applyDirectSlittingDefaults(applyBarcodePermissionDefaults(cached))));
     }
     return DEFAULT_ROLE_PERMISSIONS;
   });
@@ -1469,7 +1471,7 @@ export default function App() {
         if (loadedMatrix && typeof loadedMatrix === 'object' && !Array.isArray(loadedMatrix) && Object.keys(loadedMatrix).length > 0) {
           accessMatrix = loadedMatrix;
         }
-        accessMatrix = applyOperatorSfgViewBoundary(applyPrintRunAnalyticsDefaults(applyDirectSlittingDefaults(applyBarcodePermissionDefaults(accessMatrix))));
+        accessMatrix = applyOperatorSfgViewBoundary(applyLaminationDefaults(applyPrintRunAnalyticsDefaults(applyDirectSlittingDefaults(applyBarcodePermissionDefaults(accessMatrix)))));
         setRolePermissions(accessMatrix);
         safeLocalStorageSet('samyak_cache_role_permissions', accessMatrix);
         const allow = (moduleKey) => roleHasModule(accessMatrix, roleNames, moduleKey);
@@ -1818,7 +1820,7 @@ export default function App() {
         }
 
         if (supaRolePerms && typeof supaRolePerms === 'object' && Object.keys(supaRolePerms).length > 0) {
-          const nextPerms = applyPrintRunAnalyticsDefaults(applyDirectSlittingDefaults(applyBarcodePermissionDefaults(supaRolePerms)));
+          const nextPerms = applyLaminationDefaults(applyPrintRunAnalyticsDefaults(applyDirectSlittingDefaults(applyBarcodePermissionDefaults(supaRolePerms))));
           setRolePermissions(nextPerms);
           safeLocalStorageSet('samyak_cache_role_permissions', nextPerms);
         }
@@ -5672,7 +5674,7 @@ export default function App() {
             </>
           )}
 
-          {(isTabAllowed('printing_scheduler') || isTabAllowed('production_records') || isTabAllowed('sfg_store') || isTabAllowed('cylinders')) && (
+          {(isTabAllowed('printing_scheduler') || isTabAllowed('lamination') || isTabAllowed('production_records') || isTabAllowed('sfg_store') || isTabAllowed('cylinders')) && (
             <>
               <div className="sidebar-section-header">Plant Operations</div>
 
@@ -5683,6 +5685,16 @@ export default function App() {
                   color="#2563eb"
                   icon={Printer}
                   label="Printing Scheduler"
+                />
+              )}
+
+              {isTabAllowed('lamination') && (
+                <SidebarNavItem
+                  active={activeTab === 'lamination'}
+                  onClick={() => handleTabChange('lamination')}
+                  color="#0f766e"
+                  icon={Layers}
+                  label="Lamination"
                 />
               )}
 
@@ -6044,6 +6056,7 @@ export default function App() {
               {moduleOpen && activeTab === 'user_management' && 'Departmental User Management (RBAC)'}
               {moduleOpen && activeTab === 'cylinders' && 'Rotogravure Cylinder Database'}
               {moduleOpen && activeTab === 'printing_scheduler' && 'Printing Machine Production Scheduler & Time Board'}
+              {moduleOpen && activeTab === 'lamination' && 'Solventless Lamination Queue & Roll Operations'}
               {moduleOpen && activeTab === 'supabase' && 'Supabase Cloud Database & API Service'}
               {moduleOpen && activeTab === 'doc_settings' && 'Letterhead Signature & Series Settings'}
               {moduleOpen && activeTab === 'bug_reports' && 'Bug Reports'}
@@ -7205,6 +7218,18 @@ export default function App() {
             onActiveRunningJobChange={handleActiveRunningJobChange}
             canViewPrintAnalytics={canViewPrintRunAnalytics(currentUser, rolePermissions)}
             urlParams={urlParams}
+          />
+        )}
+
+        {/* TAB: SOLVENTLESS LAMINATION */}
+        {moduleOpen && activeTab === 'lamination' && (
+          <LaminationQueue
+            currentUser={currentUser}
+            canEdit={roleCanEditLamination(rolePermissions, assignedRolesOf(currentUser))}
+            section={routeInfo.section}
+            focusOrderId={routeInfo.params?.orderId || ''}
+            onSectionChange={(sec, ordId) => pushSlugState('lamination', { section: sec, ...(ordId ? { orderId: ordId } : {}) })}
+            onOpenSfgStore={isTabAllowed('sfg_store') ? () => handleTabChange('sfg_store') : null}
           />
         )}
 

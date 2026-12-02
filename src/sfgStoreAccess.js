@@ -3,10 +3,11 @@
  * The rest of the matrix stays true or false. "view" means the screen
  * opens for search, filter, and lookup, and store mutations stay off.
  *
- * Printing Operator and Shop Floor Operator are fixed at that level.
- * Inventory and the Printing Scheduler stay full write for those roles.
+ * Printing Operator, Shop Floor Operator, and Lamination Operator are fixed at that level.
+ * Printing Scheduler and Inventory stay full write for Printing / Shop Floor Operators,
+ * while Lamination keeps full access for Lamination Operator.
  */
-export const SFG_VIEW_ONLY_ROLES = ['Printing Operator', 'Shop Floor Operator'];
+export const SFG_VIEW_ONLY_ROLES = ['Printing Operator', 'Shop Floor Operator', 'Lamination Operator'];
 
 export function nextSfgStorePermission(current) {
   if (current === true) return 'view';

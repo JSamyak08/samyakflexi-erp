@@ -19,6 +19,7 @@ export const PLANT_ROLE_OPTIONS = [
   { role: 'Sales Manager', dept: 'Sales & Commercial' },
   { role: 'Accounts Manager', dept: 'Accounts & Finance' },
   { role: 'Printing Operator', dept: 'Rotogravure Printing' },
+  { role: 'Lamination Operator', dept: 'Solventless Lamination' },
   { role: 'Shop Floor Operator', dept: 'Lamination & Printing' },
 ];
 
