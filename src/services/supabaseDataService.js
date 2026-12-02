@@ -27,7 +27,17 @@ import {
   stripMissingOptionalColumns
 } from '../utils/productionRecordPersistence';
 import { canonicalJobPrinting, resolveJobMasterPrinting } from '../utils/wastageAllowances';
-import { fetchAllPages, paginateQuery } from '../utils/supabasePagination';
+import {
+  SUPABASE_PAGE_SIZE,
+  chunkValues,
+  fetchAllPages,
+  paginateQuery
+} from '../utils/supabasePagination';
+import {
+  HISTORICAL_INVENTORY_ROLL_STATUSES,
+  LIVE_ROLLS_POSTGREST_OR_FILTER,
+  isLiveInventoryRoll
+} from '../utils/inventoryRollStatuses';
 export { uploadArtworkFile, uploadDocumentFile, openArtworkViewer, fileToDataUrl };
 
 /**
@@ -465,17 +475,19 @@ async function listSfgFgStockBlockingDelete(orderId) {
   const dust = 0.009;
   const blocks = [];
   const read = async (table, build) => {
-    const { data, error } = await build(supabase.from(table));
-    if (error) {
+    try {
+      return await paginateQuery(() => build(supabase.from(table)));
+    } catch (error) {
       if (isMissingRelationError(error)) return [];
       handleSupabaseError(error, table);
+      return [];
     }
-    return data || [];
   };
 
   const sfgRows = await read('sfg_goods', (query) => query
     .select('sfg_batch_code, job_name, available_kg, total_net_kg, consumed_kg')
-    .eq('order_id', orderId));
+    .eq('order_id', orderId)
+    .order('sfg_batch_code', { ascending: true }));
   sfgRows.forEach((row) => {
     const available = row.available_kg != null && row.available_kg !== ''
       ? stockKg(row.available_kg)
@@ -487,7 +499,8 @@ async function listSfgFgStockBlockingDelete(orderId) {
 
   const fgRows = await read('fg_goods', (query) => query
     .select('fg_batch_code, job_name, total_net_kg, status')
-    .eq('order_id', orderId));
+    .eq('order_id', orderId)
+    .order('fg_batch_code', { ascending: true }));
   fgRows.forEach((row) => {
     const status = String(row.status || '');
     if (/consumed|dispatch/i.test(status)) return;
@@ -498,7 +511,8 @@ async function listSfgFgStockBlockingDelete(orderId) {
   const itemIds = [`SFG-ITEM-${orderId}`, `FG-ITEM-${orderId}`];
   const items = await read('inventory', (query) => query
     .select('id, item_code, item_name, stock_qty_kg, category')
-    .in('id', itemIds));
+    .in('id', itemIds)
+    .order('id', { ascending: true }));
   items.forEach((row) => {
     const kg = stockKg(row.stock_qty_kg);
     if (kg > dust && isSfgOrFgRoll({ category: row.category, roll_type: row.id })) {
@@ -509,7 +523,8 @@ async function listSfgFgStockBlockingDelete(orderId) {
   const rolls = await read('inventory_rolls', (query) => query
     .select('barcode_id, item_name, available_weight_kg, roll_type, category, status, sfg_type, fg_type')
     .eq('order_id', orderId)
-    .gt('available_weight_kg', dust));
+    .gt('available_weight_kg', dust)
+    .order('barcode_id', { ascending: true }));
   rolls.forEach((row) => {
     const status = String(row.status || '');
     if (/reversed|void/i.test(status)) return;
@@ -584,10 +599,10 @@ export async function fetchVendors() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const { data, error } = await supabase.from('vendors').select('*').order('name');
-    if (error) {
-      handleSupabaseError(error, 'vendors');
-    }
+    const data = await paginateQuery(
+      () => supabase.from('vendors').select('*').order('name').order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'vendors') }
+    );
     if (!data) return [];
 
     return data.map(v => ({
@@ -663,10 +678,10 @@ export async function fetchClients() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const { data, error } = await supabase.from('clients').select('*').order('name');
-    if (error) {
-      handleSupabaseError(error, 'clients');
-    }
+    const data = await paginateQuery(
+      () => supabase.from('clients').select('*').order('name').order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'clients') }
+    );
     if (!data) return [];
 
     return data.map(c => ({
@@ -1346,7 +1361,9 @@ export async function saveGRNToSupabase(grn) {
   const targetVName = String(clean.vendorName || grn.vendorName || '').trim();
 
   try {
-    const { data: allVendors } = await supabase.from('vendors').select('id, name');
+    const allVendors = await paginateQuery(
+      () => supabase.from('vendors').select('id, name').order('id', { ascending: true })
+    );
     if (allVendors && allVendors.length > 0) {
       let match = null;
       if (targetVId) {
@@ -2330,13 +2347,14 @@ export async function fetchUsers() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const { data, error } = await supabase
-      .from('users')
-      .select('id, username, full_name, email, role, assigned_roles, department, active, status')
-      .order('full_name');
-    if (error) {
-      handleSupabaseError(error, 'users');
-    }
+    const data = await paginateQuery(
+      () => supabase
+        .from('users')
+        .select('id, username, full_name, email, role, assigned_roles, department, active, status')
+        .order('full_name')
+        .order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'users') }
+    );
     if (!data) return [];
 
     return data
@@ -2419,10 +2437,10 @@ export async function fetchJobDataSheets() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const { data, error } = await supabase.from('job_datasheets').select('*').order('created_at', { ascending: false });
-    if (error) {
-      handleSupabaseError(error, 'job_datasheets');
-    }
+    const data = await paginateQuery(
+      () => supabase.from('job_datasheets').select('*').order('created_at', { ascending: false, nullsFirst: false }).order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'job_datasheets') }
+    );
     if (!data) return [];
 
     return data.map(s => ({
@@ -2520,92 +2538,219 @@ export async function clearAllSupabaseData() {
 // 9. INVENTORY ROLLS & BARCODES
 // ============================================================================
 
-export async function fetchInventoryRolls() {
-  if (!isSupabaseConfigured()) {
+export async function fetchInventoryRolls({ client = supabase } = {}) {
+  if (client === supabase && !isSupabaseConfigured()) {
     throw new Error("Supabase is not configured.");
   }
   try {
     const data = await fetchAllPages(
-      (from) => supabase
-        .from('inventory_rolls')
-        .select('*')
-        .order('inward_datetime', { ascending: false, nullsFirst: false })
-        .order('barcode_id', { ascending: true })
-        .range(from, from + 999),
+      (from) => {
+        let query = client
+          .from('inventory_rolls')
+          .select('*');
+        if (typeof query.or === 'function') {
+          query = query.or(LIVE_ROLLS_POSTGREST_OR_FILTER);
+        }
+        return query
+          .order('inward_datetime', { ascending: false, nullsFirst: false })
+          .order('barcode_id', { ascending: true })
+          .range(from, from + 999);
+      },
       {
-        pageSize: 1000,
+        pageSize: SUPABASE_PAGE_SIZE,
+        label: 'inventory_rolls (live)',
         onError: (error) => handleSupabaseError(error, 'inventory_rolls')
       }
     );
     if (!data || data.length === 0) return [];
 
-    return data.map(r => {
-      const meta = r.metadata && typeof r.metadata === 'object' ? r.metadata : {};
-      return {
-      id: r.barcode_id,
-      barcodeId: r.barcode_id,
-      grnNo: r.grn_no || meta.grnNo || '',
-      grnId: r.grn_id || null,
-      grnLineItemId: r.grn_line_item_id || null,
-      lineNo: r.line_no === null || r.line_no === undefined ? null : Number(r.line_no),
-      vendorRollNo: r.vendor_roll_no || '',
-      unitNo: r.unit_no === null || r.unit_no === undefined ? null : Number(r.unit_no),
-      rollType: r.roll_type || 'RAW_MATERIAL',
-      itemId: r.item_id,
-      itemName: r.item_name || '',
-      category: r.category || '',
-      jobName: r.job_name,
-      orderId: r.order_id,
-      micron: Number(r.micron) || 0,
-      widthMm: Number(r.width_mm) || 0,
-      metallocenePct: r.metallocene_pct || r.metallocenePct || '',
-      metallocene_pct: r.metallocene_pct || r.metallocenePct || '',
-      packagingType: r.packaging_type || '',
-      inwardDatetime: r.inward_datetime,
-      productionDate: r.production_date || (r.inward_datetime ? r.inward_datetime.split('T')[0] : ''),
-      vendorName: r.vendor_name || '',
-      invoiceNo: r.invoice_no || '',
-      batchNo: r.batch_no || '',
-      grossWeightKg: Number(r.gross_weight_kg ?? r.net_weight_kg) || 0,
-      tareWeightKg: Number(r.tare_weight_kg ?? 0) || 0,
-      netWeightKg: Number(r.net_weight_kg) || 0,
-      availableWeightKg: Number(r.available_weight_kg ?? r.net_weight_kg) || 0,
-      lengthMeters: Number(r.length_meters ?? 0) || 0,
-      jointCount: Number(r.joint_count ?? 0) || 0,
-      qcStatus: r.qc_status || 'Pending QC',
-      machineName: r.machine_name || r.station_id || '',
-      operatorName: r.operator_name || '',
-      shift: r.shift || '',
-      remarks: r.remarks || '',
-      itemRemarks: r.remarks || '',
-      notes: r.remarks || '',
-      coreDia: r.core_dia || '',
-      coreWeightKg: r.core_weight_kg === null || r.core_weight_kg === undefined
-        ? (meta.coreWeightKg === undefined || meta.coreWeightKg === null ? undefined : (Number(meta.coreWeightKg) || 0))
-        : (Number(r.core_weight_kg) || 0),
-      purchaseRatePerKg: Number(r.purchase_rate_per_kg ?? r.unit_price ?? meta.purchaseRatePerKg ?? meta.unitPrice ?? 0) || 0,
-      unitPrice: Number(r.purchase_rate_per_kg ?? r.unit_price ?? meta.purchaseRatePerKg ?? meta.unitPrice ?? 0) || 0,
-      parentNetWeightKg: Number(meta.parentNetWeightKg) || 0,
-      originalNetWeightKg: Number(meta.parentNetWeightKg) || 0,
-      parentInwardDatetime: meta.parentInwardDatetime || '',
-      unit: r.unit || ((['RAW_MATERIAL', 'SEMI_FINISHED_GOODS', 'FINISHED_GOODS', 'SFG', 'FG', 'SFG_PRINTED', 'SFG_LAMINATED', 'FG_DISPATCH'].includes(String(r.roll_type || '').toUpperCase()) || /semi-finished|finished goods|film substrate|raw material/i.test(String(r.category || ''))) ? 'Kg' : 'Pcs'),
-      inputBarcodeIds: Array.isArray(r.input_barcode_ids) ? r.input_barcode_ids : [],
-      stationId: r.station_id || '',
-      locationBay: r.location_bay || '',
-      status: r.status || 'In Stock',
-      sfgType: r.sfg_type || meta.sfgType || '',
-      filmType: r.film_type || meta.filmType || '',
-      bulkUploadFingerprint: meta.bulkUploadFingerprint || '',
-      parentBarcodeId: meta.parentBarcodeId || meta.parentBarcode || '',
-      balanceRoll: meta.balanceRoll === true || /-BAL$/i.test(String(r.barcode_id || '')),
-      creatingOrderId: meta.orderId || meta.creatingOrderId || '',
-      ...(meta.parentSfgBatchCode ? { parentSfgBatchCode: meta.parentSfgBatchCode } : {})
-    };
-    });
+    return data.map(mapInventoryRollRow).filter(isLiveInventoryRoll);
   } catch (err) {
     console.error("Error fetching inventory rolls from Supabase:", err);
     throw err;
   }
+}
+
+export function mapInventoryRollRow(r) {
+  const meta = r.metadata && typeof r.metadata === 'object' ? r.metadata : {};
+  return {
+    id: r.barcode_id,
+    barcodeId: r.barcode_id,
+    grnNo: r.grn_no || meta.grnNo || '',
+    grnId: r.grn_id || null,
+    grnLineItemId: r.grn_line_item_id || null,
+    lineNo: r.line_no === null || r.line_no === undefined ? null : Number(r.line_no),
+    vendorRollNo: r.vendor_roll_no || '',
+    unitNo: r.unit_no === null || r.unit_no === undefined ? null : Number(r.unit_no),
+    rollType: r.roll_type || 'RAW_MATERIAL',
+    itemId: r.item_id,
+    itemName: r.item_name || '',
+    category: r.category || '',
+    jobName: r.job_name,
+    orderId: r.order_id,
+    micron: Number(r.micron) || 0,
+    widthMm: Number(r.width_mm) || 0,
+    metallocenePct: r.metallocene_pct || r.metallocenePct || '',
+    metallocene_pct: r.metallocene_pct || r.metallocenePct || '',
+    packagingType: r.packaging_type || '',
+    inwardDatetime: r.inward_datetime,
+    productionDate: r.production_date || (r.inward_datetime ? r.inward_datetime.split('T')[0] : ''),
+    vendorName: r.vendor_name || '',
+    invoiceNo: r.invoice_no || '',
+    batchNo: r.batch_no || '',
+    grossWeightKg: Number(r.gross_weight_kg ?? r.net_weight_kg) || 0,
+    tareWeightKg: Number(r.tare_weight_kg ?? 0) || 0,
+    netWeightKg: Number(r.net_weight_kg) || 0,
+    availableWeightKg: Number(r.available_weight_kg ?? r.net_weight_kg) || 0,
+    lengthMeters: Number(r.length_meters ?? 0) || 0,
+    jointCount: Number(r.joint_count ?? 0) || 0,
+    qcStatus: r.qc_status || 'Pending QC',
+    machineName: r.machine_name || r.station_id || '',
+    operatorName: r.operator_name || '',
+    shift: r.shift || '',
+    remarks: r.remarks || '',
+    itemRemarks: r.remarks || '',
+    notes: r.remarks || '',
+    coreDia: r.core_dia || '',
+    coreWeightKg: r.core_weight_kg === null || r.core_weight_kg === undefined
+      ? (meta.coreWeightKg === undefined || meta.coreWeightKg === null ? undefined : (Number(meta.coreWeightKg) || 0))
+      : (Number(r.core_weight_kg) || 0),
+    purchaseRatePerKg: Number(r.purchase_rate_per_kg ?? r.unit_price ?? meta.purchaseRatePerKg ?? meta.unitPrice ?? 0) || 0,
+    unitPrice: Number(r.purchase_rate_per_kg ?? r.unit_price ?? meta.purchaseRatePerKg ?? meta.unitPrice ?? 0) || 0,
+    parentNetWeightKg: Number(meta.parentNetWeightKg) || 0,
+    originalNetWeightKg: Number(meta.parentNetWeightKg) || 0,
+    parentInwardDatetime: meta.parentInwardDatetime || '',
+    unit: r.unit || ((['RAW_MATERIAL', 'SEMI_FINISHED_GOODS', 'FINISHED_GOODS', 'SFG', 'FG', 'SFG_PRINTED', 'SFG_LAMINATED', 'FG_DISPATCH'].includes(String(r.roll_type || '').toUpperCase()) || /semi-finished|finished goods|film substrate|raw material/i.test(String(r.category || ''))) ? 'Kg' : 'Pcs'),
+    inputBarcodeIds: Array.isArray(r.input_barcode_ids) ? r.input_barcode_ids : [],
+    stationId: r.station_id || '',
+    locationBay: r.location_bay || '',
+    status: r.status || 'In Stock',
+    sfgType: r.sfg_type || meta.sfgType || '',
+    filmType: r.film_type || meta.filmType || '',
+    bulkUploadFingerprint: meta.bulkUploadFingerprint || '',
+    parentBarcodeId: meta.parentBarcodeId || meta.parentBarcode || '',
+    balanceRoll: meta.balanceRoll === true || /-BAL$/i.test(String(r.barcode_id || '')),
+    creatingOrderId: meta.orderId || meta.creatingOrderId || '',
+    ...(meta.parentSfgBatchCode ? { parentSfgBatchCode: meta.parentSfgBatchCode } : {})
+  };
+}
+
+/**
+ * On-demand chunked lookup of historical or live rolls by barcode IDs.
+ * Used when following `input_barcode_ids`, lineage, flow reports, search, or corrections.
+ */
+export async function fetchInventoryRollsByBarcodes(barcodes = [], { client = supabase } = {}) {
+  if (client === supabase && !isSupabaseConfigured()) {
+    return [];
+  }
+  const uniqueCodes = [];
+  const seen = new Set();
+  for (const raw of barcodes || []) {
+    const clean = String(raw || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueCodes.push(clean);
+  }
+  if (uniqueCodes.length === 0) return [];
+
+  const batches = chunkValues(uniqueCodes, 150);
+  const results = await Promise.all(
+    batches.map((batch) =>
+      paginateQuery(
+        () => client
+          .from('inventory_rolls')
+          .select('*')
+          .in('barcode_id', batch)
+          .order('barcode_id', { ascending: true }),
+        {
+          pageSize: SUPABASE_PAGE_SIZE,
+          label: 'inventory_rolls by barcodes',
+          onError: (error) => handleSupabaseError(error, 'inventory_rolls')
+        }
+      )
+    )
+  );
+  return results.flat().map(mapInventoryRollRow);
+}
+
+/**
+ * Resolves only the barcode IDs missing from an already-loaded `existingRolls` list.
+ */
+export async function resolveMissingInventoryRolls(
+  barcodes = [],
+  existingRolls = [],
+  { client = supabase } = {}
+) {
+  const existingSet = new Set(
+    (existingRolls || [])
+      .map((r) => String(r?.barcodeId || r?.barcode || r?.id || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const missing = [];
+  const seenMissing = new Set();
+  for (const raw of barcodes || []) {
+    const clean = String(raw || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (existingSet.has(key) || seenMissing.has(key)) continue;
+    seenMissing.add(key);
+    missing.push(clean);
+  }
+  if (missing.length === 0) return [];
+  return fetchInventoryRollsByBarcodes(missing, { client });
+}
+
+/**
+ * On-demand paginated fetch for historical / non-live inventory rolls
+ * (Consumed, Void, Deleted, Reversed, Dispatched, or all rolls for a job/order).
+ */
+export async function fetchHistoricalInventoryRolls({
+  statuses = HISTORICAL_INVENTORY_ROLL_STATUSES,
+  orderId = null,
+  search = '',
+  includeZeroOrHold = false,
+  maxRows = 100000,
+  client = supabase
+} = {}) {
+  if (client === supabase && !isSupabaseConfigured()) {
+    throw new Error("Supabase is not configured.");
+  }
+  const cleanSearch = String(search || '').trim();
+  const cleanOrder = String(orderId || '').trim();
+
+  const data = await fetchAllPages(
+    (from) => {
+      let query = client.from('inventory_rolls').select('*');
+      if (cleanOrder) {
+        query = query.eq('order_id', cleanOrder);
+      } else if (includeZeroOrHold && typeof query.or === 'function') {
+        query = query.or(
+          `available_weight_kg.lte.0,status.in.(${(statuses || HISTORICAL_INVENTORY_ROLL_STATUSES).map((s) => `"${s}"`).join(',')}),qc_status.ilike.%hold%,qc_status.ilike.%pending%`
+        );
+      } else if (Array.isArray(statuses) && statuses.length > 0 && typeof query.in === 'function') {
+        query = query.in('status', statuses);
+      }
+      if (cleanSearch && typeof query.or === 'function') {
+        const escaped = cleanSearch.replace(/[,()]/g, ' ');
+        query = query.or(
+          `barcode_id.ilike.%${escaped}%,item_name.ilike.%${escaped}%,order_id.ilike.%${escaped}%,job_name.ilike.%${escaped}%,batch_no.ilike.%${escaped}%`
+        );
+      }
+      return query
+        .order('inward_datetime', { ascending: false, nullsFirst: false })
+        .order('barcode_id', { ascending: true })
+        .range(from, from + 999);
+    },
+    {
+      pageSize: SUPABASE_PAGE_SIZE,
+      maxRows,
+      label: 'inventory_rolls (history)',
+      onError: (error) => handleSupabaseError(error, 'inventory_rolls')
+    }
+  );
+  return (data || []).map(mapInventoryRollRow);
 }
 
 export async function fetchRollConsumptionExceptions({ recordId, orderId } = {}) {
@@ -2951,10 +3096,10 @@ export async function fetchPrintingMachines() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const { data, error } = await supabase.from('printing_machines').select('*').order('name');
-    if (error) {
-      handleSupabaseError(error, 'printing_machines');
-    }
+    const data = await paginateQuery(
+      () => supabase.from('printing_machines').select('*').order('name').order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'printing_machines') }
+    );
     if (!data) return [];
 
     return data.map(m => ({
@@ -3011,10 +3156,10 @@ export async function fetchProductionSchedules() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    const { data, error } = await supabase.from('production_schedules').select('*').order('scheduled_date', { ascending: true });
-    if (error) {
-      handleSupabaseError(error, 'production_schedules');
-    }
+    const data = await paginateQuery(
+      () => supabase.from('production_schedules').select('*').order('scheduled_date', { ascending: true }).order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'production_schedules') }
+    );
     if (!data) return [];
 
     return data.map(s => ({
@@ -3450,14 +3595,14 @@ export async function fetchSalesQuotations() {
   }
 
   try {
-    const { data, error } = await supabase
-      .from('sales_quotations')
-      .select('*')
-      .order('created_at', { ascending: false });
-
-    if (error) {
-      handleSupabaseError(error, 'sales_quotations');
-    }
+    const data = await paginateQuery(
+      () => supabase
+        .from('sales_quotations')
+        .select('*')
+        .order('created_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'sales_quotations') }
+    );
 
     if (!data) return [];
 
@@ -3569,14 +3714,14 @@ export async function fetchInks() {
   }
 
   try {
-    const { data, error } = await supabase
-      .from('inks')
-      .select('*')
-      .order('created_at', { ascending: false });
-
-    if (error) {
-      handleSupabaseError(error, 'inks');
-    }
+    const data = await paginateQuery(
+      () => supabase
+        .from('inks')
+        .select('*')
+        .order('created_at', { ascending: false, nullsFirst: false })
+        .order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'inks') }
+    );
 
     if (!data) return [];
 
@@ -3674,10 +3819,14 @@ export async function saveSystemSetting(key, value) {
 export async function fetchAllSystemSettings() {
   if (!isSupabaseConfigured()) return {};
   try {
-    const { data, error } = await supabase
-      .from('system_settings')
-      .select('setting_key, setting_value');
-    if (error || !data) return {};
+    const data = await paginateQuery(
+      () => supabase
+        .from('system_settings')
+        .select('setting_key, setting_value')
+        .order('setting_key', { ascending: true }),
+      { label: 'system_settings' }
+    );
+    if (!data) return {};
     const result = {};
     for (const item of data) {
       if (!item || !item.setting_key) continue;
@@ -3721,8 +3870,11 @@ export async function fetchFilmSubstratesFromSupabase() {
   if (!isSupabaseConfigured()) return null;
   try {
     // 1. Dedicated film_substrates table
-    const { data, error } = await supabase.from('film_substrates').select('*').order('name');
-    if (!error && Array.isArray(data) && data.length > 0) {
+    const data = await paginateQuery(
+      () => supabase.from('film_substrates').select('*').order('name').order('id', { ascending: true }),
+      { label: 'film_substrates' }
+    ).catch(() => null);
+    if (Array.isArray(data) && data.length > 0) {
       return data.map(item => ({
         id: item.id || `sub-${item.name}`,
         name: item.name,
@@ -3791,8 +3943,11 @@ export async function saveRolePermissionsToSupabase(rolePermissions) {
 
 export async function fetchRolePermissionsFromSupabase() {
   if (!isSupabaseConfigured()) return null;
-  const { data, error } = await supabase.from('role_permissions').select('role, permissions');
-  if (!error && Array.isArray(data) && data.length > 0) {
+  const data = await paginateQuery(
+    () => supabase.from('role_permissions').select('role, permissions').order('role', { ascending: true }),
+    { label: 'role_permissions' }
+  ).catch(() => null);
+  if (Array.isArray(data) && data.length > 0) {
     const map = {};
     data.forEach(row => {
       if (row?.role) map[row.role] = row.permissions || {};
@@ -3886,7 +4041,10 @@ export async function saveEmailTemplatesToSupabase(templates) {
 export async function fetchEmailTemplatesFromSupabase() {
   if (!isSupabaseConfigured()) return null;
   try {
-    const { data, error } = await supabase.from('email_templates').select('*');
+    const data = await paginateQuery(
+      () => supabase.from('email_templates').select('*').order('key', { ascending: true }),
+      { label: 'email_templates' }
+    );
     if (data && data.length > 0) {
       const templatesMap = {};
       data.forEach(r => {
@@ -3923,8 +4081,11 @@ export async function fetchEmployeesFromSupabase() {
   try {
     let tableRecords = [];
     try {
-      const { data, error } = await supabase.from('employees').select('*').order('created_at', { ascending: false });
-      if (!error && Array.isArray(data)) {
+      const data = await paginateQuery(
+        () => supabase.from('employees').select('*').order('created_at', { ascending: false, nullsFirst: false }).order('id', { ascending: true }),
+        { onError: (error) => handleSupabaseError(error, 'employees') }
+      );
+      if (Array.isArray(data)) {
         tableRecords = data.map(r => ({
           id: r.id,
           empCode: r.emp_code || r.empCode,
@@ -3949,8 +4110,6 @@ export async function fetchEmployeesFromSupabase() {
           salaryStructure: r.salary_structure || r.salaryStructure || {},
           offboarding: r.offboarding || {}
         }));
-      } else if (error) {
-        handleSupabaseError(error, 'employees');
       }
     } catch (err) {
       handleSupabaseError(err, 'employees');
@@ -4048,8 +4207,11 @@ export async function fetchSalaryAdvancesFromSupabase() {
   try {
     let tableRecords = [];
     try {
-      const { data, error } = await supabase.from('salary_advances').select('*').order('request_date', { ascending: false });
-      if (!error && Array.isArray(data)) {
+      const data = await paginateQuery(
+        () => supabase.from('salary_advances').select('*').order('request_date', { ascending: false, nullsFirst: false }).order('id', { ascending: true }),
+        { onError: (error) => handleSupabaseError(error, 'salary_advances') }
+      );
+      if (Array.isArray(data)) {
         tableRecords = data.map(r => ({
           id: r.id,
           employeeId: r.employee_id || r.employeeId,
@@ -4073,8 +4235,6 @@ export async function fetchSalaryAdvancesFromSupabase() {
           remainingBalance: Number(r.remaining_balance || r.remainingBalance) || 0,
           deductionHistory: r.deduction_history || r.deductionHistory || []
         }));
-      } else if (error) {
-        handleSupabaseError(error, 'salary_advances');
       }
     } catch (err) {
       handleSupabaseError(err, 'salary_advances');
@@ -4105,8 +4265,11 @@ export async function fetchSalaryPaymentsFromSupabase() {
   try {
     let tableRecords = [];
     try {
-      const { data, error } = await supabase.from('salary_payments').select('*').order('payment_timestamp', { ascending: false });
-      if (!error && Array.isArray(data)) {
+      const data = await paginateQuery(
+        () => supabase.from('salary_payments').select('*').order('payment_timestamp', { ascending: false, nullsFirst: false }).order('id', { ascending: true }),
+        { onError: (error) => handleSupabaseError(error, 'salary_payments') }
+      );
+      if (Array.isArray(data)) {
         tableRecords = data.map(r => ({
           id: r.id,
           monthKey: r.month_key || r.monthKey,
@@ -4127,8 +4290,6 @@ export async function fetchSalaryPaymentsFromSupabase() {
           notes: r.notes || '',
           createdAt: r.created_at || r.createdAt
         }));
-      } else if (error) {
-        handleSupabaseError(error, 'salary_payments');
       }
     } catch (err) {
       handleSupabaseError(err, 'salary_payments');
@@ -4504,17 +4665,11 @@ export async function fetchDeliveryChallansFromSupabase() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    let tableRecords = [];
-    try {
-      const { data, error } = await supabase.from('delivery_challans').select('*');
-      if (!error && Array.isArray(data)) {
-        tableRecords = data.map(r => r.payload || r.details || r);
-      } else if (error) {
-        handleSupabaseError(error, 'delivery_challans');
-      }
-    } catch (err) {
-      throw err;
-    }
+    const data = await paginateQuery(
+      () => supabase.from('delivery_challans').select('*').order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'delivery_challans') }
+    );
+    const tableRecords = Array.isArray(data) ? data.map(r => r.payload || r.details || r) : [];
 
     tableRecords.sort((a, b) => {
       const timeA = new Date(a.createdDate || a.dispatchDateTime || a.date || 0).getTime();
@@ -4557,17 +4712,11 @@ export async function fetchCertificatesOfAnalysisFromSupabase() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    let tableRecords = [];
-    try {
-      const { data, error } = await supabase.from('certificate_of_analyses').select('*');
-      if (!error && Array.isArray(data)) {
-        tableRecords = data.map(r => r.payload || r.details || r);
-      } else if (error) {
-        handleSupabaseError(error, 'certificate_of_analyses');
-      }
-    } catch (err) {
-      throw err;
-    }
+    const data = await paginateQuery(
+      () => supabase.from('certificate_of_analyses').select('*').order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'certificate_of_analyses') }
+    );
+    const tableRecords = Array.isArray(data) ? data.map(r => r.payload || r.details || r) : [];
 
     tableRecords.sort((a, b) => new Date(b.createdDate || b.testDate || 0) - new Date(a.createdDate || a.testDate || 0));
     return tableRecords;
@@ -4611,17 +4760,11 @@ export async function fetchPelletInwardsFromSupabase() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    let tableRecords = [];
-    try {
-      const { data, error } = await supabase.from('pellet_inwards').select('*');
-      if (!error && Array.isArray(data)) {
-        tableRecords = data.map(pelletInwardFromRow);
-      } else if (error) {
-        handleSupabaseError(error, 'pellet_inwards');
-      }
-    } catch (err) {
-      throw err;
-    }
+    const data = await paginateQuery(
+      () => supabase.from('pellet_inwards').select('*').order('inward_date', { ascending: false, nullsFirst: false }).order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'pellet_inwards') }
+    );
+    const tableRecords = Array.isArray(data) ? data.map(pelletInwardFromRow) : [];
     tableRecords.sort((a, b) => new Date(b.inwardDate || b.createdDate || 0) - new Date(a.inwardDate || a.createdDate || 0));
     return tableRecords;
   } catch (e) {
@@ -4663,17 +4806,11 @@ export async function fetchPelletConsumptionsFromSupabase() {
     throw new Error("Supabase is not configured.");
   }
   try {
-    let tableRecords = [];
-    try {
-      const { data, error } = await supabase.from('pellet_consumptions').select('*');
-      if (!error && Array.isArray(data)) {
-        tableRecords = data.map(pelletConsumptionFromRow);
-      } else if (error) {
-        handleSupabaseError(error, 'pellet_consumptions');
-      }
-    } catch (err) {
-      throw err;
-    }
+    const data = await paginateQuery(
+      () => supabase.from('pellet_consumptions').select('*').order('consumption_date', { ascending: false, nullsFirst: false }).order('id', { ascending: true }),
+      { onError: (error) => handleSupabaseError(error, 'pellet_consumptions') }
+    );
+    const tableRecords = Array.isArray(data) ? data.map(pelletConsumptionFromRow) : [];
     tableRecords.sort((a, b) => new Date(b.consumptionDate || b.date || 0) - new Date(a.consumptionDate || a.date || 0));
     return tableRecords;
   } catch (e) {
@@ -5006,32 +5143,39 @@ function mapBarcodeRegistryRow(row) {
  */
 export async function fetchBarcodeRegistry() {
   if (!isSupabaseConfigured()) return null;
-  const pageSize = 1000;
-  const rows = [];
   const baseColumns = 'barcode, source_module, description, reference_no, created_at, status, location, source_table, source_column';
   const columns = `${baseColumns}, deleted_reason, deleted_at, deleted_by`;
   let selectColumns = columns;
-  for (let from = 0; from < 20000; from += pageSize) {
-    let { data, error } = await supabase
-      .from('barcode_registry')
-      .select(selectColumns)
-      .range(from, from + pageSize - 1);
-    if (error && selectColumns !== baseColumns) {
-      selectColumns = baseColumns;
-      ({ data, error } = await supabase
-        .from('barcode_registry')
-        .select(selectColumns)
-        .range(from, from + pageSize - 1));
-    }
-    if (error) {
-      console.warn('[barcode_registry]', error.message || error);
-      return rows.length ? rows : null;
-    }
-    const batch = Array.isArray(data) ? data.map(mapBarcodeRegistryRow) : [];
-    rows.push(...batch);
-    if (batch.length < pageSize) break;
+  try {
+    const rawRows = await fetchAllPages(
+      async (from) => {
+        let { data, error } = await supabase
+          .from('barcode_registry')
+          .select(selectColumns)
+          .order('barcode', { ascending: true })
+          .order('source_table', { ascending: true })
+          .order('source_column', { ascending: true })
+          .range(from, from + SUPABASE_PAGE_SIZE - 1);
+        if (error && selectColumns !== baseColumns && /deleted_(reason|at|by)/i.test(String(error.message || ''))) {
+          selectColumns = baseColumns;
+          ({ data, error } = await supabase
+            .from('barcode_registry')
+            .select(selectColumns)
+            .order('barcode', { ascending: true })
+            .order('source_table', { ascending: true })
+            .order('source_column', { ascending: true })
+            .range(from, from + SUPABASE_PAGE_SIZE - 1));
+        }
+        return { data, error };
+      },
+      { pageSize: SUPABASE_PAGE_SIZE, label: 'barcode_registry' }
+    );
+    return (rawRows || []).map(mapBarcodeRegistryRow);
+  } catch (err) {
+    if (String(err?.message || '').includes('More rows exist')) throw err;
+    console.warn('[barcode_registry]', err?.message || err);
+    return null;
   }
-  return rows;
 }
 
 // =========================================================================

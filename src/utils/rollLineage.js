@@ -5,6 +5,7 @@
 
 import { NOT_RECORDED, computeDryInkSolids, finiteNumber } from './productionRecordQuality.js';
 import { isRevertedConsumption } from './revertConsumption.js';
+import { collectRecordBarcodeRefs } from './inventoryRollStatuses.js';
 
 const STAGE_ORDER = {
   printing: 10,
@@ -110,7 +111,7 @@ function applyDelta(step) {
   // Entry-time process-loss and wastage threshold blocks/warnings were removed in PR-2.
 }
 
-export function buildRollLineage(record = {}) {
+export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
   const findings = [];
   const rawSteps = [];
   const knownOutputs = new Set();
@@ -416,10 +417,32 @@ export function buildRollLineage(record = {}) {
     bucket.lossKg = round2(bucket.lossKg + (step.lossKg || 0));
   });
 
+  const rollByCode = new Map();
+  for (const invRoll of inventoryRolls || []) {
+    const code = String(invRoll?.barcodeId || invRoll?.barcode || invRoll?.id || '').trim().toLowerCase();
+    if (code) rollByCode.set(code, invRoll);
+  }
+  const resolvedRolls = [];
+  const seenResolved = new Set();
+  const visitBarcode = (rawCode, depth = 0) => {
+    if (depth > 5) return;
+    const clean = String(rawCode || '').trim();
+    const key = clean.toLowerCase();
+    if (!key || seenResolved.has(key)) return;
+    const hit = rollByCode.get(key);
+    if (!hit) return;
+    seenResolved.add(key);
+    resolvedRolls.push(hit);
+    for (const parentCode of hit.inputBarcodeIds || []) visitBarcode(parentCode, depth + 1);
+    if (hit.parentBarcodeId) visitBarcode(hit.parentBarcodeId, depth + 1);
+  };
+  for (const code of collectRecordBarcodeRefs(record)) visitBarcode(code, 0);
+
   return {
     steps,
     rawSteps,
     summarizedSteps,
+    resolvedRolls,
     findings: uniqueFindings,
     summary: {
       rawInputKg,

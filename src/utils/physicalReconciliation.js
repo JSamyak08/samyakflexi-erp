@@ -17,6 +17,11 @@ import {
 } from '../services/stockCountCorrection.js';
 import { rollBelongsOnItemLedger } from '../services/inventoryLedgerMatch.js';
 import { findRetiredBarcode } from './barcodeRegistry.js';
+import {
+  isRealStockReconciliationRoll,
+  isZeroKgInStockRoll,
+  mergeInventoryRollsByBarcode
+} from './inventoryRollStatuses.js';
 
 export const RECONCILIATION_DEDUCTED_LABEL = 'Deducted in Physical Reconciliation';
 export const RECONCILIATION_ADDED_LABEL = 'Added in Physical Reconciliation';
@@ -102,13 +107,7 @@ export function originalBarcodeForRoll(roll) {
 }
 
 function isZeroOrHoldRoll(roll) {
-  const qty = rollOnHandKg(roll);
-  const status = cleanText(roll?.status).toLowerCase();
-  const qc = cleanText(roll?.qcStatus).toLowerCase();
-  if (qty <= 0.0001) return true;
-  if (qc.includes('pending') || qc.includes('reject') || qc.includes('hold')) return true;
-  if (/pending qc|qc hold|rejected|void|written\s*off|deleted|reversed|issued to /i.test(status)) return true;
-  return false;
+  return !isRealStockReconciliationRoll(roll, rollOnHandKg(roll));
 }
 
 export function findMatchingInventoryItem(roll, inventory = []) {
@@ -202,6 +201,52 @@ export function buildReconciliationRollRows({
     if (filmCmp !== 0) return filmCmp;
     return a.barcode.localeCompare(b.barcode, undefined, { numeric: true, sensitivity: 'base' });
   });
+}
+
+/**
+ * Partitions film rolls for Barcode Stock Reconciliation:
+ *  - `realStockRows`: real in-stock RM + -BAL stock (availableWeightKg > 0,
+ *    status In Stock / In Stock (RM) / In Stock (-BAL), not QC Hold). Used exclusively
+ *    for header totals and valuation.
+ *  - `notInStockRows`: 0-kg, QC Hold, Pending QC, Issued, Consumed, Dispatched, or
+ *    other non-stock rolls shown only inside a separate "Not in stock" review group.
+ *  - `zeroKgInStockRolls`: read-only data check list of rolls with an `In Stock` status
+ *    but 0 kg available weight (do not auto-fix).
+ */
+export function partitionReconciliationRolls({
+  inventoryRolls = [],
+  extraReviewRolls = [],
+  inventory = [],
+  deletedBarcodes = []
+} = {}) {
+  const combined = mergeInventoryRollsByBarcode(inventoryRolls, extraReviewRolls);
+  const allRows = buildReconciliationRollRows({
+    inventoryRolls: combined,
+    inventory,
+    deletedBarcodes,
+    includeZeroAndHold: true
+  });
+
+  const realStockRows = [];
+  const notInStockRows = [];
+  const zeroKgInStockRolls = [];
+
+  for (const row of allRows) {
+    if (!row.isHoldOrZero) {
+      realStockRows.push(row);
+    } else {
+      notInStockRows.push(row);
+    }
+    if (isZeroKgInStockRoll(row.roll, row.systemQtyKg)) {
+      zeroKgInStockRolls.push(row);
+    }
+  }
+
+  return {
+    realStockRows,
+    notInStockRows,
+    zeroKgInStockRolls
+  };
 }
 
 export function getRowPhysicalCount(row, physicalCounts = {}) {

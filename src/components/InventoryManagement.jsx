@@ -78,7 +78,8 @@ import {
 import { notifyGRNPendingQC, notifyGRNQCVarianceModified } from '../services/emailService';
 import { selectOverdueGrns, sendQcOverdueAlert } from '../services/qcEscalationDigest';
 
-import { sanitizeInventoryItem, sanitizeGRN, formatFilmItemName, allocateGrnNumber, allocateOrderIdFromServer, loadDeletedBarcodes, findDeletedBarcodeHits, previewInventoryItemDelete, deleteInwardQcInspection, setInventoryRollAvailability } from '../services/supabaseDataService';
+import { sanitizeInventoryItem, sanitizeGRN, formatFilmItemName, allocateGrnNumber, allocateOrderIdFromServer, loadDeletedBarcodes, findDeletedBarcodeHits, previewInventoryItemDelete, deleteInwardQcInspection, setInventoryRollAvailability, fetchHistoricalInventoryRolls } from '../services/supabaseDataService';
+import { HISTORICAL_INVENTORY_ROLL_STATUSES } from '../utils/inventoryRollStatuses';
 import { grnInwardLedgerEntries, ledgerLineMatchesSearch, ledgerRowLink, ledgerRowRate, ledgerSearchText, rollBelongsOnItemLedger } from '../services/inventoryLedgerMatch';
 import { ledgerRollMeters, mapRollLedgerRow, materialCoveredByRollLedger, rollLedgerTransactions } from '../utils/rollLedger';
 import { isInventoryItemActive } from '../services/inventoryArchive';
@@ -158,6 +159,7 @@ import {
   isReconciliationAddedAdjustment,
   isReconciliationDeductedAdjustment,
   buildReconciliationRollRows,
+  partitionReconciliationRolls,
   getRowPhysicalCount,
   classifyRowVariance,
   filterReconciliationRows,
@@ -2793,10 +2795,57 @@ export default function InventoryManagement({
   const [rollRateEdits, setRollRateEdits] = useState({});
   const [pendingAddedRolls, setPendingAddedRolls] = useState([]);
   const [recIncludeZeroAndHold, setRecIncludeZeroAndHold] = useState(false);
+  const [recExtraReviewRolls, setRecExtraReviewRolls] = useState([]);
+  const [recExtraReviewError, setRecExtraReviewError] = useState('');
   const [recRollKindFilter, setRecRollKindFilter] = useState('ALL'); // 'ALL', 'RM', 'BAL'
   const [recNotes, setRecNotes] = useState('');
   const [recCommitting, setRecCommitting] = useState(false);
   const [recCommitError, setRecCommitError] = useState('');
+
+  // On-demand Historical Rolls state ("Roll History" view)
+  const [rollHistoryRows, setRollHistoryRows] = useState([]);
+  const [rollHistoryLoading, setRollHistoryLoading] = useState(false);
+  const [rollHistoryError, setRollHistoryError] = useState('');
+  const [rollHistoryStatusFilter, setRollHistoryStatusFilter] = useState('ALL');
+  const [rollHistorySearch, setRollHistorySearch] = useState('');
+
+  useEffect(() => {
+    if (activeTab !== 'reconciliation' || !recIncludeZeroAndHold) return undefined;
+    let cancelled = false;
+    setRecExtraReviewError('');
+    fetchHistoricalInventoryRolls({ includeZeroOrHold: true })
+      .then((rows) => {
+        if (!cancelled) setRecExtraReviewRolls(rows || []);
+      })
+      .catch((err) => {
+        if (!cancelled) setRecExtraReviewError(err?.message || 'Could not load historical zero/hold review rolls.');
+      });
+    return () => { cancelled = true; };
+  }, [activeTab, recIncludeZeroAndHold]);
+
+  useEffect(() => {
+    if (activeTab !== 'roll_history') return undefined;
+    let cancelled = false;
+    setRollHistoryLoading(true);
+    setRollHistoryError('');
+    const statuses = rollHistoryStatusFilter === 'ALL'
+      ? HISTORICAL_INVENTORY_ROLL_STATUSES
+      : [rollHistoryStatusFilter];
+    fetchHistoricalInventoryRolls({ statuses, search: rollHistorySearch })
+      .then((rows) => {
+        if (!cancelled) setRollHistoryRows(rows || []);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setRollHistoryError(err?.message || 'Could not load roll history.');
+          setRollHistoryRows([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setRollHistoryLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [activeTab, rollHistoryStatusFilter, rollHistorySearch]);
 
   // Add New Roll Barcode Modal State inside Reconciliation
   const [isAddRecRollModalOpen, setIsAddRecRollModalOpen] = useState(false);
@@ -4748,9 +4797,7 @@ export default function InventoryManagement({
     setRecCommitError('');
     const actor = loggedInActorLabel(currentUser);
     const actorRole = anyAssignedRole(currentUser)?.[0] || currentUser?.role || '';
-    const rowsForCommit = recIncludeZeroAndHold
-      ? allReconciliationRollRows
-      : allReconciliationRollRows.filter((r) => !r.isHoldOrZero || physicalCounts[r.barcode] !== undefined);
+    const rowsForCommit = realStockRows;
     const plan = planBarcodeReconciliationCommit({
       rollRows: rowsForCommit,
       physicalCounts,
@@ -5236,19 +5283,23 @@ export default function InventoryManagement({
     });
   }, [unifiedIssuedPOs, poStatusFilter, poSearchTerm]);
 
-  const allReconciliationRollRows = useMemo(() => buildReconciliationRollRows({
-    inventoryRolls,
-    inventory: safeInventory,
-    deletedBarcodes,
-    includeZeroAndHold: true
-  }), [inventoryRolls, safeInventory, deletedBarcodes]);
+  const { realStockRows, notInStockRows, zeroKgInStockRolls } = useMemo(
+    () => partitionReconciliationRolls({
+      inventoryRolls,
+      extraReviewRolls: recIncludeZeroAndHold ? recExtraReviewRolls : [],
+      inventory: safeInventory,
+      deletedBarcodes
+    }),
+    [inventoryRolls, recIncludeZeroAndHold, recExtraReviewRolls, safeInventory, deletedBarcodes]
+  );
 
-  const visibleReconciliationRollRows = useMemo(() => buildReconciliationRollRows({
-    inventoryRolls,
-    inventory: safeInventory,
-    deletedBarcodes,
-    includeZeroAndHold: recIncludeZeroAndHold
-  }), [inventoryRolls, safeInventory, deletedBarcodes, recIncludeZeroAndHold]);
+  const allReconciliationRollRows = useMemo(
+    () => [...realStockRows, ...notInStockRows],
+    [realStockRows, notInStockRows]
+  );
+
+  // Main reconciliation table & header KPIs strictly count real in-stock film rolls only.
+  const visibleReconciliationRollRows = realStockRows;
 
   const filteredRecItems = useMemo(() => filterReconciliationRows(visibleReconciliationRollRows, {
     physicalCounts,
@@ -5259,11 +5310,11 @@ export default function InventoryManagement({
   }), [visibleReconciliationRollRows, physicalCounts, recSearchTerm, recStatusFilter, recSubstrateFilter, recRollKindFilter]);
 
   const recSummary = useMemo(() => summarizeReconciliationRows(
-    visibleReconciliationRollRows,
+    realStockRows,
     physicalCounts,
     rollRateEdits,
     pendingAddedRolls
-  ), [visibleReconciliationRollRows, physicalCounts, rollRateEdits, pendingAddedRolls]);
+  ), [realStockRows, physicalCounts, rollRateEdits, pendingAddedRolls]);
 
   const filteredRecRecords = useMemo(() => {
     const q = (recRecordsSearch || '').trim().toLowerCase();
@@ -5768,6 +5819,13 @@ export default function InventoryManagement({
             onClick={() => handleTabClick('reconciliation_records')}
           >
             <ClipboardList size={16} style={{ color: '#2563eb' }} /> Reconciliation Records ({reconciliationSessions.length})
+          </button>
+          <button
+            className={`tab-pill ${activeTab === 'roll_history' ? 'active' : ''}`}
+            data-testid="inventory-tab-roll-history"
+            onClick={() => handleTabClick('roll_history')}
+          >
+            <HistoryIcon size={16} style={{ color: '#7c3aed' }} /> Roll History
           </button>
         </div>
       </div>
@@ -7659,7 +7717,7 @@ export default function InventoryManagement({
 
             <div style={{ marginTop: '24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
               <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
-                Showing <strong>{recPagination.paginatedItems.length}</strong> of <strong>{filteredRecItems.length}</strong> filtered film rolls ({allReconciliationRollRows.length} total rolls in system) · Pending changes: <strong>{recSummary.changedCount}</strong>
+                Showing <strong>{recPagination.paginatedItems.length}</strong> of <strong>{filteredRecItems.length}</strong> filtered real-stock rolls ({realStockRows.length} in-stock rolls) · Pending changes: <strong>{recSummary.changedCount}</strong>
               </div>
               <button
                 type="button"
@@ -7672,9 +7730,191 @@ export default function InventoryManagement({
                 <CheckCircle2 size={18} /> {recCommitting ? 'Committing Reconciliation…' : 'Commit Reconciliation, Update Ledgers & Generate PDF'}
               </button>
             </div>
+
+            {recExtraReviewError && (
+              <div role="alert" style={{ marginTop: '14px', padding: '10px 14px', borderRadius: '8px', background: '#fef2f2', border: '1px solid #fca5a5', color: '#991b1b', fontSize: '0.82rem', fontWeight: '700' }}>
+                {recExtraReviewError}
+              </div>
+            )}
+
+            {/* Separate "Not in stock" review group (revealed only when toggle checked; never changes totals) */}
+            {recIncludeZeroAndHold && (
+              <div
+                data-testid="rec-not-in-stock-group"
+                style={{ marginTop: '22px', padding: '16px', borderRadius: '10px', background: '#f8fafc', border: '1.5px solid #cbd5e1' }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+                  <h4 style={{ margin: 0, fontSize: '0.95rem', fontWeight: '800', color: '#334155' }}>
+                    Not in stock ({notInStockRows.length})
+                  </h4>
+                  <span style={{ fontSize: '0.76rem', color: '#64748b' }}>
+                    0-kg, QC Hold, Pending QC, Issued &amp; Historical rolls — review only; excluded from stock totals and valuation.
+                  </span>
+                </div>
+                {notInStockRows.length === 0 ? (
+                  <div style={{ fontSize: '0.82rem', color: '#64748b' }}>No 0-kg or QC Hold rolls found.</div>
+                ) : (
+                  <div style={{ overflowX: 'auto', borderRadius: '8px', border: '1px solid #e2e8f0', background: '#ffffff', maxHeight: '280px' }}>
+                    <table className="data-table" style={{ fontSize: '0.8rem' }}>
+                      <thead>
+                        <tr style={{ background: '#f1f5f9' }}>
+                          <th>Roll Barcode</th>
+                          <th>Film &amp; Specs</th>
+                          <th>Status</th>
+                          <th>QC Status</th>
+                          <th>Available (Kg)</th>
+                          <th>Location Bay</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {notInStockRows.map((row) => (
+                          <tr key={`nis-${row.barcode}`}>
+                            <td><code>{row.barcode}</code></td>
+                            <td>{displayItemName(row.itemName)} ({row.filmType || 'Film'} {row.micron || '—'}µ × {row.widthMm || '—'}mm)</td>
+                            <td><span className="badge" style={{ background: '#fef3c7', color: '#92400e', fontSize: '0.7rem' }}>{row.status}</span></td>
+                            <td>{row.qcStatus}</td>
+                            <td style={{ fontWeight: '700' }}>{row.systemQtyKg.toFixed(2)} kg</td>
+                            <td>{row.locationBay || '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Read-only Data Check: Rolls with status In Stock but 0 kg available weight */}
+            <div
+              data-testid="rec-zero-kg-in-stock-check"
+              style={{ marginTop: '18px', padding: '14px 16px', borderRadius: '10px', background: '#fffbeb', border: '1px solid #fcd34d' }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                <div style={{ fontWeight: '800', color: '#92400e', fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <AlertTriangle size={16} /> Data Check: Rolls with status &quot;In Stock&quot; but 0 kg ({zeroKgInStockRolls.length})
+                </div>
+                <span style={{ fontSize: '0.75rem', color: '#b45309' }}>
+                  Read-only review list — verify against ledger before updating (not auto-fixed).
+                </span>
+              </div>
+              {zeroKgInStockRolls.length > 0 && (
+                <div style={{ overflowX: 'auto', marginTop: '10px', borderRadius: '8px', border: '1px solid #fde68a', background: '#ffffff', maxHeight: '220px' }}>
+                  <table className="data-table" style={{ fontSize: '0.78rem' }}>
+                    <thead>
+                      <tr style={{ background: '#fef3c7' }}>
+                        <th>Barcode</th>
+                        <th>Item / Film</th>
+                        <th>Status</th>
+                        <th>Initial Net (Kg)</th>
+                        <th>Available (Kg)</th>
+                        <th>Location</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {zeroKgInStockRolls.map((row) => (
+                        <tr key={`zchk-${row.barcode}`}>
+                          <td><code style={{ fontWeight: '800' }}>{row.barcode}</code></td>
+                          <td>{displayItemName(row.itemName)}</td>
+                          <td><span className="badge" style={{ background: '#fee2e2', color: '#991b1b', fontSize: '0.7rem' }}>{row.status}</span></td>
+                          <td>{(Number(row.roll?.netWeightKg) || 0).toFixed(2)} kg</td>
+                          <td style={{ color: '#dc2626', fontWeight: '800' }}>{row.systemQtyKg.toFixed(2)} kg</td>
+                          <td>{row.locationBay || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
         );
       })()}
+
+      {/* ON-DEMAND ROLL HISTORY VIEW (Consumed, Void, Deleted, Reversed, Dispatched) */}
+      {activeTab === 'roll_history' && (
+        <div className="glass-panel" style={{ padding: '24px' }} data-testid="roll-history-panel">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
+            <div>
+              <h3 style={{ fontSize: '1.25rem', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
+                <HistoryIcon size={22} style={{ color: '#7c3aed' }} /> Historical Film Rolls (Loaded On Demand)
+              </h3>
+              <p style={{ color: 'var(--text-secondary)', fontSize: '0.84rem', marginTop: '4px', marginBottom: 0 }}>
+                Consumed, Dispatched, Void, Deleted, and Reversed rolls fetched on demand so default plant views load live stock only.
+              </p>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '14px', alignItems: 'center' }}>
+            <input
+              type="text"
+              className="form-control"
+              style={{ maxWidth: '320px', fontSize: '0.84rem', padding: '6px 10px' }}
+              placeholder="Search barcode, order ID, job, batch..."
+              value={rollHistorySearch}
+              onChange={(e) => setRollHistorySearch(e.target.value)}
+            />
+            <select
+              className="form-control"
+              style={{ maxWidth: '210px', fontSize: '0.84rem', padding: '6px 10px' }}
+              value={rollHistoryStatusFilter}
+              onChange={(e) => setRollHistoryStatusFilter(e.target.value)}
+            >
+              <option value="ALL">All Historical Statuses</option>
+              {HISTORICAL_INVENTORY_ROLL_STATUSES.map((st) => (
+                <option key={st} value={st}>{st}</option>
+              ))}
+            </select>
+            <span style={{ fontSize: '0.8rem', color: '#64748b' }}>
+              {rollHistoryLoading ? 'Loading roll history…' : `${rollHistoryRows.length} roll(s) loaded`}
+            </span>
+          </div>
+
+          {rollHistoryError && (
+            <div role="alert" style={{ marginBottom: '14px', padding: '10px 14px', borderRadius: '8px', background: '#fef2f2', border: '1px solid #fca5a5', color: '#991b1b', fontSize: '0.85rem', fontWeight: '700' }}>
+              {rollHistoryError}
+            </div>
+          )}
+
+          <div style={{ overflowX: 'auto', border: '1px solid #e2e8f0', borderRadius: '8px' }}>
+            <table className="data-table" style={{ fontSize: '0.8rem' }}>
+              <thead>
+                <tr style={{ background: '#f8fafc' }}>
+                  <th>Barcode</th>
+                  <th>Item / Film</th>
+                  <th>Status</th>
+                  <th>Order / Job</th>
+                  <th>Initial Net (Kg)</th>
+                  <th>Remaining (Kg)</th>
+                  <th>Input Barcodes</th>
+                </tr>
+              </thead>
+              <tbody>
+                {!rollHistoryLoading && rollHistoryRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} style={{ textAlign: 'center', padding: '28px', color: '#64748b' }}>
+                      No matching historical rolls found.
+                    </td>
+                  </tr>
+                ) : (
+                  rollHistoryRows.map((r) => (
+                    <tr key={r.barcodeId || r.id}>
+                      <td><code>{r.barcodeId}</code></td>
+                      <td>{displayItemName(r.itemName)}</td>
+                      <td><span className="badge" style={{ background: '#f1f5f9', color: '#334155', fontSize: '0.72rem' }}>{r.status}</span></td>
+                      <td>{[r.orderId, r.jobName].filter(Boolean).join(' · ') || '—'}</td>
+                      <td>{(Number(r.netWeightKg) || 0).toFixed(2)} kg</td>
+                      <td>{(Number(r.availableWeightKg) || 0).toFixed(2)} kg</td>
+                      <td style={{ fontSize: '0.72rem', color: '#475569' }}>
+                        {Array.isArray(r.inputBarcodeIds) && r.inputBarcodeIds.length > 0 ? r.inputBarcodeIds.join(', ') : '—'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* TAB 5: RECONCILIATION RECORDS HISTORY */}
       {activeTab === 'reconciliation_records' && (() => {
