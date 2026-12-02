@@ -261,35 +261,6 @@ test('Migration 20261204130000 enforces Lamination Operator and role-by-role RLS
       );
     $$;
 
-    CREATE OR REPLACE FUNCTION private.install_module_access(qualified regclass, modules text[])
-    RETURNS void LANGUAGE plpgsql SET search_path = '' AS $$
-    DECLARE
-      pol record;
-      short_name text := split_part(qualified::text, '.', 2);
-      mod_list text;
-    BEGIN
-      SELECT 'ARRAY[' || string_agg(quote_literal(k), ',') || ']::text[]'
-        INTO mod_list
-      FROM unnest(modules) AS u(k);
-
-      FOR pol IN
-        SELECT policyname FROM pg_catalog.pg_policies
-        WHERE schemaname = 'public' AND tablename = short_name
-      LOOP
-        EXECUTE format('DROP POLICY IF EXISTS %I ON %s', pol.policyname, qualified::text);
-      END LOOP;
-
-      EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', qualified::text);
-      EXECUTE format(
-        'CREATE POLICY %I ON %s FOR ALL TO authenticated USING (private.can_any(%s)) WITH CHECK (private.can_any(%s))',
-        short_name || '_access',
-        qualified::text,
-        mod_list,
-        mod_list
-      );
-    END;
-    $$;
-
     CREATE OR REPLACE FUNCTION private.can_read_sfg_store(modules text[])
     RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
       SELECT private.can_edit_sfg_store(modules)
@@ -300,6 +271,32 @@ test('Migration 20261204130000 enforces Lamination Operator and role-by-role RLS
             WHERE rp.permissions ->> 'sfg_store' = 'view'
           );
     $$;
+
+    -- Baseline table policies prior to 20261204130000 (install_module_access was already dropped)
+    ALTER TABLE public.inventory_rolls ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY inventory_rolls_access ON public.inventory_rolls FOR ALL TO authenticated
+      USING (private.can_any(ARRAY['inventory','material_indents','production_records','printing_scheduler']))
+      WITH CHECK (private.can_any(ARRAY['inventory','material_indents','production_records','printing_scheduler']));
+
+    ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY orders_access ON public.orders FOR ALL TO authenticated
+      USING (private.can_any(ARRAY['orders','job_punching','sales','production_records','printing_scheduler']))
+      WITH CHECK (private.can_any(ARRAY['orders','job_punching','sales','production_records','printing_scheduler']));
+
+    ALTER TABLE public.job_masters ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY job_masters_access ON public.job_masters FOR ALL TO authenticated
+      USING (private.can_any(ARRAY['job_masters','job_punching','orders','cylinders','printing_scheduler']))
+      WITH CHECK (private.can_any(ARRAY['job_masters','job_punching','orders','cylinders','printing_scheduler']));
+
+    ALTER TABLE public.inventory ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY inventory_access ON public.inventory FOR ALL TO authenticated
+      USING (private.can_any(ARRAY['inventory','material_indents','purchase_orders','production_records','printing_scheduler']))
+      WITH CHECK (private.can_any(ARRAY['inventory','material_indents','purchase_orders','production_records','printing_scheduler']));
+
+    ALTER TABLE public.printing_machines ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY printing_machines_access ON public.printing_machines FOR ALL TO authenticated
+      USING (private.can_any(ARRAY['printing_scheduler','production_records']))
+      WITH CHECK (private.can_any(ARRAY['printing_scheduler','production_records']));
   `);
 
   await db.exec(mAllowances);
@@ -338,6 +335,45 @@ test('Migration 20261204130000 enforces Lamination Operator and role-by-role RLS
 
     GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
   `);
+
+  // Verify section 7 does not reference install_module_access and updated all 5 live policies directly
+  assert.doesNotMatch(migrationSql, /install_module_access/);
+  const policyCheck = await db.query(`
+    SELECT tablename, policyname, cmd, coalesce(qual, '') AS qual, coalesce(with_check, '') AS with_check
+    FROM pg_catalog.pg_policies
+    WHERE schemaname = 'public'
+      AND tablename IN ('inventory_rolls', 'orders', 'job_masters', 'inventory', 'printing_machines', 'production_records', 'production_record_flags')
+    ORDER BY tablename, cmd, policyname
+  `);
+
+  const byTable = new Map();
+  for (const row of policyCheck.rows) {
+    if (!byTable.has(row.tablename)) byTable.set(row.tablename, []);
+    byTable.get(row.tablename).push(row);
+  }
+  for (const [tbl, expectedMod] of [
+    ['inventory_rolls', 'material_indents'],
+    ['orders', 'job_punching'],
+    ['job_masters', 'cylinders'],
+    ['inventory', 'purchase_orders'],
+    ['printing_machines', 'printing_scheduler'],
+  ]) {
+    const pols = byTable.get(tbl) || [];
+    const sel = pols.find((p) => p.cmd === 'SELECT');
+    const ins = pols.find((p) => p.cmd === 'INSERT');
+    const upd = pols.find((p) => p.cmd === 'UPDATE');
+    const del = pols.find((p) => p.cmd === 'DELETE');
+    assert.ok(sel && sel.qual.includes('can_read_lamination') && sel.qual.includes(expectedMod), `${tbl} SELECT policy includes lamination read + existing modules`);
+    assert.ok(ins && ins.with_check.includes('can_edit_lamination') && ins.with_check.includes(expectedMod), `${tbl} INSERT policy includes lamination edit + existing modules`);
+    assert.ok(upd && upd.qual.includes('can_edit_lamination') && upd.with_check.includes('can_edit_lamination'), `${tbl} UPDATE policy includes lamination edit`);
+    assert.ok(del && del.qual.includes('can_edit_lamination'), `${tbl} DELETE policy includes lamination edit`);
+  }
+  for (const excluded of ['production_records', 'production_record_flags']) {
+    const pols = byTable.get(excluded) || [];
+    for (const pol of pols) {
+      assert.doesNotMatch(`${pol.qual} ${pol.with_check}`, /lamination/i, `${excluded} policies must never include lamination`);
+    }
+  }
 
   await db.exec(`
     INSERT INTO public.users (id, auth_user_id, role, assigned_roles) VALUES
@@ -385,6 +421,7 @@ test('Migration 20261204130000 enforces Lamination Operator and role-by-role RLS
   assert.equal((await db.query(`SELECT id FROM public.production_records`)).rows.length, 0);
   assert.equal((await db.query(`SELECT record_id FROM public.production_record_flags`)).rows.length, 0);
   assert.equal((await db.query(`SELECT setting_key FROM public.system_settings WHERE setting_key = 'wastage_allowances'`)).rows.length, 0);
+  assert.equal((await db.query(`SELECT setting_key FROM public.system_settings WHERE setting_key = 'lamination_adhesive_settings'`)).rows.length, 0);
 
   await assert.rejects(
     db.query(`INSERT INTO public.sfg_goods (id, sfg_batch_code) VALUES ('SFG-2', 'SFG-BC-2')`),
@@ -392,11 +429,27 @@ test('Migration 20261204130000 enforces Lamination Operator and role-by-role RLS
   );
   await db.query(`INSERT INTO public.inventory_rolls (id, barcode_id) VALUES ('ROLL-2', 'LAM-BC-2')`);
 
-  // Store Manager: lamination view-only
+  // Store Manager: lamination view-only -> can SELECT orders/job_masters/printing_machines, cannot INSERT
   await switchRole('00000000-0000-0000-0000-000000000004');
   const storeAccess = await db.query(`SELECT private.can_read_lamination() AS read_lam, private.can_edit_lamination() AS edit_lam`);
   assert.equal(storeAccess.rows[0].read_lam, true);
   assert.equal(storeAccess.rows[0].edit_lam, false);
+
+  assert.equal((await db.query(`SELECT id FROM public.orders`)).rows.length, 1);
+  assert.equal((await db.query(`SELECT id FROM public.job_masters`)).rows.length, 1);
+  assert.equal((await db.query(`SELECT id FROM public.printing_machines`)).rows.length, 1);
+  await assert.rejects(
+    db.query(`INSERT INTO public.orders (id) VALUES ('ORD-STORE-DENY')`),
+    /row-level security/i,
+  );
+  await assert.rejects(
+    db.query(`INSERT INTO public.job_masters (id) VALUES ('JM-STORE-DENY')`),
+    /row-level security/i,
+  );
+  await assert.rejects(
+    db.query(`INSERT INTO public.printing_machines (id) VALUES ('PM-STORE-DENY')`),
+    /row-level security/i,
+  );
 
   // Production Manager: edits lamination, sees flags, cannot read wastage_allowances
   await switchRole('00000000-0000-0000-0000-000000000003');
