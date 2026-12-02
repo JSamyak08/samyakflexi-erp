@@ -102,6 +102,7 @@ import {
 } from '../utils/fifoUtils';
 import { getInventoryAgeingSettings } from '../services/settingsService';
 import { supabase } from '../services/supabaseClient';
+import { fetchInventoryRollsByBarcodes } from '../services/supabaseDataService';
 import { fetchPayloadRecords, fetchScrapStoreItems, replacePayloadRecords, upsertPayloadRecords, describeSaveError } from '../services/businessRecords';
 import {
   applyScrapFilters,
@@ -5030,7 +5031,9 @@ export default function SFGStoreManagement({
             plan,
             saveProductionRecord: onSaveProductionRecord,
             saveSfgGood: onSaveSFGGood,
-            saveInventoryRoll: onAddRoll
+            saveInventoryRoll: onAddRoll,
+            existingInventoryRolls: inventoryRolls,
+            resolveExistingRollBarcodes: (codes) => fetchInventoryRollsByBarcodes(codes)
           })}
         />
       )}

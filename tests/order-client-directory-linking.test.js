@@ -8,8 +8,9 @@ test('OrderManagement and JobMasterDirectory link to Client Directory table', ()
   const jobMasterContent = fs.readFileSync('src/components/JobMasterDirectory.jsx', 'utf-8');
 
   // 1. App.jsx must pass clients={clients} to OrderManagement
-  assert.ok(
-    appContent.includes('<OrderManagement \n            urlParams={urlParams}\n            orders={orders} \n            clients={clients}'),
+  assert.match(
+    appContent,
+    /<OrderManagement\b[\s\S]*?\bclients=\{clients\}/,
     'App.jsx must pass clients={clients} to OrderManagement component'
   );
 

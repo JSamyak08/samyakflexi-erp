@@ -66,6 +66,7 @@ import { canSeeInkCosting, isInkCostItem } from '../utils/inkCostVisibility';
 import { derivedBalanceMeters, enteredMetersRun } from '../utils/printRunMeters';
 import {
   fetchHistoricalInventoryRolls,
+  fetchInventoryRollsByBarcodes,
   fetchRollConsumptionExceptions,
   fetchSystemSetting,
   resolveMissingInventoryRolls,
@@ -2204,7 +2205,9 @@ export default function ProductionRecordManagement({
       plan,
       saveProductionRecord: onSaveProductionRecord,
       saveSfgGood: onSaveSFGGood,
-      saveInventoryRoll: onAddRoll
+      saveInventoryRoll: onAddRoll,
+      existingInventoryRolls: inventoryRolls,
+      resolveExistingRollBarcodes: (codes) => fetchInventoryRollsByBarcodes(codes)
     });
     savedBatchRollsRef.current = (plan.childInventoryRolls && plan.childInventoryRolls.length)
       ? plan.childInventoryRolls

@@ -1404,7 +1404,48 @@ export function carryProcessMeasures(record) {
   return carried;
 }
 
-export async function commitSfgFgBatch({ plan, saveProductionRecord, saveSfgGood, saveInventoryRoll } = {}) {
+async function resolveExistingChildRollBarcodes(
+  childRolls = [],
+  { existingInventoryRolls = null, resolveExistingRollBarcodes = null } = {}
+) {
+  const existingSet = new Set();
+  const childCodes = childRolls
+    .map((r) => String(r?.barcodeId || r?.id || '').trim())
+    .filter(Boolean);
+  if (childCodes.length === 0) return existingSet;
+
+  for (const roll of existingInventoryRolls || []) {
+    const code = String(roll?.barcodeId || roll?.barcode || roll?.id || '').trim().toLowerCase();
+    if (code) existingSet.add(code);
+  }
+
+  let fetcher = resolveExistingRollBarcodes;
+  if (typeof fetcher !== 'function' && typeof import.meta !== 'undefined' && import.meta.env) {
+    const mod = await import('../services/supabaseDataService.js');
+    if (typeof mod?.fetchInventoryRollsByBarcodes === 'function') {
+      fetcher = (codes) => mod.fetchInventoryRollsByBarcodes(codes);
+    }
+  }
+  if (typeof fetcher === 'function') {
+    const rows = await fetcher(childCodes);
+    for (const row of rows || []) {
+      const code = typeof row === 'string'
+        ? row.trim().toLowerCase()
+        : String(row?.barcodeId || row?.barcode_id || row?.barcode || row?.id || '').trim().toLowerCase();
+      if (code) existingSet.add(code);
+    }
+  }
+  return existingSet;
+}
+
+export async function commitSfgFgBatch({
+  plan,
+  saveProductionRecord,
+  saveSfgGood,
+  saveInventoryRoll,
+  existingInventoryRolls = null,
+  resolveExistingRollBarcodes = null
+} = {}) {
   if (!plan?.ok) {
     throw new Error((plan?.errors || ['This batch is not ready to save.']).join('\n'));
   }
@@ -1420,8 +1461,14 @@ export async function commitSfgFgBatch({ plan, saveProductionRecord, saveSfgGood
   if (plan.parentLot) await saveSfgGood(plan.parentLot);
   const childRolls = Array.isArray(plan.childInventoryRolls) ? plan.childInventoryRolls : [];
   if (childRolls.length > 0 && typeof saveInventoryRoll === 'function') {
+    const existingSet = await resolveExistingChildRollBarcodes(childRolls, {
+      existingInventoryRolls,
+      resolveExistingRollBarcodes
+    });
     for (const roll of childRolls) {
-      await saveInventoryRoll(roll);
+      const codeKey = String(roll?.barcodeId || roll?.id || '').trim().toLowerCase();
+      const existsInDb = Boolean(codeKey && existingSet.has(codeKey));
+      await saveInventoryRoll(roll, { insertOnly: !existsInDb });
     }
   }
   const warnings = Array.isArray(savedRecord?.consumptionWarnings) ? savedRecord.consumptionWarnings : [];

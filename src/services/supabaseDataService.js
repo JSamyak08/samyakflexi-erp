@@ -3056,7 +3056,10 @@ export async function fetchRecordBalanceRolls(recordId) {
   }
 }
 
-export async function saveInventoryRollToSupabase(roll, { insertOnly = false, client = supabase } = {}) {
+export async function saveInventoryRollToSupabase(
+  roll,
+  { insertOnly = false, skipConflictCheck = false, client = supabase } = {}
+) {
   if ((client === supabase && !isSupabaseConfigured()) || !roll) {
     throw new Error("Cannot save inventory roll: Supabase database connection is not available.");
   }
@@ -3141,9 +3144,11 @@ export async function saveInventoryRollToSupabase(roll, { insertOnly = false, cl
   };
   console.log('[inventory_rolls] Saving barcode:', barcodeId, insertOnly ? '(insert-only)' : '');
   if (insertOnly) {
-    const conflicts = await findBarcodeConflictsInDatabase([barcodeId], { client });
-    if (conflicts.length > 0) {
-      throw new Error(formatBarcodeConflictMessage(barcodeId, conflicts[0]));
+    if (!skipConflictCheck) {
+      const conflicts = await findBarcodeConflictsInDatabase([barcodeId], { client });
+      if (conflicts.length > 0) {
+        throw new Error(formatBarcodeConflictMessage(barcodeId, conflicts[0]));
+      }
     }
     const { error: insertErr } = await client.from('inventory_rolls').insert(fullPayload);
     if (insertErr) handleSupabaseError(insertErr, 'inventory_rolls');
@@ -3151,6 +3156,59 @@ export async function saveInventoryRollToSupabase(roll, { insertOnly = false, cl
   }
   const { error: fullErr } = await client.from('inventory_rolls').upsert(fullPayload, { onConflict: 'barcode_id' });
   if (fullErr) handleSupabaseError(fullErr, 'inventory_rolls');
+}
+
+/** Saves a newly split -BAL substrate roll in a single conflict check + insert-only write. */
+export async function saveNewBalanceRollToSupabase(
+  balanceRoll,
+  { skipConflictCheck = false, client = supabase } = {}
+) {
+  const barcodeId = String(balanceRoll?.barcodeId || balanceRoll?.id || '').trim();
+  if (!barcodeId) {
+    throw new Error('Cannot save balance roll: barcode_id is required.');
+  }
+  return saveInventoryRollToSupabase(balanceRoll, {
+    insertOnly: true,
+    skipConflictCheck,
+    client
+  });
+}
+
+/**
+ * Inserts a new -BAL roll BEFORE zeroing its parent roll so a failed -BAL insert
+ * never leaves the parent roll at 0 kg with lost stock.
+ */
+export async function persistSubstrateBalanceStep({
+  balance,
+  balanceRoll = null,
+  saveBalanceRollFn,
+  markParentZeroFn
+} = {}) {
+  if (!balance?.parentBarcodeId) {
+    throw new Error('Parent roll barcode is required for substrate balance persistence.');
+  }
+  if (typeof markParentZeroFn !== 'function') {
+    throw new Error('Parent roll update callback is required.');
+  }
+
+  const hasNewBalance = Boolean(balanceRoll && Number(balance.balanceKg) > 0 && balance.balanceBarcodeId);
+  if (hasNewBalance) {
+    if (typeof saveBalanceRollFn !== 'function') {
+      throw new Error('Balance roll save callback is required.');
+    }
+    await saveBalanceRollFn(balanceRoll);
+    try {
+      await markParentZeroFn(balance);
+    } catch (parentErr) {
+      throw new Error(
+        `Balance roll ${balance.balanceBarcodeId} was created, but marking parent ${balance.parentBarcodeId} at 0 kg failed: ${parentErr?.message || parentErr}`
+      );
+    }
+    return { balanceCreated: true, parentZeroed: true };
+  }
+
+  await markParentZeroFn(balance);
+  return { balanceCreated: false, parentZeroed: true };
 }
 
 /** Sets available weight and status without replacing the rest of the roll. */
