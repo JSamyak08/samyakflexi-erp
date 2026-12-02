@@ -20,7 +20,7 @@ const LABELS = {
   en: {
     title: 'Solventless Lamination Station',
     subtitle: 'Queue for ready-to-laminate Pass 1 (L1) and Pass 2 (L2) jobs.',
-    hint: 'Pick any Ready L1 or Ready L2 job to enter roll scan, film, NCO/OH adhesive, waste, and output rolls. Posting commits activate in L-2.',
+    hint: 'Pick any Ready L1 or Ready L2 job to scan input rolls, pick film, record NCO/OH adhesive, waste, and generate output rolls.',
     readOnly: 'Read-only access (Store view). Posting lamination runs and close confirmations are disabled for this role.',
     queueTab: 'Ready Queue',
     completedTab: 'Completed Runs',
@@ -52,7 +52,7 @@ const LABELS = {
   hi: {
     title: 'सॉल्वेंटलेस लैमिनेशन स्टेशन',
     subtitle: 'पास 1 (L1) और पास 2 (L2) के लिए तैयार जॉब कतार।',
-    hint: 'रोल स्कैन, फिल्म, NCO/OH एडहेसिव, वेस्टेज और आउटपुट के लिए कोई भी जॉब खोलें। डेटाबेस पोस्टिंग स्लाइस L-2 में चालू होगी।',
+    hint: 'रोल स्कैन, फिल्म, NCO/OH एडहेसिव, वेस्टेज और आउटपुट के लिए कोई भी जॉब खोलें।',
     readOnly: 'केवल देखने की अनुमति (स्टोर व्यू)। इस भूमिका के लिए लैमिनेशन एंट्री बंद है।',
     queueTab: 'तैयार कतार',
     completedTab: 'पूर्ण रन',
@@ -112,6 +112,9 @@ export default function LaminationQueue({
   productionRecords = [],
   laminationRuns = [],
   laminationOrderProgress = [],
+  laminationStageCloses = [],
+  onPostRun,
+  onCloseStage,
   cylinders = [],
   inks = [],
   grns = [],
@@ -131,8 +134,8 @@ export default function LaminationQueue({
   const activeView = section === 'completed' ? 'completed' : (section === 'job' && focusOrderId ? 'job' : 'queue');
 
   const queueItems = useMemo(
-    () => buildLaminationQueue({ orders, sfgGoods, jobMasters, productionRecords, laminationRuns, laminationOrderProgress }),
-    [orders, sfgGoods, jobMasters, productionRecords, laminationRuns, laminationOrderProgress]
+    () => buildLaminationQueue({ orders, sfgGoods, jobMasters, productionRecords, laminationRuns, laminationOrderProgress, laminationStageCloses }),
+    [orders, sfgGoods, jobMasters, productionRecords, laminationRuns, laminationOrderProgress, laminationStageCloses]
   );
 
   const clientOptions = useMemo(
@@ -358,6 +361,8 @@ export default function LaminationQueue({
           metersTolerancePct={metersTolerancePct}
           lang={lang}
           onBack={() => switchSection('queue')}
+          onPostRun={onPostRun}
+          onCloseStage={onCloseStage}
         />
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>

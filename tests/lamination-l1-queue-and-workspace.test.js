@@ -393,8 +393,8 @@ test('Lamination UI preserves L-0 test hooks, disables L-2 commits, and never ex
 
   assert.match(workspaceSrc, /data-testid="lamination-no-lamination-notice"/);
   assert.match(workspaceSrc, /data-testid="lamination-pass-2-btn"/);
-  assert.match(workspaceSrc, /data-testid="lamination-post-disabled-l1"/);
-  assert.match(workspaceSrc, /data-testid="lamination-close-commit-disabled"/);
+  assert.match(workspaceSrc, /data-testid="lamination-post-submit-btn"/);
+  assert.match(workspaceSrc, /data-testid="lamination-close-commit-btn"/);
   assert.match(workspaceSrc, /Default NCO:OH = 100:71 by weight \(editable\)\./);
   assert.match(workspaceSrc, /applyNcoOhEdit\(/);
   assert.match(workspaceSrc, /resetNcoOhToRatio\(/);

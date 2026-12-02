@@ -39,6 +39,15 @@ export const SERVER_CHECK_RULES = [
   { code: 'R20', stage: 'Rolls & Dispatch', category: 'Traceability', title: 'No balance-roll meter gaps or dispatch overruns' }
 ];
 
+export const LAMINATION_CHECK_RULES = [
+  { code: 'LAM_MIX_L1', checkCode: 'adhesive_mix_ratio_l1', stage: 'Lamination (Pass 1)', category: 'Lamination Quality', title: 'L1 NCO:OH Mix Ratio Check' },
+  { code: 'LAM_MIX_L2', checkCode: 'adhesive_mix_ratio_l2', stage: 'Lamination (Pass 2)', category: 'Lamination Quality', title: 'L2 NCO:OH Mix Ratio Check' },
+  { code: 'LAM_MIX_TOTAL', checkCode: 'adhesive_mix_ratio_total', stage: 'Lamination (Job Total)', category: 'Lamination Quality', title: 'Job Total NCO:OH Mix Ratio Check' },
+  { code: 'LAM_GSM_L1', checkCode: 'adhesive_gsm_variance_l1', stage: 'Lamination (Pass 1)', category: 'Lamination Quality', title: 'L1 Entered vs Computed Adhesive GSM' },
+  { code: 'LAM_GSM_L2', checkCode: 'adhesive_gsm_variance_l2', stage: 'Lamination (Pass 2)', category: 'Lamination Quality', title: 'L2 Entered vs Computed Adhesive GSM' },
+  { code: 'LAM_GSM_TOTAL', checkCode: 'adhesive_gsm_variance_total', stage: 'Lamination (Job Total)', category: 'Lamination Quality', title: 'Job Total Entered vs Computed Adhesive GSM' }
+];
+
 const num = (v) => {
   if (v === null || v === undefined || v === '') return null;
   const n = Number(v);

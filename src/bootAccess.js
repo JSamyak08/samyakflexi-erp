@@ -108,6 +108,7 @@ export const BOOT_NEEDS = {
   shipments: ['dispatch', 'sales', 'inventory', 'scrap_analytics'],
   inks: ['ink_management', 'inventory'],
   sfg: ['production_records', 'inventory', 'printing_scheduler', 'lamination', 'sfg_store'],
+  laminationRuns: ['lamination', 'production_records', 'sfg_store', 'dashboard'],
   challans: ['dispatch', 'sales', 'inventory', 'scrap_analytics'],
   coas: ['inventory', 'production_records', 'dispatch'],
   // Fuel rows are not part of Inventory or the printing scheduler.

@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Info,
-  Lock as LockIcon,
   Plus,
   QrCode,
   ShieldAlert,
@@ -17,6 +16,10 @@ import WeighingScaleCaptureButton from './WeighingScaleCaptureButton';
 import UniversalBarcodeScannerModal from './UniversalBarcodeScannerModal';
 import { legacyOutputBarcode, outputEntryNet, round2 } from '../utils/consumeRollEntries';
 import { stockAvailableKg } from '../utils/finishedGoods';
+import {
+  buildPostLaminationPayload,
+  generateLaminationClientRequestId,
+} from '../services/postLaminationConsumption';
 import {
   DEFAULT_METERS_WARNING_TOLERANCE_PCT,
   applyNcoOhEdit,
@@ -84,15 +87,17 @@ const WORKSPACE_LABELS = {
     prevStep: 'Previous Step',
     nextStep: 'Next Step',
     reviewTitle: 'Pre-Post Review & Close Rule',
-    postButton: 'Post Lamination Run (Activates in L-2)',
-    postNotice: 'Run database posting (post_lamination_run) activates in Slice L-2. Your draft stays saved safely on this device.',
+    postButton: 'Post Lamination Run',
+    postingButton: 'Posting Run...',
+    postSuccess: 'Posted successfully — stock & production record updated.',
     closeCardTitle: 'Finish Lamination Stage',
     openCloseModal: 'Review & Finish Lamination',
     shortCloseModalTitle: 'Confirm Short-Close (< 90%)',
     closeModalTitle: 'Confirm Lamination Stage Complete',
     shortReasonLabel: 'Manager Short-Close Reason (Required)',
     shortReasonPlaceholder: 'Explain why lamination is closing below 90% of order qty...',
-    closeCommitDisabled: 'Confirm Stage Close (Activates in L-2)',
+    closeCommitBtn: 'Confirm Stage Close',
+    closingCommitBtn: 'Closing Stage...',
     cancel: 'Cancel',
   },
   hi: {
@@ -145,15 +150,17 @@ const WORKSPACE_LABELS = {
     prevStep: 'पिछला चरण',
     nextStep: 'अगला चरण',
     reviewTitle: 'समीक्षा व स्टेज क्लोज़ नियम',
-    postButton: 'लैमिनेशन रन पोस्ट करें (L-2 में चालू होगा)',
-    postNotice: 'डेटाबेस पोस्टिंग स्लाइस L-2 में चालू होगी। आपका ड्राफ्ट डिवाइस पर सुरक्षित है।',
+    postButton: 'लैमिनेशन रन पोस्ट करें',
+    postingButton: 'पोस्ट हो रहा है...',
+    postSuccess: 'रन सुरक्षित रूप से पोस्ट हुआ — स्टॉक अपडेट हो गया।',
     closeCardTitle: 'लैमिनेशन स्टेज पूरा करें',
     openCloseModal: 'लैमिनेशन पूर्ण / क्लोज़ देखें',
     shortCloseModalTitle: 'शॉर्ट-क्लोज़ पुष्टि (< 90%)',
     closeModalTitle: 'लैमिनेशन स्टेज पूर्ण पुष्टि',
     shortReasonLabel: 'मैनेजर शॉर्ट-क्लोज़ कारण (अनिवार्य)',
     shortReasonPlaceholder: '90% से कम पर बंद करने का कारण लिखें...',
-    closeCommitDisabled: 'स्टेज क्लोज़ कन्फर्म (L-2 में चालू)',
+    closeCommitBtn: 'स्टेज क्लोज़ कन्फर्म करें',
+    closingCommitBtn: 'क्लोज़ हो रहा है...',
     cancel: 'रद्द करें',
   },
 };
@@ -212,6 +219,8 @@ export default function LaminationWorkspace({
   metersTolerancePct = DEFAULT_METERS_WARNING_TOLERANCE_PCT,
   lang = 'en',
   onBack,
+  onPostRun,
+  onCloseStage,
 }) {
   const t = WORKSPACE_LABELS[lang] || WORKSPACE_LABELS.en;
   const spec = useMemo(() => resolveOrderLaminationSpec(order, jobMasters), [order, jobMasters]);
@@ -264,12 +273,11 @@ export default function LaminationWorkspace({
   const draftKey = useMemo(() => laminationOrderDraftKey(order?.id || orderId), [order?.id, orderId]);
   const shiftDefaults = useMemo(() => readStorageJson(SHIFT_MEMORY_KEY, {}), []);
 
-  const initialDraft = useMemo(() => {
-    const saved = readStorageJson(draftKey, null);
-    if (saved && typeof saved === 'object') return saved;
+  const buildBlankDraft = () => {
     const defaultMachine = spec.laminationMachines[0] || shiftDefaults.machineName || lamMachines[0]?.name || 'Nordmeccanica Duplex';
     const baseBarcode = legacyOutputBarcode('SFG', order?.id || orderId, Date.now());
     return {
+      clientRequestId: generateLaminationClientRequestId(),
       pass: defaultPass,
       machineName: defaultMachine,
       shift: shiftDefaults.shift || 'Day',
@@ -302,6 +310,18 @@ export default function LaminationWorkspace({
         },
       ],
     };
+  };
+
+  const initialDraft = useMemo(() => {
+    const saved = readStorageJson(draftKey, null);
+    if (saved && typeof saved === 'object') {
+      return {
+        ...saved,
+        clientRequestId: saved.clientRequestId || generateLaminationClientRequestId(),
+      };
+    }
+    return buildBlankDraft();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey, defaultPass, lamMachines, order, orderId, spec, shiftDefaults, currentUser]);
 
   const [step, setStep] = useState(1);
@@ -309,6 +329,11 @@ export default function LaminationWorkspace({
   const [scannerTarget, setScannerTarget] = useState(null); // 'input' | 'substrate' | null
   const [showCloseModal, setShowCloseModal] = useState(false);
   const [shortCloseReason, setShortCloseReason] = useState('');
+  const [submittingRun, setSubmittingRun] = useState(false);
+  const [closingStage, setClosingStage] = useState(false);
+  const [submitError, setSubmitError] = useState('');
+  const [submitSuccess, setSubmitSuccess] = useState('');
+  const [closeError, setCloseError] = useState('');
 
   useEffect(() => {
     setDraft(initialDraft);
@@ -508,6 +533,67 @@ export default function LaminationWorkspace({
   const totalInputConsumedKg = round2((draft.inputRolls || []).reduce((s, r) => s + (Number(r.consumedKg) || 0), 0));
   const totalOutputNetKg = round2((draft.outputRolls || []).reduce((s, r) => s + outputEntryNet(r.grossKg, r.tareKg), 0));
   const progressBarPct = Math.min(100, Math.max(0, progress.progressPct));
+
+  const handlePostRunSubmit = async () => {
+    if (!canEdit || !draftValidation.ok || submittingRun) return;
+    setSubmitError('');
+    setSubmitSuccess('');
+    setSubmittingRun(true);
+    try {
+      const payload = buildPostLaminationPayload({
+        order,
+        jobMaster: spec.jobMaster,
+        pass: activePass,
+        machineName: draft.machineName,
+        shift: draft.shift,
+        operatorName: draft.operatorName || currentUser?.name || '',
+        inputRolls: draft.inputRolls,
+        substrateRoll: draft.substrateRoll,
+        adhesiveGsmEntered: draft.adhesiveGsmEntered,
+        ncoKg: draft.ncoKg,
+        ohKg: draft.ohKg,
+        wastePlainSubstrateKg: draft.wastePlainSubstrateKg,
+        wasteLaminateKg: draft.wasteLaminateKg,
+        wasteMeters: draft.wasteMeters,
+        outputRolls: draft.outputRolls,
+        clientRequestId: draft.clientRequestId,
+      });
+      if (onPostRun) {
+        await onPostRun(payload);
+      }
+      setSubmitSuccess(t.postSuccess);
+      const fresh = buildBlankDraft();
+      setDraft(fresh);
+      writeStorageJson(draftKey, fresh);
+      setStep(1);
+    } catch (err) {
+      setSubmitError(err?.message || 'Could not post lamination run. Please retry.');
+    } finally {
+      setSubmittingRun(false);
+    }
+  };
+
+  const handleConfirmCloseStage = async () => {
+    if (!canEdit || !closeEval.canClose || closingStage) return;
+    setCloseError('');
+    setClosingStage(true);
+    try {
+      if (onCloseStage) {
+        await onCloseStage({
+          orderId: order.id,
+          laminationPasses: spec.laminationPasses,
+          targetQtyKg: progress.targetKg,
+          shortCloseReason: closeEval.isShortClose ? shortCloseReason.trim() : '',
+        });
+      }
+      setShowCloseModal(false);
+      setShortCloseReason('');
+    } catch (err) {
+      setCloseError(err?.message || 'Could not close lamination stage.');
+    } finally {
+      setClosingStage(false);
+    }
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }} data-testid="lamination-workspace">
@@ -1203,26 +1289,35 @@ export default function LaminationWorkspace({
               </div>
             )}
 
-            <div style={{ background: '#eff6ff', border: '1.5px solid #bfdbfe', color: '#1e3a8a', borderRadius: '10px', padding: '12px', fontSize: '0.85rem', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '8px' }} data-testid="lamination-post-disabled-l1">
-              <LockIcon size={18} />
-              <span>{t.postNotice}</span>
-            </div>
+            {submitError && (
+              <div role="alert" style={{ background: '#fef2f2', border: '1.5px solid #fca5a5', color: '#991b1b', borderRadius: '10px', padding: '12px', fontSize: '0.86rem', fontWeight: '700' }}>
+                {submitError}
+              </div>
+            )}
+
+            {submitSuccess && (
+              <div role="status" style={{ background: '#ecfdf5', border: '1.5px solid #a7f3d0', color: '#065f46', borderRadius: '10px', padding: '12px', fontSize: '0.86rem', fontWeight: '700' }}>
+                {submitSuccess}
+              </div>
+            )}
 
             <button
               type="button"
-              disabled
+              data-testid="lamination-post-submit-btn"
+              disabled={!canEdit || !draftValidation.ok || submittingRun}
+              onClick={handlePostRunSubmit}
               style={{
                 minHeight: '52px',
                 borderRadius: '10px',
                 border: 'none',
-                background: '#94a3b8',
+                background: (!canEdit || !draftValidation.ok || submittingRun) ? '#94a3b8' : '#0f766e',
                 color: '#ffffff',
                 fontWeight: '900',
                 fontSize: '0.96rem',
-                cursor: 'not-allowed',
+                cursor: (!canEdit || !draftValidation.ok || submittingRun) ? 'not-allowed' : 'pointer',
               }}
             >
-              {t.postButton}
+              {submittingRun ? t.postingButton : t.postButton}
             </button>
           </div>
 
@@ -1367,6 +1462,12 @@ export default function LaminationWorkspace({
               </div>
             )}
 
+            {closeError && (
+              <div role="alert" style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', padding: '10px', color: '#991b1b', fontSize: '0.84rem', fontWeight: '700' }}>
+                {closeError}
+              </div>
+            )}
+
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', flexWrap: 'wrap' }}>
               <button
                 type="button"
@@ -1377,11 +1478,21 @@ export default function LaminationWorkspace({
               </button>
               <button
                 type="button"
-                disabled
-                data-testid="lamination-close-commit-disabled"
-                style={{ minHeight: '48px', padding: '0 18px', borderRadius: '10px', border: 'none', background: '#94a3b8', color: '#ffffff', fontWeight: '800', cursor: 'not-allowed' }}
+                disabled={!canEdit || !closeEval.canClose || closingStage}
+                onClick={handleConfirmCloseStage}
+                data-testid="lamination-close-commit-btn"
+                style={{
+                  minHeight: '48px',
+                  padding: '0 18px',
+                  borderRadius: '10px',
+                  border: 'none',
+                  background: (!canEdit || !closeEval.canClose || closingStage) ? '#94a3b8' : (closeEval.isShortClose ? '#c2410c' : '#047857'),
+                  color: '#ffffff',
+                  fontWeight: '800',
+                  cursor: (!canEdit || !closeEval.canClose || closingStage) ? 'not-allowed' : 'pointer',
+                }}
               >
-                {t.closeCommitDisabled}
+                {closingStage ? t.closingCommitBtn : t.closeCommitBtn}
               </button>
             </div>
           </div>

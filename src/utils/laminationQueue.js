@@ -481,11 +481,18 @@ export function buildLaminationQueue({
   productionRecords = [],
   laminationRuns = [],
   laminationOrderProgress = [],
+  laminationStageCloses = [],
 } = {}) {
   const progressByOrderId = new Map();
   for (const row of laminationOrderProgress || []) {
     if (row?.orderId) {
       progressByOrderId.set(cleanOrderIdToken(row.orderId), row);
+    }
+  }
+  const closedByOrderId = new Map();
+  for (const c of laminationStageCloses || []) {
+    if (c?.orderId && c.status === 'closed') {
+      closedByOrderId.set(cleanOrderIdToken(c.orderId), c);
     }
   }
   const items = [];
@@ -529,8 +536,10 @@ export function buildLaminationQueue({
       orderProgress,
     });
 
+    const closeRecord = closedByOrderId.get(cleanOrderIdToken(order.id)) || null;
     const isExplicitClosed = Boolean(
-      order.laminationStageClosed
+      closeRecord
+      || order.laminationStageClosed
       || order.jobDetails?.laminationClose?.closed
       || order.status === 'Completed'
     );

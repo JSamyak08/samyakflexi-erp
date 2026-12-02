@@ -142,6 +142,7 @@ import { assignedRolesOf, hasOnlyRole, rawRoleNames, userHasRole } from './assig
 import { canRevertConsumption } from './utils/revertConsumption';
 import ConsumptionRevertNotices from './components/ConsumptionRevertNotices';
 import StructureChangeNotices from './components/StructureChangeNotices';
+import StoreAdhesiveNotices from './components/StoreAdhesiveNotices';
 import SearchableSelect from './components/SearchableSelect';
 import SuccessScreenModal from './components/SuccessScreenModal';
 import { showSuccessScreen, showErrorScreen } from './context/SuccessModalContext';
@@ -250,6 +251,13 @@ import {
 } from './services/guardedWrite';
 import { createDirectoryUser, updateDirectoryUser, deleteDirectoryUser } from './services/adminUserService';
 import { saveConsumeChildRolls } from './services/consumeChildRolls';
+import {
+  buildPostLaminationFromConsumeLog,
+  closeLaminationStage,
+  fetchLaminationRuns,
+  fetchLaminationStageCloses,
+  postLaminationRun
+} from './services/postLaminationConsumption';
 import { persistConsumeOutputsBeforeStock } from './services/consumeOutputFirst';
 import { isFinishedGoodsStock } from './utils/finishedGoods';
 import { DEFAULT_METERS_WARNING_TOLERANCE_PCT } from './utils/laminationQueue.js';
@@ -695,6 +703,8 @@ export default function App() {
   const [pelletLoadError, setPelletLoadError] = useState('');
   const [purchaseOrders, setPurchaseOrders] = useState([]);
   const [ocns, setOcns] = useState(() => getCachedOrderConfirmations());
+  const [laminationRuns, setLaminationRuns] = useState([]);
+  const [laminationStageCloses, setLaminationStageCloses] = useState([]);
 
   const handleSaveOcn = async (ocnRecord) => {
     requireDatabaseConnection('save order confirmation');
@@ -1654,7 +1664,9 @@ export default function App() {
           supaPelletInwards,
           supaPelletConsumptions,
           supaPOs,
-          supaOcns
+          supaOcns,
+          supaLamRuns,
+          supaLamCloses
         ] = await Promise.all([
           need(BOOT_NEEDS.grns) ? fetchSafe(fetchGRNs, 'GRNs') : Promise.resolve(null),
           need(BOOT_NEEDS.productionRecords) ? fetchSafe(fetchProductionRecords, 'Production Records') : Promise.resolve(null),
@@ -1669,7 +1681,9 @@ export default function App() {
           need(BOOT_NEEDS.pellets) ? fetchPelletBook(fetchPelletInwardsFromSupabase) : Promise.resolve({ data: null, error: null }),
           need(BOOT_NEEDS.pellets) ? fetchPelletBook(fetchPelletConsumptionsFromSupabase) : Promise.resolve({ data: null, error: null }),
           need(BOOT_NEEDS.purchaseOrders) ? fetchSafe(fetchPurchaseOrders, 'Purchase Orders') : Promise.resolve(null),
-          need(BOOT_NEEDS.ocns) ? fetchSafe(fetchOrderConfirmations, 'Order Confirmations') : Promise.resolve(null)
+          need(BOOT_NEEDS.ocns) ? fetchSafe(fetchOrderConfirmations, 'Order Confirmations') : Promise.resolve(null),
+          need(BOOT_NEEDS.laminationRuns) ? fetchSafe(fetchLaminationRuns, 'Lamination Runs') : Promise.resolve(null),
+          need(BOOT_NEEDS.laminationRuns) ? fetchSafe(fetchLaminationStageCloses, 'Lamination Stage Closes') : Promise.resolve(null)
         ]);
 
         if (!isMounted) return;
@@ -1736,6 +1750,9 @@ export default function App() {
           setCertificateOfAnalyses(cleanCoAs);
           remember('production_records', 'samyak_cache_certificate_of_analyses', cleanCoAs);
         }
+
+        if (Array.isArray(supaLamRuns)) setLaminationRuns(supaLamRuns);
+        if (Array.isArray(supaLamCloses)) setLaminationStageCloses(supaLamCloses);
 
         const pelletErrors = [supaPelletInwards?.error, supaPelletConsumptions?.error].filter(Boolean);
         if (pelletErrors.length > 0) {
@@ -4971,9 +4988,79 @@ export default function App() {
     logAudit('CREATE', 'SFG Store', `Saved SFG Batch "${item.sfgBatchCode}" for job "${item.jobName}"`, item.id || item.sfgBatchCode);
   };
 
+  const refreshAfterLaminationMutation = async () => {
+    const canReadRecords = roleHasModule(rolePermissions, assignedRolesOf(currentUser), 'production_records');
+    const canReadInv = roleNeedsAny(rolePermissions, assignedRolesOf(currentUser), BOOT_NEEDS.inventory);
+    const [goods, rolls, runs, closes, items, records] = await Promise.all([
+      fetchSFGGoodsFromSupabase().catch(() => null),
+      fetchInventoryRolls().catch(() => null),
+      fetchLaminationRuns().catch(() => null),
+      fetchLaminationStageCloses().catch(() => null),
+      canReadInv ? fetchInventory().catch(() => null) : Promise.resolve(null),
+      canReadRecords ? fetchProductionRecords().catch(() => null) : Promise.resolve(null)
+    ]);
+    if (Array.isArray(goods)) setSfgGoods(goods);
+    if (Array.isArray(rolls)) setInventoryRolls(rolls);
+    if (Array.isArray(runs)) setLaminationRuns(runs);
+    if (Array.isArray(closes)) setLaminationStageCloses(closes);
+    if (Array.isArray(items)) setInventory(items);
+    if (Array.isArray(records)) setProductionRecords(records);
+  };
+
+  const handlePostLaminationRun = async (payload) => {
+    if (!roleCanEditLamination(rolePermissions, assignedRolesOf(currentUser))) {
+      throw new Error('Your role cannot post lamination runs.');
+    }
+    requireDatabaseConnection('post lamination run');
+    const result = await postLaminationRun(payload);
+    await refreshAfterLaminationMutation();
+    if (Array.isArray(result?.notifications) && result.notifications.length > 0 && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('lamination-adhesive-alert'));
+    }
+    logAudit('CREATE', 'Lamination', `Posted ${payload.pass === 2 ? 'L2' : 'L1'} lamination run for order "${payload.orderId}"`, result?.run?.id || payload.orderId);
+    return result;
+  };
+
+  const handleCloseLaminationStage = async (payload) => {
+    if (!roleCanEditLamination(rolePermissions, assignedRolesOf(currentUser))) {
+      throw new Error('Your role cannot close lamination jobs.');
+    }
+    requireDatabaseConnection('close lamination stage');
+    const closed = await closeLaminationStage(payload);
+    await refreshAfterLaminationMutation();
+    logAudit(
+      closed?.isShortClose ? 'SHORT_CLOSE' : 'CLOSE',
+      'Lamination',
+      `Closed lamination stage for "${payload.orderId}" (${closed?.completionPct || 0}%)`,
+      payload.orderId
+    );
+    return closed;
+  };
+
   const handleConsumeSFG = async (updatedSfgItem, logEntry) => {
     assertSfgStoreEdit();
     requireDatabaseConnection('consume SFG item');
+    if (logEntry?.targetProcess === 'Lamination (Pass 1)' || logEntry?.targetProcess === 'Lamination (Pass 2)') {
+      const targetOrder = (orders || []).find((o) => String(o?.id || '') === String(updatedSfgItem?.orderId || logEntry?.orderId || '')) || null;
+      const targetJobMaster = (jobMasters || []).find((jm) => (
+        (targetOrder?.jobMasterId && jm.id === targetOrder.jobMasterId)
+        || (updatedSfgItem?.jobCode && jm.skuCode === updatedSfgItem.jobCode)
+        || (updatedSfgItem?.jobName && jm.jobName === updatedSfgItem.jobName)
+      )) || null;
+      const payload = buildPostLaminationFromConsumeLog({
+        updatedSfgItem,
+        logEntry,
+        order: targetOrder,
+        jobMaster: targetJobMaster,
+      });
+      const result = await postLaminationRun(payload);
+      await refreshAfterLaminationMutation();
+      if (Array.isArray(result?.notifications) && result.notifications.length > 0 && typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('lamination-adhesive-alert'));
+      }
+      logAudit('UPDATE', 'SFG Store', `Posted ${logEntry.targetProcess} via unified lamination service for "${updatedSfgItem.jobName}"`, result?.run?.id || updatedSfgItem.sfgBatchCode);
+      return { ...result, balanceRolls: result?.createdBalanceRolls || [] };
+    }
     // The output roll is one transaction and it lands before any deduction.
     // A failure here leaves the printed lot and Substrate 2 untouched, so
     // submitting the same consume again cannot post that film twice.
@@ -5603,6 +5690,7 @@ export default function App() {
 
           <ConsumptionRevertNotices currentUser={currentUser} />
           <StructureChangeNotices currentUser={currentUser} />
+          <StoreAdhesiveNotices currentUser={currentUser} />
         </div>
 
         <div className="nav-links" onScroll={() => setNavTooltip(null)}>
@@ -7277,6 +7365,10 @@ export default function App() {
             inventoryRolls={inventoryRolls}
             machines={machines}
             productionRecords={productionRecords}
+            laminationRuns={laminationRuns}
+            laminationStageCloses={laminationStageCloses}
+            onPostRun={handlePostLaminationRun}
+            onCloseStage={handleCloseLaminationStage}
             cylinders={cylinders}
             inks={inks}
             grns={grns}

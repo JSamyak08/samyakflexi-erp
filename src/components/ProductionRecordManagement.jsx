@@ -2985,6 +2985,55 @@ export default function ProductionRecordManagement({
             </div>
           </div>
 
+          {/* Solventless Adhesive & Entered vs Computed GSM Audit Panel (Admin, Plant Manager & Production Manager) */}
+          {canViewFlags && (
+            Number(selectedRecord.adhesiveConsumedTotalKg || 0) > 0 ||
+            Number(selectedRecord.adhesiveConsumedL1Kg || 0) > 0 ||
+            Number(selectedRecord.adhesiveConsumedL2Kg || 0) > 0 ||
+            selectedRecord.computedAdhesiveGsm !== null && selectedRecord.computedAdhesiveGsm !== undefined
+          ) && (
+            <div
+              data-testid="production-record-adhesive-gsm-panel"
+              style={{
+                marginBottom: '20px',
+                padding: '16px 20px',
+                borderRadius: '12px',
+                border: '1.5px solid #99f6e4',
+                background: '#f0fdfa'
+              }}
+            >
+              <div style={{ fontWeight: '800', fontSize: '0.95rem', color: '#0f766e', marginBottom: '10px' }}>
+                🧪 Solventless Adhesive Consumption &amp; Entered vs Computed GSM
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '10px', marginBottom: '10px' }}>
+                <div style={{ background: '#ffffff', borderRadius: '8px', padding: '10px 12px', border: '1px solid #ccfbf1' }}>
+                  <div style={{ fontSize: '0.72rem', fontWeight: '700', color: '#64748b' }}>NCO / OH / TOTAL KG</div>
+                  <div style={{ fontSize: '0.95rem', fontWeight: '900', color: '#0f172a', marginTop: '2px' }}>
+                    {Number(selectedRecord.adhesiveConsumedNcoKg || 0).toFixed(2)} + {Number(selectedRecord.adhesiveConsumedOhKg || 0).toFixed(2)} = {Number(selectedRecord.adhesiveConsumedTotalKg || ((Number(selectedRecord.adhesiveConsumedL1Kg) || 0) + (Number(selectedRecord.adhesiveConsumedL2Kg) || 0))).toFixed(2)} kg
+                  </div>
+                </div>
+                <div style={{ background: '#ffffff', borderRadius: '8px', padding: '10px 12px', border: '1px solid #ccfbf1' }}>
+                  <div style={{ fontSize: '0.72rem', fontWeight: '700', color: '#64748b' }}>PASS 1 (L1) ADHESIVE</div>
+                  <div style={{ fontSize: '0.88rem', fontWeight: '800', color: '#115e59', marginTop: '2px' }}>
+                    {Number(selectedRecord.adhesiveConsumedL1Kg || 0).toFixed(2)} kg • Entered: {selectedRecord.actualAdhesiveGsm ?? '—'} GSM • Computed: {selectedRecord.computedAdhesiveGsm ?? '—'} GSM
+                  </div>
+                </div>
+                <div style={{ background: '#ffffff', borderRadius: '8px', padding: '10px 12px', border: '1px solid #ccfbf1' }}>
+                  <div style={{ fontSize: '0.72rem', fontWeight: '700', color: '#64748b' }}>PASS 2 (L2) ADHESIVE</div>
+                  <div style={{ fontSize: '0.88rem', fontWeight: '800', color: '#4338ca', marginTop: '2px' }}>
+                    {Number(selectedRecord.adhesiveConsumedL2Kg || 0).toFixed(2)} kg • Entered: {selectedRecord.actualAdhesiveGsmL2 ?? '—'} GSM • Computed: {selectedRecord.computedAdhesiveGsmL2 ?? '—'} GSM
+                  </div>
+                </div>
+                <div style={{ background: '#ffffff', borderRadius: '8px', padding: '10px 12px', border: '1px solid #ccfbf1' }}>
+                  <div style={{ fontSize: '0.72rem', fontWeight: '700', color: '#64748b' }}>JOB TOTAL GSM (L1 + L2)</div>
+                  <div style={{ fontSize: '0.88rem', fontWeight: '900', color: '#0f172a', marginTop: '2px' }}>
+                    Entered: {selectedRecord.enteredAdhesiveGsmTotal ?? '—'} GSM • Computed: {selectedRecord.computedAdhesiveGsmTotal ?? '—'} GSM
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Server Validation Flags Panel (Admin, Plant Manager & Production Manager) */}
           {canViewFlags && (() => {
             const checks = getServerChecksForRecord(selectedRecord, {}, { allowancesVisible: canViewAllowances });
