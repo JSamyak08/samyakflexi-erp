@@ -11,12 +11,13 @@
  * - Reverse vs Surface uses the existing `printing` field on Job Master.
  */
 
-import { assignedRolesOf } from '../assignedRoles.js';
+import { assignedRolesOf, userHasAnyRole } from '../assignedRoles.js';
 import { isAdminRole } from './orderAutoClose.js';
 
 export const WASTAGE_ALLOWANCES_SETTING = 'wastage_allowances';
 export const WASTAGE_ALLOWANCE_MAX_PCT = 100;
 
+export const ALLOWANCE_VIEWER_ROLES = ['Admin', 'Plant Manager'];
 export const ALLOWANCE_HIDDEN_ROLES = ['Printing Operator', 'Shop Floor Operator'];
 
 export const WASTAGE_ALLOWANCE_STAGES = [
@@ -98,13 +99,13 @@ function parseAllowancePct(value) {
 }
 
 /**
- * Only non-operator roles can read wastage allowances. Operators with no other
- * role cannot read them (matching inkCostVisibility).
+ * Only Admin and Plant Manager may view wastage allowances.
+ * Production Manager, operators, and other roles cannot read or view allowances
+ * (enforced in UI, reports, and DB RLS via private.can_read_setting).
  */
 export function canSeeWastageAllowances(user) {
-  const roles = assignedRolesOf(user);
-  if (!roles.length) return true;
-  return roles.some((role) => !ALLOWANCE_HIDDEN_ROLES.includes(role));
+  if (!user) return false;
+  return userHasAnyRole(user, ALLOWANCE_VIEWER_ROLES);
 }
 
 export function canEditWastageAllowances(user) {

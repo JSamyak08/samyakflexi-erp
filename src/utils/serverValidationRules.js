@@ -5,7 +5,7 @@
  * evaluates the exact same 20 rules (R01-R20) after every production record save
  * into public.production_record_flags without ever blocking a save.
  *
- * Visibility: ONLY Admin and Plant Manager see flags and the Flagged filter.
+ * Visibility: Admin, Plant Manager, and Production Manager see flags and the Flagged filter.
  * Operators (Printing Operator, Shop Floor Operator) and other roles cannot read
  * production_record_flags (enforced both by Postgres RLS and UI helpers).
  */
@@ -14,7 +14,7 @@ import { userHasAnyRole } from '../assignedRoles.js';
 import { resolveJobMasterPrinting, resolveStageAllowance } from './wastageAllowances.js';
 import { FILM_DENSITY_BY_TYPE } from './jobMasterGuardrails.js';
 
-export const SERVER_FLAG_VIEWER_ROLES = ['Admin', 'Plant Manager'];
+export const SERVER_FLAG_VIEWER_ROLES = ['Admin', 'Plant Manager', 'Production Manager'];
 
 export const SERVER_CHECK_RULES = [
   { code: 'R01', stage: 'Printing', category: 'Wastage Allowance', title: 'Printing waste % within allowance' },
@@ -80,7 +80,7 @@ function densityForFilm(filmType) {
 }
 
 /**
- * Only Admin and Plant Manager may view server check flags and use the Flagged filter.
+ * Admin, Plant Manager, and Production Manager may view server check flags and use the Flagged filter.
  */
 export function canSeeServerCheckFlags(user) {
   if (!user) return false;

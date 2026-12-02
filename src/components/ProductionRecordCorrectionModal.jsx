@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Lock, AlertTriangle, ArrowRight, CheckCircle2, Eye, X } from 'lucide-react';
+import { Lock as LockIcon, AlertTriangle, ArrowRight, CheckCircle2, Eye, X } from 'lucide-react';
 import {
   CORRECTION_FIELD_GROUPS,
   buildInitialCorrectionDraft,
@@ -135,7 +135,7 @@ export default function ProductionRecordCorrectionModal({
         <div style={{ background: '#0f172a', color: '#ffffff', padding: '16px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
           <div>
             <h3 id="pr-correct-title" style={{ margin: 0, fontSize: '1.05rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Lock size={17} /> Admin Correct Production Entry
+              <LockIcon size={17} /> Admin Correct Production Entry
             </h3>
             <div style={{ fontSize: '0.78rem', color: '#cbd5e1', marginTop: '3px' }}>
               {record?.jobName} ({record?.id}){record?.orderId ? ` • Order ${record.orderId}` : ''}
