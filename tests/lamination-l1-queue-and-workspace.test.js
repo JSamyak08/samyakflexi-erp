@@ -1,0 +1,348 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { register } from 'node:module';
+
+await register(new URL('../scripts/resolve-js-hook.mjs', import.meta.url));
+
+const {
+  resolveOrderLaminationSpec,
+  classifySfgLotForLamination,
+  buildLaminationQueue,
+  filterLaminationQueue,
+  evaluateLaminationCloseRule,
+  inputRollMetersWarning,
+  displayBalanceMetersForInput,
+  validateLaminationWorkspaceDraft,
+} = await import('../src/utils/laminationQueue.js');
+
+const root = path.resolve(import.meta.dirname, '..');
+
+test('resolveOrderLaminationSpec enforces 2-pass, 1-pass, and excludes single-layer Reverse and Surface jobs', () => {
+  const triplex = resolveOrderLaminationSpec({
+    id: 'ORD-3L',
+    jobName: 'Triplex Chips',
+    printing: 'Reverse',
+    layers: [
+      { id: 1, filmType: 'PET', micron: 12 },
+      { id: 2, filmType: 'METPET', micron: 12 },
+      { id: 3, filmType: 'LDPE', micron: 40 },
+    ],
+  });
+  assert.equal(triplex.laminationPasses, 2);
+  assert.equal(triplex.lastRequiredPass, 2);
+
+  const duplex = resolveOrderLaminationSpec({
+    id: 'ORD-2L',
+    jobName: 'Duplex Biscuit',
+    printing: 'Reverse',
+    structure: '12µ PET / 40µ LDPE',
+  });
+  assert.equal(duplex.laminationPasses, 1);
+
+  const singleSurface = resolveOrderLaminationSpec({
+    id: 'ORD-1S',
+    jobName: 'Surface Mono',
+    printing: 'Surface',
+    layers: [{ id: 1, filmType: 'BOPP', micron: 25 }],
+  });
+  assert.equal(singleSurface.laminationPasses, 0);
+
+  const singleReverse = resolveOrderLaminationSpec({
+    id: 'ORD-1R',
+    jobName: 'Reverse Mono',
+    printing: 'Reverse',
+    layers: [{ id: 1, filmType: 'PET', micron: 12 }],
+  });
+  assert.equal(singleReverse.laminationPasses, 0);
+
+  const cylinder = resolveOrderLaminationSpec({
+    id: 'CYL-1',
+    orderType: 'Rotogravure Cylinder',
+    layers: [{ id: 1, filmType: 'PET', micron: 12 }, { id: 2, filmType: 'LDPE', micron: 40 }],
+  });
+  assert.equal(cylinder.excluded, true);
+  assert.equal(cylinder.laminationPasses, 0);
+});
+
+test('buildLaminationQueue groups by order, excludes single-layer jobs, tracks last-pass progress, and avoids job-name bleed', () => {
+  const orders = [
+    {
+      id: 'ORD-2026-101',
+      jobName: 'Mango Juice 3L',
+      clientName: 'Alpha Foods',
+      orderQtyKg: 500,
+      layers: [
+        { id: 1, filmType: 'PET', micron: 12 },
+        { id: 2, filmType: 'METPET', micron: 12 },
+        { id: 3, filmType: 'LDPE', micron: 50 },
+      ],
+    },
+    {
+      id: 'ORD-2026-102',
+      jobName: 'Mango Juice 3L', // Same job name as ORD-2026-101, freshly punched with no SFG
+      clientName: 'Alpha Foods',
+      orderQtyKg: 400,
+      layers: [
+        { id: 1, filmType: 'PET', micron: 12 },
+        { id: 2, filmType: 'METPET', micron: 12 },
+        { id: 3, filmType: 'LDPE', micron: 50 },
+      ],
+    },
+    {
+      id: 'ORD-2026-103',
+      jobName: 'Single Reverse Roll',
+      clientName: 'Beta Packs',
+      orderQtyKg: 300,
+      printing: 'Reverse',
+      layers: [{ id: 1, filmType: 'PET', micron: 12 }],
+    },
+    {
+      id: 'ORD-2026-104',
+      jobName: 'Surface Mono Roll',
+      clientName: 'Beta Packs',
+      orderQtyKg: 300,
+      printing: 'Surface',
+      layers: [{ id: 1, filmType: 'BOPP', micron: 30 }],
+    },
+    {
+      id: 'ORD-2026-105',
+      jobName: 'Duplex Tea Pack',
+      clientName: 'Gamma Tea',
+      orderQtyKg: 200,
+      layers: [
+        { id: 1, filmType: 'PET', micron: 12 },
+        { id: 2, filmType: 'LDPE', micron: 40 },
+      ],
+    },
+  ];
+
+  const sfgGoods = [
+    // ORD-101 has printed L1 input (210 kg), produced L1 (300 kg available for L2), and partial L2 output (150 kg)
+    {
+      id: 'SFG-PRT-101',
+      sfgBatchCode: 'SFG-PRT-101',
+      orderId: 'ORD-2026-101',
+      jobName: 'Mango Juice 3L',
+      sfgType: 'Printed Rolls',
+      storageBay: 'SFG Store (Pre-Lamination)',
+      totalNetKg: 210,
+      availableKg: 210,
+    },
+    {
+      id: 'SFG-L1-101',
+      sfgBatchCode: 'SFG-L1-101',
+      orderId: 'ORD-2026-101',
+      jobName: 'Mango Juice 3L',
+      sfgType: 'Laminated (Pass 1)',
+      stage: 'Lamination (Pass 1)',
+      totalNetKg: 300,
+      availableKg: 300,
+    },
+    {
+      id: 'SFG-L2-101',
+      sfgBatchCode: 'SFG-L2-101',
+      orderId: 'ORD-2026-101',
+      jobName: 'Mango Juice 3L',
+      sfgType: 'Laminated (Pass 2)',
+      stage: 'Lamination (Pass 2)',
+      totalNetKg: 150,
+      availableKg: 150,
+    },
+    // Printed stock on single-layer jobs must NEVER place them in the lamination queue
+    {
+      id: 'SFG-PRT-103',
+      sfgBatchCode: 'SFG-PRT-103',
+      orderId: 'ORD-2026-103',
+      jobName: 'Single Reverse Roll',
+      sfgType: 'Printed Rolls',
+      totalNetKg: 280,
+      availableKg: 280,
+    },
+    {
+      id: 'SFG-PRT-104',
+      sfgBatchCode: 'SFG-PRT-104',
+      orderId: 'ORD-2026-104',
+      jobName: 'Surface Mono Roll',
+      sfgType: 'Printed Rolls',
+      totalNetKg: 290,
+      availableKg: 290,
+    },
+    // ORD-105 completed (200 kg L1 output on 200 kg order, no ready stock remaining)
+    {
+      id: 'SFG-L1-105',
+      sfgBatchCode: 'SFG-L1-105',
+      orderId: 'ORD-2026-105',
+      jobName: 'Duplex Tea Pack',
+      sfgType: 'Laminated (Pass 1)',
+      totalNetKg: 200,
+      availableKg: 0,
+    },
+  ];
+
+  const queue = buildLaminationQueue({ orders, sfgGoods });
+  const ids = queue.map((q) => q.orderId);
+  assert.equal(ids.includes('ORD-2026-101'), true);
+  assert.equal(ids.includes('ORD-2026-105'), true);
+  // Single-layer Reverse and Surface excluded; ORD-102 with no SFG does not steal ORD-101's rolls
+  assert.equal(ids.includes('ORD-2026-102'), false);
+  assert.equal(ids.includes('ORD-2026-103'), false);
+  assert.equal(ids.includes('ORD-2026-104'), false);
+
+  const ord101 = queue.find((q) => q.orderId === 'ORD-2026-101');
+  assert.equal(ord101.laminationPasses, 2);
+  assert.equal(ord101.readyL1Kg, 210);
+  assert.equal(ord101.readyL2Kg, 300);
+  assert.equal(ord101.l1OutputKg, 300);
+  assert.equal(ord101.l2OutputKg, 150);
+  // Last required pass is L2: 150 / 500 = 30% (NOT L1's 60%)
+  assert.equal(ord101.lastPassOutputKg, 150);
+  assert.equal(ord101.progressPct, 30);
+
+  const readyL2 = filterLaminationQueue(queue, { tab: 'queue', statusFilter: 'ready_l2' });
+  assert.deepEqual(readyL2.map((q) => q.orderId), ['ORD-2026-101']);
+
+  const byBarcode = filterLaminationQueue(queue, { tab: 'queue', search: 'SFG-L1-101' });
+  assert.deepEqual(byBarcode.map((q) => q.orderId), ['ORD-2026-101']);
+
+  const completed = filterLaminationQueue(queue, { tab: 'completed' });
+  assert.deepEqual(completed.map((q) => q.orderId), ['ORD-2026-105']);
+
+  assert.equal(classifySfgLotForLamination({ sfgType: 'Slitting & Rewinding' }), 'slitting');
+  assert.equal(classifySfgLotForLamination({ rollType: 'FG' }), 'fg');
+});
+
+test('evaluateLaminationCloseRule enforces 90% threshold, Pass 2 requirement, and manager short-close roles', () => {
+  // 2-pass job missing Pass 2 output cannot close
+  const missingPass2 = evaluateLaminationCloseRule({
+    progress: { targetKg: 500, l1OutputKg: 480, l2OutputKg: 0, lastPassOutputKg: 0 },
+    laminationPasses: 2,
+    currentUser: { role: 'Admin' },
+    canEdit: true,
+    shortCloseReason: 'Reason provided',
+  });
+  assert.equal(missingPass2.requiresPass2First, true);
+  assert.equal(missingPass2.canClose, false);
+
+  // Operator >= 90% can close without reason
+  const opOver90 = evaluateLaminationCloseRule({
+    progress: { targetKg: 500, l1OutputKg: 455, l2OutputKg: 0, lastPassOutputKg: 455 },
+    laminationPasses: 1,
+    currentUser: { role: 'Lamination Operator' },
+    canEdit: true,
+  });
+  assert.equal(opOver90.isShortClose, false);
+  assert.equal(opOver90.canClose, true);
+  assert.equal(opOver90.blockedForOperator, false);
+
+  // Operator < 90% is blocked
+  const opUnder90 = evaluateLaminationCloseRule({
+    progress: { targetKg: 500, l1OutputKg: 440, l2OutputKg: 0, lastPassOutputKg: 440 },
+    laminationPasses: 1,
+    currentUser: { role: 'Lamination Operator' },
+    canEdit: true,
+  });
+  assert.equal(opUnder90.isShortClose, true);
+  assert.equal(opUnder90.blockedForOperator, true);
+  assert.equal(opUnder90.canClose, false);
+
+  // Store Manager read-only cannot close even >= 90%
+  const storeReadOnly = evaluateLaminationCloseRule({
+    progress: { targetKg: 500, l1OutputKg: 500, l2OutputKg: 0, lastPassOutputKg: 500 },
+    laminationPasses: 1,
+    currentUser: { role: 'Store Manager' },
+    canEdit: false,
+  });
+  assert.equal(storeReadOnly.canClose, false);
+
+  // Production / Plant / Admin < 90% requires written reason
+  for (const role of ['Production Manager', 'Plant Manager', 'Admin']) {
+    const noReason = evaluateLaminationCloseRule({
+      progress: { targetKg: 500, l1OutputKg: 400, l2OutputKg: 0, lastPassOutputKg: 400 },
+      laminationPasses: 1,
+      currentUser: { role },
+      canEdit: true,
+      shortCloseReason: '   ',
+    });
+    assert.equal(noReason.isShortClose, true);
+    assert.equal(noReason.blockedForOperator, false);
+    assert.equal(noReason.canClose, false);
+
+    const withReason = evaluateLaminationCloseRule({
+      progress: { targetKg: 500, l1OutputKg: 400, l2OutputKg: 0, lastPassOutputKg: 400 },
+      laminationPasses: 1,
+      currentUser: { role },
+      canEdit: true,
+      shortCloseReason: 'Client approved 400 kg short batch',
+    });
+    assert.equal(withReason.canClose, true);
+  }
+});
+
+test('Meters Run warning, auto display balance, and non-blocking adhesive validation follow owner rules', () => {
+  const warn = inputRollMetersWarning({
+    metersRun: 4500,
+    initialMeters: 6000,
+    consumedKg: 50,
+    initialKg: 100, // expected 3000m -> 50% gap
+  });
+  assert.equal(warn?.hasWarning, true);
+  assert.equal(warn?.expectedMeters, 3000);
+
+  const okMeters = inputRollMetersWarning({
+    metersRun: 3050,
+    initialMeters: 6000,
+    consumedKg: 50,
+    initialKg: 100,
+  });
+  assert.equal(okMeters, null);
+
+  assert.equal(displayBalanceMetersForInput({ lengthMetersBefore: 6000, metersRun: 2500 }), 3500);
+
+  // Extreme mix ratio (10:90) and 0 waste must NOT be blocked by draft validation
+  const validDraft = validateLaminationWorkspaceDraft({
+    pass: 1,
+    laminationPasses: 1,
+    inputRolls: [{ barcode: 'SFG-1', availableKg: 100, consumedKg: 90, lengthMetersBefore: 6000, metersRun: 5400 }],
+    substrateRoll: { barcode: 'RM-2', initialKg: 100, consumedKg: 80 },
+    adhesiveGsmEntered: 1.8,
+    ncoKg: 1,
+    ohKg: 9,
+    wasteMeters: 0,
+    outputRolls: [{ barcode: 'SFG-OUT-1', grossKg: 175, tareKg: 5, lengthMeters: 5400 }],
+  });
+  assert.equal(validDraft.ok, true);
+
+  // Reject Pass 2 on 1-pass job
+  const invalidPass2 = validateLaminationWorkspaceDraft({
+    pass: 2,
+    laminationPasses: 1,
+    inputRolls: [{ barcode: 'SFG-1', availableKg: 100, consumedKg: 90, metersRun: 5400 }],
+    substrateRoll: { barcode: 'RM-2', initialKg: 100, consumedKg: 80 },
+    adhesiveGsmEntered: 2,
+    ncoKg: 2,
+    ohKg: 1.4,
+    wasteMeters: 0,
+    outputRolls: [{ barcode: 'SFG-OUT-1', grossKg: 175, tareKg: 5, lengthMeters: 5400 }],
+  });
+  assert.equal(invalidPass2.ok, false);
+});
+
+test('Lamination UI preserves L-0 test hooks, disables L-2 commits, and never exposes restricted flags to operators', () => {
+  const queueSrc = fs.readFileSync(path.join(root, 'src/components/LaminationQueue.jsx'), 'utf8');
+  const workspaceSrc = fs.readFileSync(path.join(root, 'src/components/LaminationWorkspace.jsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(root, 'src/App.jsx'), 'utf8');
+
+  assert.match(queueSrc, /data-testid="lamination-queue-shell"/);
+  assert.match(queueSrc, /EN \/ हिं/);
+  assert.match(queueSrc, /data-testid="lamination-view-only-banner"/);
+  assert.doesNotMatch(queueSrc, /wastageAllowances|meters_variance|serverCheckFlags/i);
+  assert.doesNotMatch(workspaceSrc, /wastageAllowances|meters_variance|serverCheckFlags|ncoOhRatioTolerancePct|gsmVarianceTolerancePct/i);
+
+  assert.match(workspaceSrc, /data-testid="lamination-no-lamination-notice"/);
+  assert.match(workspaceSrc, /data-testid="lamination-pass-2-btn"/);
+  assert.match(workspaceSrc, /data-testid="lamination-post-disabled-l1"/);
+  assert.match(workspaceSrc, /data-testid="lamination-close-commit-disabled"/);
+  assert.match(appSrc, /orders=\{orders\}[\s\S]*sfgGoods=\{sfgGoods\}[\s\S]*jobMasters=\{jobMasters\}/);
+});

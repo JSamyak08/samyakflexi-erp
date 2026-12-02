@@ -7269,6 +7269,19 @@ export default function App() {
             focusOrderId={routeInfo.params?.orderId || ''}
             onSectionChange={(sec, ordId) => pushSlugState('lamination', { section: sec, ...(ordId ? { orderId: ordId } : {}) })}
             onOpenSfgStore={isTabAllowed('sfg_store') ? () => handleTabChange('sfg_store') : null}
+            orders={orders}
+            sfgGoods={sfgGoods}
+            jobMasters={jobMasters}
+            inventory={inventory}
+            inventoryRolls={inventoryRolls}
+            machines={machines}
+            productionRecords={productionRecords}
+            cylinders={cylinders}
+            inks={inks}
+            grns={grns}
+            vendors={vendors}
+            dispatchShipments={dispatchShipments}
+            deliveryChallans={deliveryChallans}
           />
         )}
 
