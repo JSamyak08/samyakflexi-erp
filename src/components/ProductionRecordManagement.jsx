@@ -106,6 +106,7 @@ import { factoryCalendarDate } from '../services/employeeAttendance';
 import { openRollConsumptionWarnings } from '../utils/rollLedger';
 import { buildYieldReconciliation, YIELD_BAND_SETTING_KEY } from '../utils/yieldReconciliation';
 import { canSeeServerCheckFlags, getServerChecksForRecord, isRecordFlagged } from '../utils/serverValidationRules';
+import { canSeeWastageAllowances } from '../utils/wastageAllowances';
 import { userHasAnyRole } from '../assignedRoles';
 
 function measureInputValue(value, fallback) {
@@ -646,12 +647,14 @@ export default function ProductionRecordManagement({
   onUpdateJobMaster,
   onUpdateCylinder,
   onAddRoll,
-  extraPrintPercent = DEFAULT_EXTRA_PRINT_PERCENT
+  extraPrintPercent = DEFAULT_EXTRA_PRINT_PERCENT,
+  wastageAllowances = null
 }) {
   const [searchTerm, setSearchTerm] = useState('');
   const isPlantManager = userHasAnyRole(currentUser, ['Plant Manager', 'Admin', 'Production Manager']);
   const isAdmin = userHasAnyRole(currentUser, 'Admin');
   const canViewFlags = canSeeServerCheckFlags(currentUser);
+  const canViewAllowances = canSeeWastageAllowances(currentUser);
   const showInkCost = canSeeInkCosting(currentUser);
 
   const [activeTab, setActiveTab] = useState('punched_jobs'); // 'punched_jobs', 'list', 'new_record', 'job_cards'
@@ -2747,7 +2750,7 @@ export default function ProductionRecordManagement({
                             </span>
                           )}
                           {canViewFlags && (() => {
-                            const checks = getServerChecksForRecord(rec);
+                            const checks = getServerChecksForRecord(rec, {}, { allowancesVisible: canViewAllowances });
                             const failedFlags = checks ? (checks.flags || []).filter(f => f.status === 'fail') : [];
                             if (failedFlags.length > 0) {
                               return (
@@ -2976,9 +2979,9 @@ export default function ProductionRecordManagement({
             </div>
           </div>
 
-          {/* Server Validation Flags Panel (Admin & Plant Manager Only) */}
+          {/* Server Validation Flags Panel (Admin, Plant Manager & Production Manager) */}
           {canViewFlags && (() => {
-            const checks = getServerChecksForRecord(selectedRecord);
+            const checks = getServerChecksForRecord(selectedRecord, {}, { allowancesVisible: canViewAllowances });
             if (!checks) return null;
             const allFlags = Array.isArray(checks.flags) ? checks.flags : [];
             const failedFlags = allFlags.filter(f => f.status === 'fail');
@@ -3001,7 +3004,7 @@ export default function ProductionRecordManagement({
                         : `✅ Server Checks Passed (${checks.passedCount || 0} Passed • ${checks.naCount || 0} N/A of ${checks.totalRules || 20} Rules)`}
                     </div>
                     <div style={{ fontSize: '0.76rem', color: isFlagged ? '#7f1d1d' : '#15803d', marginTop: '2px' }}>
-                      Visible to Admin &amp; Plant Manager only{checks.evaluatedAt ? ` • Evaluated ${formatPlantDateTime(checks.evaluatedAt)}` : ''}
+                      Visible to Admin, Plant Manager &amp; Production Manager{checks.evaluatedAt ? ` • Evaluated ${formatPlantDateTime(checks.evaluatedAt)}` : ''}
                     </div>
                   </div>
                   {allFlags.length > 0 && (
@@ -3369,7 +3372,10 @@ export default function ProductionRecordManagement({
               (selectedRecord.jobCode && String(j.jobCode || '').toUpperCase() === String(selectedRecord.jobCode).toUpperCase()) ||
               (selectedRecord.jobName && (j.jobName || '').toLowerCase().trim() === (selectedRecord.jobName || '').toLowerCase().trim())
             ) || {}} 
+            sfgGoods={sfgGoods}
             inventoryRolls={selectedRecordCombinedRolls}
+            wastageAllowances={wastageAllowances}
+            currentUser={currentUser}
           />
 
           <RollLineageSummary record={selectedRecord} inventoryRolls={selectedRecordCombinedRolls} />

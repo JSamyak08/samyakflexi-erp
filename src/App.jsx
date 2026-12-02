@@ -6716,6 +6716,7 @@ export default function App() {
             onUpdateCylinder={handleUpdateCylinder}
             onAddRoll={handleAddRoll}
             extraPrintPercent={extraPrintPercent}
+            wastageAllowances={wastageAllowances}
           />
         )}
 
