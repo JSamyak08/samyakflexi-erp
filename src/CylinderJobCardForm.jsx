@@ -14,7 +14,8 @@ import ArtworkModal from './components/ArtworkModal';
 import StorageImage from './components/StorageImage';
 import SearchableSelect from './components/SearchableSelect';
 import { applySavedJobCardSpec, buildCylinderJobCardDraft, findMatchingJobMaster, parseStructureToLayers } from './utils/cylinderJobCardDraft';
-import { planCylinderJobCardRecords } from './utils/cylinderJobCardSave';
+import { planCylinderJobCardRecords, recordByExactId } from './utils/cylinderJobCardSave';
+import { extractStationColorNames } from './utils/inkStationCalculations';
 import { DEFAULT_CYLINDER_RATE_PER_SQ_CM, storedEngravingRate } from './utils/cylinderCost';
 import { canSeeInkCosting } from './utils/inkCostVisibility';
 import { rawRoleNames, userHasAnyRole } from './assignedRoles';
@@ -603,7 +604,7 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
       });
       const existingJM = plan.existingJobMaster;
       const existingCylinder = plan.existingCylinder;
-      const colorNames = stationWiseInks.map(s => s.shadeName).filter(Boolean);
+      const colorNames = extractStationColorNames(stationWiseInks);
       const effectiveColorsCount = stationWiseInks.length > 0 ? stationWiseInks.length : colorsCountNum;
 
       const targetJobMaster = {
@@ -708,7 +709,7 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
       await saveJobCardSpec(supabase, `jobcard_${targetJobMaster.skuCode || targetJobMaster.id}`, specPayload);
 
       if (onSave) {
-        onSave({ ...customData, jobStructure: derivedStruct, layers, artworkUrl: fileUrl, printWidth: `${printWidthNum} mm`, faceLength: `${faceLengthNum} mm` }, targetJobMaster, targetCylinder);
+        onSave({ ...customData, jobStructure: derivedStruct, layers, artworkUrl: fileUrl, stationWiseInks, cylinderColors: colorNames, colorsCount: effectiveColorsCount, numberOfCylinders: `${effectiveColorsCount}`, printWidth: `${printWidthNum} mm`, faceLength: `${faceLengthNum} mm` }, targetJobMaster, targetCylinder);
       }
 
       setSaveNotification(customNotification || (existingJM ? '✅ Job Master & Rotogravure Cylinder Specs Synced to Database!' : '✅ New Job Master & Cylinder Record Created in Database!'));
@@ -1018,9 +1019,59 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
             solventPricePerKg={getMaterialCostSettings()?.solventPricePerKg || 150}
             fallbackInkRate={getMaterialCostSettings()?.liquidInkPrice || 1500}
             showInkCost={canSeeInkCosting(currentUser)}
-            onSave={(updatedStations) => {
+            readOnly={!canEdit}
+            onSave={async (updatedStations) => {
               setStationWiseInks(updatedStations);
               setFormData(prev => ({ ...prev, numberOfCylinders: `${updatedStations.length}` }));
+              if (!canEdit) return;
+              const colorNames = extractStationColorNames(updatedStations);
+              const existingJM = recordByExactId(jobMasters, formData.jobMasterId);
+              const existingCylinder = [initialData?.cylinderId, initialData?.id]
+                .map((id) => recordByExactId(cylinders, id))
+                .find(Boolean) || null;
+              if (!existingJM && !existingCylinder) return;
+
+              const updatedJM = existingJM ? {
+                ...existingJM,
+                stationWiseInks: updatedStations,
+                cylinderColors: colorNames,
+                colorsCount: updatedStations.length
+              } : null;
+              const updatedCyl = existingCylinder ? {
+                ...existingCylinder,
+                stationWiseInks: updatedStations,
+                cylinderColors: colorNames,
+                colorsCount: updatedStations.length
+              } : null;
+
+              if (updatedJM) await saveJobMasterToSupabase(updatedJM);
+              if (updatedCyl) await saveCylinderToSupabase(updatedCyl);
+              const specId = `jobcard_${(updatedCyl && updatedCyl.sku) || (updatedJM && updatedJM.skuCode) || formData.skuCode || formData.jobMasterId || existingJM?.id || existingCylinder?.id}`;
+              if (specId && specId !== 'jobcard_') {
+                const derivedStruct = (layers && layers.length > 0)
+                  ? layers.map(l => `${l.filmType} ${l.micron}µ`).join(' / ')
+                  : (formData.jobStructure || '—');
+                await saveJobCardSpec(supabase, specId, {
+                  ...formData,
+                  skuCode: (updatedCyl && updatedCyl.sku) || (updatedJM && updatedJM.skuCode) || formData.skuCode,
+                  jobStructure: derivedStruct,
+                  layers,
+                  numberOfCylinders: `${updatedStations.length}`,
+                  stationWiseInks: updatedStations,
+                  cylinderColors: colorNames,
+                  ...(updatedJM ? { targetJobMaster: updatedJM } : {}),
+                  ...(updatedCyl ? { targetCylinder: updatedCyl } : {})
+                });
+              }
+              if (onSave) {
+                await Promise.resolve(onSave({
+                  ...formData,
+                  numberOfCylinders: `${updatedStations.length}`,
+                  stationWiseInks: updatedStations,
+                  cylinderColors: colorNames,
+                  colorsCount: updatedStations.length
+                }, updatedJM, updatedCyl));
+              }
             }}
           />
         </div>

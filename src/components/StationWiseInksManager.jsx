@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Droplet, 
   Plus, 
@@ -12,13 +12,19 @@ import {
   Tag, 
   Info, 
   DollarSign,
-  Layers
+  Layers,
+  GripVertical,
+  ChevronUp,
+  ChevronDown
 } from 'lucide-react';
+import SearchableSelect from './SearchableSelect';
 import { 
   autoGenerateColorTag, 
   calculateSolidEquivalentRate, 
   calculateStationInksMetrics,
-  isStationActive
+  isStationActive,
+  reorderStationInks,
+  resolveStationInkId
 } from '../utils/inkStationCalculations';
 
 export default function StationWiseInksManager({
@@ -89,7 +95,12 @@ export default function StationWiseInksManager({
   const [stations, setStations] = useState(initialStations);
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [saveNotice, setSaveNotice] = useState('');
+  const [saveError, setSaveError] = useState('');
   const [resetNotice, setResetNotice] = useState(null);
+  const [dragIndex, setDragIndex] = useState(null);
+  const [dragOverIndex, setDragOverIndex] = useState(null);
+  const saveSeqRef = useRef(0);
 
   useEffect(() => {
     if (Array.isArray(stationWiseInks) && stationWiseInks.length > 0) {
@@ -136,6 +147,9 @@ export default function StationWiseInksManager({
   };
 
   const handleSelectInk = (index, inkId) => {
+    if (String(inkId || '').startsWith('__legacy__:')) {
+      return;
+    }
     if (!inkId || inkId === '') {
       handleResetStation(index);
       return;
@@ -156,6 +170,7 @@ export default function StationWiseInksManager({
 
     newStations[index] = {
       ...newStations[index],
+      inkId: String(selectedInk.id),
       stationNo,
       stationNumber: stationNo,
       shade: selectedInk.shade,
@@ -210,20 +225,71 @@ export default function StationWiseInksManager({
     if (onChange) onChange(updated, calculateStationInksMetrics(updated, solventPricePerKg, effectiveFallbackRate));
   };
 
-  const handleSave = async () => {
+  const persistStationsSave = async (targetStations, targetMetrics, successText, { isAutoSave = false } = {}) => {
     if (!onSave) return;
+    const seq = ++saveSeqRef.current;
     setIsSaving(true);
+    setSaveError('');
     try {
-      await onSave(stations, metrics);
-      setSaveSuccess(true);
-      setTimeout(() => setSaveSuccess(false), 3500);
+      await Promise.resolve(onSave(targetStations, targetMetrics));
+      if (saveSeqRef.current === seq) {
+        setSaveSuccess(true);
+        setSaveNotice(successText || 'Station-wise Inks successfully saved & synced across Job Master and Cylinders!');
+        setTimeout(() => {
+          if (saveSeqRef.current === seq) setSaveSuccess(false);
+        }, 3500);
+      }
     } catch (e) {
       console.error("Save station inks failed", e);
-      alert("Failed to save station inks: " + e.message);
+      if (saveSeqRef.current === seq) {
+        setSaveError(e?.message || 'Failed to save station inks');
+        if (!isAutoSave) {
+          alert("Failed to save station inks: " + e.message);
+        }
+      }
     } finally {
-      setIsSaving(false);
+      if (saveSeqRef.current === seq) {
+        setIsSaving(false);
+      }
     }
   };
+
+  const handleSave = async () => {
+    await persistStationsSave(
+      stations,
+      metrics,
+      'Station-wise Inks successfully saved & synced across Job Master and Cylinders!'
+    );
+  };
+
+  const handleReorderStations = (fromIndex, toIndex) => {
+    if (readOnly || fromIndex === null || toIndex === null || fromIndex === toIndex) return;
+    if (fromIndex < 0 || toIndex < 0 || fromIndex >= stations.length || toIndex >= stations.length) return;
+    const reordered = reorderStationInks(stations, fromIndex, toIndex);
+    const updatedMetrics = calculateStationInksMetrics(reordered, solventPricePerKg, effectiveFallbackRate);
+    setStations(reordered);
+    setDragIndex(null);
+    setDragOverIndex(null);
+    if (onChange) onChange(reordered, updatedMetrics);
+    if (onSave) {
+      void persistStationsSave(
+        reordered,
+        updatedMetrics,
+        `Moved Station ${fromIndex + 1} to Station ${toIndex + 1} • Auto-saved & synced to Job Master and Cylinder Job Card!`,
+        { isAutoSave: true }
+      );
+    }
+  };
+
+  const inkMasterOptions = useMemo(() => {
+    const base = [{ value: '', label: '-- Select from Ink Master --' }];
+    const items = (inks || []).map((ink) => ({
+      value: String(ink.id),
+      label: ink.shade || ink.productCode || 'Unnamed Ink',
+      subtitle: `${ink.productCode || 'No Code'} • ${ink.solidContentPct}% Solid${showInkCost ? ` @ ₹${ink.pricePerKg}/kg` : ''} • ${ink.manufacturer || 'DIC'}`
+    }));
+    return [...base, ...items];
+  }, [inks, showInkCost]);
 
   return (
     <div style={{ background: '#ffffff', borderRadius: '12px', border: '1.5px solid #cbd5e1', padding: '18px', marginTop: '16px', boxShadow: '0 2px 10px rgba(0,0,0,0.03)' }}>
@@ -241,6 +307,7 @@ export default function StationWiseInksManager({
               {showInkCost
                 ? 'Fetched from Ink Master • Calculates Solid Equivalent Rates + Solvent Addition'
                 : 'Fetched from Ink Master • Shade, solids, and quantity only'}
+              {!readOnly && ' • Drag stations via ⋮⋮ handle (or ↑↓) to interchange inks (auto-saves)'}
             </div>
           </div>
         </div>
@@ -287,15 +354,21 @@ export default function StationWiseInksManager({
               disabled={isSaving}
               style={{ fontSize: '0.75rem', padding: '4px 12px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
             >
-              {isSaving ? <RefreshCw size={14} className="spin" /> : <Save size={14} />} Save Inks to Job Profile
+              {isSaving ? <RefreshCw size={14} className="spin" /> : <Save size={14} />} {isSaving ? 'Saving...' : 'Save Inks to Job Profile'}
             </button>
           )}
         </div>
       </div>
 
       {saveSuccess && (
-        <div style={{ background: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0', padding: '8px 12px', borderRadius: '6px', fontSize: '0.78rem', marginBottom: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-          <CheckCircle2 size={16} /> Station-wise Inks successfully saved & synced across Job Master and Cylinders!
+        <div role="status" style={{ background: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0', padding: '8px 12px', borderRadius: '6px', fontSize: '0.78rem', marginBottom: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <CheckCircle2 size={16} /> {saveNotice || 'Station-wise Inks successfully saved & synced across Job Master and Cylinders!'}
+        </div>
+      )}
+
+      {saveError && (
+        <div role="alert" style={{ background: '#fef2f2', color: '#991b1b', border: '1px solid #fca5a5', padding: '8px 12px', borderRadius: '6px', fontSize: '0.78rem', marginBottom: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <Info size={16} /> {saveError}
         </div>
       )}
 
@@ -366,18 +439,18 @@ export default function StationWiseInksManager({
 
       {/* Stations Table */}
       <div style={{ overflowX: 'auto' }}>
-        <table className="data-table" style={{ fontSize: '0.78rem', width: '100%', minWidth: '820px', margin: 0 }}>
+        <table className="data-table" style={{ fontSize: '0.78rem', width: '100%', minWidth: showInkCost ? '1110px' : '890px', margin: 0 }}>
           <thead>
             <tr style={{ background: '#f8fafc' }}>
-              <th style={{ width: '65px', textAlign: 'center' }}>Station</th>
-              <th style={{ width: '85px' }}>Color Tag</th>
-              <th>Ink Shade / Master Picker</th>
-              <th>Item Code</th>
-              <th>Company</th>
-              <th style={{ width: '85px' }}>Solids %</th>
-              {showInkCost && <th style={{ width: '105px' }}>Liquid Price</th>}
-              {showInkCost && <th style={{ width: '120px' }}>100% Solid Equiv</th>}
-              {!readOnly && <th style={{ width: '85px', textAlign: 'center' }}>Actions</th>}
+              <th style={{ width: readOnly ? '65px' : '96px', minWidth: readOnly ? '65px' : '96px', textAlign: 'center' }}>Station</th>
+              <th style={{ width: '92px', minWidth: '92px' }}>Color Tag</th>
+              <th style={{ minWidth: '250px' }}>Ink Shade / Master Picker</th>
+              <th style={{ width: '140px', minWidth: '140px' }}>Item Code</th>
+              <th style={{ width: '140px', minWidth: '140px' }}>Company</th>
+              <th style={{ width: '82px', minWidth: '82px' }}>Solids %</th>
+              {showInkCost && <th style={{ width: '105px', minWidth: '105px' }}>Liquid Price</th>}
+              {showInkCost && <th style={{ width: '120px', minWidth: '120px' }}>100% Solid Equiv</th>}
+              {!readOnly && <th style={{ width: '105px', minWidth: '105px', textAlign: 'center' }}>Actions</th>}
             </tr>
           </thead>
           <tbody>
@@ -385,23 +458,136 @@ export default function StationWiseInksManager({
               const tag = st.colorTag || autoGenerateColorTag(st.shade || `Station ${idx + 1}`);
               const isActive = isStationActive(st);
               const stationNo = st.stationNo || idx + 1;
+              const matchedInkId = resolveStationInkId(st, inks);
+              const hasLegacyCustomShade = !matchedInkId && Boolean(st.shade && isActive);
+              const customVal = hasLegacyCustomShade ? `__legacy__:${idx}` : '';
+              const pickerOptions = hasLegacyCustomShade
+                ? [
+                    inkMasterOptions[0],
+                    {
+                      value: customVal,
+                      label: st.shade,
+                      subtitle: st.itemCode ? `Code: ${st.itemCode} • Current Station Shade` : 'Current Station Shade'
+                    },
+                    ...inkMasterOptions.slice(1)
+                  ]
+                : inkMasterOptions;
+              const isDraggingRow = dragIndex === idx;
+              const isDropTarget = dragOverIndex === idx && dragIndex !== null && dragIndex !== idx;
+              const dropIndicator = isDropTarget
+                ? (dragOverIndex > dragIndex ? 'inset 0 -3px 0 #2563eb' : 'inset 0 3px 0 #2563eb')
+                : 'none';
 
               return (
-                <tr key={idx} style={{ background: isActive ? 'transparent' : '#fcfdfe' }}>
-                  <td style={{ fontWeight: '800', textAlign: 'center' }}>
-                    <span style={{ 
-                      display: 'inline-flex', 
-                      alignItems: 'center', 
-                      justifyContent: 'center', 
-                      width: '22px', 
-                      height: '22px', 
-                      borderRadius: '50%', 
-                      background: isActive ? '#0284c7' : '#94a3b8', 
-                      color: '#ffffff', 
-                      fontSize: '0.72rem' 
-                    }}>
-                      {stationNo}
-                    </span>
+                <tr
+                  key={`${stationNo}-${idx}`}
+                  draggable={!readOnly}
+                  onDragStart={(e) => {
+                    if (readOnly) return;
+                    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target?.tagName)) {
+                      e.preventDefault();
+                      return;
+                    }
+                    setDragIndex(idx);
+                    setDragOverIndex(idx);
+                    if (e.dataTransfer) {
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', String(idx));
+                    }
+                  }}
+                  onDragOver={(e) => {
+                    if (readOnly || dragIndex === null) return;
+                    e.preventDefault();
+                    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+                    if (dragOverIndex !== idx) setDragOverIndex(idx);
+                  }}
+                  onDrop={(e) => {
+                    if (readOnly) return;
+                    e.preventDefault();
+                    const rawFrom = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
+                    const parsedFrom = dragIndex !== null ? dragIndex : Number.parseInt(rawFrom, 10);
+                    if (Number.isInteger(parsedFrom) && parsedFrom !== idx) {
+                      handleReorderStations(parsedFrom, idx);
+                    } else {
+                      setDragIndex(null);
+                      setDragOverIndex(null);
+                    }
+                  }}
+                  onDragEnd={() => {
+                    setDragIndex(null);
+                    setDragOverIndex(null);
+                  }}
+                  style={{
+                    background: isDropTarget ? '#f0f9ff' : (isActive ? 'transparent' : '#fcfdfe'),
+                    opacity: isDraggingRow ? 0.55 : 1,
+                    boxShadow: dropIndicator,
+                    transition: 'background-color 0.12s ease, opacity 0.12s ease'
+                  }}
+                >
+                  <td style={{ fontWeight: '800', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                      {!readOnly && (
+                        <span
+                          title={`Drag Station ${stationNo} to interchange position`}
+                          style={{ color: '#64748b', cursor: 'grab', display: 'inline-flex', alignItems: 'center' }}
+                        >
+                          <GripVertical size={14} />
+                        </span>
+                      )}
+                      <span style={{ 
+                        display: 'inline-flex', 
+                        alignItems: 'center', 
+                        justifyContent: 'center', 
+                        width: '22px', 
+                        height: '22px', 
+                        borderRadius: '50%', 
+                        background: isActive ? '#0284c7' : '#94a3b8', 
+                        color: '#ffffff', 
+                        fontSize: '0.72rem' 
+                      }}>
+                        {stationNo}
+                      </span>
+                      {!readOnly && stations.length > 1 && (
+                        <div style={{ display: 'inline-flex', flexDirection: 'column', lineHeight: 1 }}>
+                          <button
+                            type="button"
+                            onClick={() => handleReorderStations(idx, idx - 1)}
+                            disabled={idx === 0}
+                            title={`Move Station ${stationNo} up`}
+                            style={{
+                              border: 'none',
+                              background: 'transparent',
+                              padding: 0,
+                              height: '11px',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              cursor: idx === 0 ? 'default' : 'pointer',
+                              color: idx === 0 ? '#cbd5e1' : '#475569'
+                            }}
+                          >
+                            <ChevronUp size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleReorderStations(idx, idx + 1)}
+                            disabled={idx === stations.length - 1}
+                            title={`Move Station ${stationNo} down`}
+                            style={{
+                              border: 'none',
+                              background: 'transparent',
+                              padding: 0,
+                              height: '11px',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              cursor: idx === stations.length - 1 ? 'default' : 'pointer',
+                              color: idx === stations.length - 1 ? '#cbd5e1' : '#475569'
+                            }}
+                          >
+                            <ChevronDown size={11} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </td>
 
                   {/* Visual Color Tag Swatch */}
@@ -425,34 +611,39 @@ export default function StationWiseInksManager({
                     </span>
                   </td>
 
-                  {/* Ink Shade Selector */}
-                  <td>
+                  {/* Searchable Ink Shade Selector */}
+                  <td style={{ minWidth: '250px' }} title={st.shade || ''}>
                     {readOnly ? (
                       <span style={{ fontWeight: '700' }}>{st.shade || '—'}</span>
                     ) : (
-                      <select
-                        className="form-control"
-                        style={{ fontSize: '0.76rem', padding: '4px 6px', height: '28px', fontWeight: isActive ? '700' : '500' }}
-                        value={st.shade ? ((inks || []).find(i => i.shade === st.shade || i.productCode === st.itemCode)?.id || '') : ''}
-                        onChange={e => handleSelectInk(idx, e.target.value)}
-                      >
-                        <option value="">-- Select from Ink Master --</option>
-                        {(inks || []).map(ink => (
-                          <option key={ink.id} value={ink.id}>
-                            {ink.shade} ({ink.productCode}) • {ink.solidContentPct}% Solid{showInkCost ? ` @ ₹${ink.pricePerKg}/kg` : ''} [{ink.manufacturer || 'DIC'}]
-                          </option>
-                        ))}
-                      </select>
+                      <SearchableSelect
+                        portal={true}
+                        dropdownWidth={440}
+                        placeholder="-- Select from Ink Master --"
+                        searchPlaceholder="Search ink shade, item code, or company..."
+                        options={pickerOptions}
+                        value={matchedInkId || customVal}
+                        onChange={(e) => handleSelectInk(idx, e.target.value)}
+                        triggerStyle={{
+                          fontSize: '0.8rem',
+                          padding: '5px 28px 5px 10px',
+                          minHeight: '32px',
+                          height: 'auto',
+                          fontWeight: isActive ? '700' : '500',
+                          width: '100%'
+                        }}
+                      />
                     )}
                   </td>
 
                   {/* Item Code */}
-                  <td>
+                  <td style={{ minWidth: '140px' }}>
                     <input
                       type="text"
                       className="form-control"
-                      style={{ fontSize: '0.75rem', padding: '3px 6px', height: '26px' }}
+                      style={{ fontSize: '0.78rem', padding: '4px 8px', height: '30px', minWidth: '125px', fontFamily: 'monospace', width: '100%' }}
                       value={st.itemCode || ''}
+                      title={st.itemCode || ''}
                       onChange={e => handleUpdateField(idx, 'itemCode', e.target.value)}
                       placeholder="e.g. FW-55B"
                       disabled={readOnly}
@@ -460,12 +651,13 @@ export default function StationWiseInksManager({
                   </td>
 
                   {/* Company */}
-                  <td>
+                  <td style={{ minWidth: '140px' }}>
                     <input
                       type="text"
                       className="form-control"
-                      style={{ fontSize: '0.75rem', padding: '3px 6px', height: '26px' }}
+                      style={{ fontSize: '0.78rem', padding: '4px 8px', height: '30px', minWidth: '125px', width: '100%' }}
                       value={st.company || ''}
+                      title={st.company || ''}
                       onChange={e => handleUpdateField(idx, 'company', e.target.value)}
                       placeholder="e.g. Flint / Siegwerk"
                       disabled={readOnly}

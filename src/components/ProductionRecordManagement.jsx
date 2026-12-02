@@ -61,7 +61,7 @@ import MeasureRangeHint from './MeasureRangeHint';
 import RollLineageSummary from './RollLineageSummary';
 import RollToRollVisualFlow from './RollToRollVisualFlow';
 import StationWiseInksManager from './StationWiseInksManager';
-import { calculateStationInksMetrics } from '../utils/inkStationCalculations';
+import { calculateStationInksMetrics, extractStationColorNames } from '../utils/inkStationCalculations';
 import { canSeeInkCosting, isInkCostItem } from '../utils/inkCostVisibility';
 import { derivedBalanceMeters, enteredMetersRun } from '../utils/printRunMeters';
 import {
@@ -2329,6 +2329,7 @@ export default function ProductionRecordManagement({
                 initialData={activeJobCardData} 
                 jobMasters={jobMasters}
                 cylinders={cylinders}
+                inks={inks}
                 currentUser={currentUser}
                 onClose={() => setActiveJobCardData(null)}
                 onSave={(updatedData, targetJobMaster, targetCylinder) => {
@@ -3554,9 +3555,7 @@ export default function ProductionRecordManagement({
                   solventPricePerKg={getMaterialCostSettings()?.solventPricePerKg || 150}
                   fallbackInkRate={getMaterialCostSettings()?.liquidInkPrice || 1500}
                   onSave={async (updatedStations) => {
-                    const colorNames = updatedStations
-                      .map(s => String(s.shade || s.shadeName || '').trim())
-                      .filter(name => Boolean(name) && !name.startsWith('--') && !/^station\s*\d+$/i.test(name) && !/^color\s*\d+$/i.test(name));
+                    const colorNames = extractStationColorNames(updatedStations);
                     const updatedRec = {
                       ...selectedRecord,
                       stationWiseInks: updatedStations,
