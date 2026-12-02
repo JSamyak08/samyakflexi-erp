@@ -4330,11 +4330,12 @@ export default function App() {
     logAudit('DELETE', 'Cylinders', `Deleted rotogravure cylinder ${cylId}`, cylId);
   };
 
-  const handleAddRoll = async (newRoll) => {
+  const handleAddRoll = async (newRoll, options = {}) => {
     requireDatabaseConnection('add inventory roll');
     const rollId = newRoll.barcodeId || newRoll.id;
     const cleanRoll = { ...newRoll, id: rollId, barcodeId: rollId };
-    await saveInventoryRollToSupabase(cleanRoll);
+    const insertOnly = options?.insertOnly !== false;
+    await saveInventoryRollToSupabase(cleanRoll, { insertOnly });
     setInventoryRolls(prev => [cleanRoll, ...prev.filter(r => (r.barcodeId || r.id) !== rollId)]);
     logAudit('CREATE', 'Inventory Rolls', `Generated child roll barcode ${rollId} (${newRoll.netWeightKg} kg)`, rollId);
   };

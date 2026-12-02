@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Layers, X, CheckCircle2 } from 'lucide-react';
 import { supabase } from '../services/supabaseClient';
+import { fetchWithTruncationCheck } from '../utils/supabasePagination';
 import ModalOverlay from './ModalOverlay';
 import {
   STRUCTURE_CHANGE_NOTICE_TYPE,
@@ -15,20 +16,29 @@ import {
 export default function StructureChangeNotices({ currentUser }) {
   const [notices, setNotices] = useState([]);
   const [open, setOpen] = useState(false);
+  const [truncationWarning, setTruncationWarning] = useState('');
   const allowed = canSeeStructureChangeNotice(currentUser);
 
   const load = useCallback(async () => {
     if (!allowed) return;
-    const { data, error } = await supabase
-      .from('erp_notifications')
-      .select('id, payload, created_at')
-      .order('created_at', { ascending: false })
-      .limit(40);
-    if (error) return;
-    const rows = (data || [])
-      .map((row) => ({ id: row.id, createdAt: row.created_at, ...(row.payload || {}) }))
-      .filter((row) => row.type === STRUCTURE_CHANGE_NOTICE_TYPE);
-    setNotices(rows);
+    try {
+      const { rows, warning } = await fetchWithTruncationCheck(
+        (max) => supabase
+          .from('erp_notifications')
+          .select('id, payload, created_at')
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: true })
+          .limit(max),
+        { limit: 40, label: 'notifications' }
+      );
+      setTruncationWarning(warning);
+      const filtered = rows
+        .map((row) => ({ id: row.id, createdAt: row.created_at, ...(row.payload || {}) }))
+        .filter((row) => row.type === STRUCTURE_CHANGE_NOTICE_TYPE);
+      setNotices(filtered);
+    } catch {
+      // silent catch on background poll
+    }
   }, [allowed]);
 
   useEffect(() => {
@@ -107,6 +117,11 @@ export default function StructureChangeNotices({ currentUser }) {
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', minHeight: '120px' }}>
+              {truncationWarning && (
+                <div role="status" style={{ background: '#fffbeb', color: '#92400e', border: '1px solid #fcd34d', borderRadius: '8px', padding: '8px 10px', fontSize: '0.78rem', fontWeight: 700 }}>
+                  {truncationWarning}
+                </div>
+              )}
               {notices.length === 0 ? (
                 <div style={{ textAlign: 'center', padding: '36px 16px', color: '#94a3b8', fontSize: '0.85rem' }}>
                   <CheckCircle2 size={32} style={{ color: '#10b981', margin: '0 auto 8px auto', display: 'block' }} />

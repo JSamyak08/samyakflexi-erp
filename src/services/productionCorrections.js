@@ -1,5 +1,6 @@
 import { supabase, isSupabaseConfigured } from './supabaseClient';
 import { ensureValidSession } from './supabaseDataService';
+import { paginateQuery } from '../utils/supabasePagination';
 
 function rpcError(error, fallback) {
   const err = new Error(error?.message || fallback);
@@ -42,12 +43,16 @@ export async function applyProductionRecordCorrection(recordId, patch, reason) {
 export async function fetchProductionRecordCorrections(recordId) {
   if (!isSupabaseConfigured() || !recordId) return [];
   try {
-    const { data, error } = await supabase
-      .from('production_record_corrections')
-      .select('*')
-      .eq('production_record_id', String(recordId))
-      .order('corrected_at', { ascending: false });
-    if (error || !Array.isArray(data)) return [];
+    const data = await paginateQuery(
+      () => supabase
+        .from('production_record_corrections')
+        .select('*')
+        .eq('production_record_id', String(recordId))
+        .order('corrected_at', { ascending: false })
+        .order('id', { ascending: true }),
+      { label: 'production_record_corrections' }
+    );
+    if (!Array.isArray(data)) return [];
     return data.map((row) => ({
       id: row.id,
       productionRecordId: row.production_record_id,

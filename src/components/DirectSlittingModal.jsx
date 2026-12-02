@@ -13,6 +13,7 @@ import {
 } from '../utils/directSlitting';
 import { postDirectSlitting, reverseDirectSlitting } from '../services/directSlitting';
 import { supabase } from '../services/supabaseClient';
+import { chunkValues, fetchWithTruncationCheck, paginateQuery } from '../utils/supabasePagination';
 
 function num(value) {
   const number = Number(value);
@@ -74,9 +75,15 @@ function recordedRateFor(result, code) {
 async function loadStickers(result) {
   const codes = childCodes(result);
   if (!codes.length || !supabase) return [];
-  const { data, error } = await supabase.from('inventory_rolls').select('*').in('barcode_id', codes);
-  if (error) throw error;
-  const byCode = new Map((data || []).map((row) => [row.barcode_id, row]));
+  const rows = [];
+  for (const batch of chunkValues(codes, 150)) {
+    const batchRows = await paginateQuery(
+      () => supabase.from('inventory_rolls').select('*').in('barcode_id', batch).order('barcode_id', { ascending: true }),
+      { label: 'inventory_rolls stickers' }
+    );
+    rows.push(...batchRows);
+  }
+  const byCode = new Map(rows.map((row) => [row.barcode_id, row]));
   return codes
     .map((code) => {
       const row = byCode.get(code);
@@ -119,6 +126,7 @@ export default function DirectSlittingModal({
   const [view, setView] = useState('entry');
   const [conversions, setConversions] = useState([]);
   const [listError, setListError] = useState('');
+  const [listWarning, setListWarning] = useState('');
   const [reverseId, setReverseId] = useState('');
   const [reverseReason, setReverseReason] = useState('');
 
@@ -148,14 +156,19 @@ export default function DirectSlittingModal({
   useEffect(() => {
     if (view !== 'list') return undefined;
     let cancel = false;
-    supabase.from('roll_conversions').select('*').order('converted_at', { ascending: false }).limit(40)
-      .then(({ data, error }) => {
+    fetchWithTruncationCheck(
+      (max) => supabase.from('roll_conversions').select('*').order('converted_at', { ascending: false }).order('id', { ascending: true }).limit(max),
+      { limit: 40, label: 'direct slitting conversions' }
+    )
+      .then(({ rows, warning }) => {
         if (cancel) return;
-        if (error) setListError(error.message || 'The conversion list could not be loaded.');
-        else {
-          setListError('');
-          setConversions(data || []);
-        }
+        setListError('');
+        setListWarning(warning);
+        setConversions(rows);
+      })
+      .catch((error) => {
+        if (cancel) return;
+        setListError(error?.message || 'The conversion list could not be loaded.');
       });
     return () => { cancel = true; };
   }, [view, posting]);
@@ -284,9 +297,12 @@ export default function DirectSlittingModal({
       setReverseId('');
       setReverseReason('');
       setView('list');
-      const { data, error } = await supabase.from('roll_conversions').select('*').order('converted_at', { ascending: false }).limit(40);
-      if (error) setListError(error.message);
-      else setConversions(data || []);
+      const { rows, warning } = await fetchWithTruncationCheck(
+        (max) => supabase.from('roll_conversions').select('*').order('converted_at', { ascending: false }).order('id', { ascending: true }).limit(max),
+        { limit: 40, label: 'direct slitting conversions' }
+      );
+      setListWarning(warning);
+      setConversions(rows);
     } catch (error) {
       setListError(error?.message || 'The conversion was not reversed.');
     } finally {
@@ -323,6 +339,7 @@ export default function DirectSlittingModal({
           {view === 'list' ? (
             <div className="direct-slit-body">
               {listError && <p className="direct-slit-error" role="alert">{listError}</p>}
+              {listWarning && <p className="direct-slit-warn" role="status">{listWarning}</p>}
               {conversions.length === 0 && !listError && <p>No direct slits have been posted.</p>}
               <ul className="direct-slit-list">
                 {conversions.map((row) => (

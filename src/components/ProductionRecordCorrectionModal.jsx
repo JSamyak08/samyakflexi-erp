@@ -1,5 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Lock as LockIcon, AlertTriangle, ArrowRight, CheckCircle2, Eye, X } from 'lucide-react';
+import { resolveMissingInventoryRolls } from '../services/supabaseDataService';
+import { hydrateMissingRollsForRecord, mergeInventoryRollsByBarcode } from '../utils/inventoryRollStatuses';
 import {
   CORRECTION_FIELD_GROUPS,
   buildInitialCorrectionDraft,
@@ -14,6 +16,7 @@ import {
 
 export default function ProductionRecordCorrectionModal({
   record,
+  inventoryRolls = [],
   onClose,
   onApplied
 }) {
@@ -24,6 +27,30 @@ export default function ProductionRecordCorrectionModal({
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState('');
   const [preview, setPreview] = useState(null);
+  const [resolvedRolls, setResolvedRolls] = useState([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    hydrateMissingRollsForRecord({
+      record,
+      inventoryRolls,
+      resolveMissingFn: resolveMissingInventoryRolls
+    })
+      .then(({ mergedRolls }) => {
+        if (!cancelled) setResolvedRolls(mergedRolls);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [record?.id]);
+
+  const rollLookup = useMemo(() => {
+    const map = new Map();
+    for (const r of mergeInventoryRollsByBarcode(inventoryRolls, resolvedRolls)) {
+      const code = String(r?.barcodeId || r?.barcode || r?.id || '').trim().toLowerCase();
+      if (code) map.set(code, r);
+    }
+    return map;
+  }, [inventoryRolls, resolvedRolls]);
 
   const { patch, changeCount } = useMemo(
     () => buildCorrectionPatch(record, draft),
@@ -203,10 +230,17 @@ export default function ProductionRecordCorrectionModal({
                     Input Film Rolls (Updates Ledger, Item Stock &amp; Balance Rolls)
                   </div>
                   <div style={{ display: 'grid', gap: '8px' }}>
-                    {draft.inputRolls.map((roll) => (
+                    {draft.inputRolls.map((roll) => {
+                      const invMatch = rollLookup.get(String(roll.barcodeId || '').trim().toLowerCase());
+                      return (
                       <div key={roll.barcodeId} style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr 1fr', gap: '10px', alignItems: 'center', background: '#ffffff', padding: '8px 10px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
                         <div style={{ fontSize: '0.78rem' }}>
                           <code style={{ fontWeight: 800, color: '#0f172a' }}>{roll.barcodeId}</code>
+                          {invMatch?.status && (
+                            <span style={{ marginLeft: '6px', fontSize: '0.68rem', padding: '1px 6px', borderRadius: '999px', background: '#f1f5f9', color: '#475569', fontWeight: 700 }}>
+                              {invMatch.status}
+                            </span>
+                          )}
                           <div style={{ color: '#64748b', fontSize: '0.72rem' }}>
                             Init: {roll.initialWeightKg} kg{roll.lengthMetersBefore ? ` • ${roll.lengthMetersBefore} m` : ''}
                           </div>
@@ -238,7 +272,8 @@ export default function ProductionRecordCorrectionModal({
                           />
                         </label>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}

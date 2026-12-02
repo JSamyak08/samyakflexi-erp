@@ -507,8 +507,10 @@ export async function importLegacyBusinessRecords({ supabase, local = {}, settin
     }
   }
 
-  const { data: serverVendors, error: vendorError } = await supabase.from('vendors').select('*');
-  if (vendorError) throw vendorError;
+  const serverVendors = await paginateQuery(
+    () => supabase.from('vendors').select('*').order('id', { ascending: true }),
+    { label: 'vendors' }
+  );
   const byId = new Map((serverVendors || []).map((vendor) => [String(vendor.id), vendor]));
   let vendorPatches = 0;
   for (const localVendor of bundle.vendors) {
@@ -702,8 +704,10 @@ function pelletOutToRow(item) {
 }
 
 export async function fetchMaterialTemplates(supabase) {
-  const { data, error } = await supabase.from('material_structure_templates').select('*').order('name');
-  if (error) throw error;
+  const data = await paginateQuery(
+    () => supabase.from('material_structure_templates').select('*').order('name').order('id', { ascending: true }),
+    { label: 'material_structure_templates' }
+  );
   return (data || []).map((row) => ({
     id: row.id,
     name: row.name,
@@ -728,8 +732,10 @@ export async function deleteMaterialTemplate(supabase, id) {
 }
 
 export async function fetchScrapDisposals(supabase) {
-  const { data, error } = await supabase.from('scrap_disposals').select('*').order('created_at', { ascending: false });
-  if (error) throw error;
+  const data = await paginateQuery(
+    () => supabase.from('scrap_disposals').select('*').order('created_at', { ascending: false, nullsFirst: false }).order('id', { ascending: true }),
+    { label: 'scrap_disposals' }
+  );
   return (data || []).map((row) => ({
     id: row.id,
     category: row.category,

@@ -1,5 +1,6 @@
 import { supabase, isSupabaseConfigured } from './supabaseClient';
 import { ensureValidSession, handleSupabaseError } from './supabaseDataService';
+import { paginateQuery } from '../utils/supabasePagination';
 import {
   BUG_SCREENSHOT_BUCKET,
   bugScreenshotPath,
@@ -55,12 +56,14 @@ export async function countNewBugReports() {
 export async function listBugReports() {
   if (!isSupabaseConfigured()) throw new Error('Supabase database connection is not available.');
   await ensureValidSession();
-  const { data, error } = await supabase
-    .from('bug_reports')
-    .select('*')
-    .order('created_at', { ascending: false })
-    .limit(500);
-  if (error) handleSupabaseError(error, 'bug_reports');
+  const data = await paginateQuery(
+    () => supabase
+      .from('bug_reports')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: true }),
+    { label: 'bug_reports', onError: (error) => handleSupabaseError(error, 'bug_reports') }
+  );
   return (data || []).map(mapBugReport);
 }
 

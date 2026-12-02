@@ -1,5 +1,6 @@
 import { supabase, isSupabaseConfigured } from './supabaseClient';
 import { ensureValidSession, handleSupabaseError } from './supabaseDataService';
+import { paginateQuery } from '../utils/supabasePagination';
 import { changelogLine, istInputToIso } from '../utils/changelog';
 
 export function mapChangelogEntry(row) {
@@ -36,12 +37,14 @@ function payloadFromDraft(draft) {
 export async function listChangelogEntries() {
   if (!isSupabaseConfigured()) throw new Error('Supabase database connection is not available.');
   await ensureValidSession();
-  const { data, error } = await supabase
-    .from('changelog_entries')
-    .select('*')
-    .order('implemented_at', { ascending: false })
-    .limit(500);
-  if (error) handleSupabaseError(error, 'changelog_entries');
+  const data = await paginateQuery(
+    () => supabase
+      .from('changelog_entries')
+      .select('*')
+      .order('implemented_at', { ascending: false })
+      .order('id', { ascending: true }),
+    { label: 'changelog_entries', onError: (error) => handleSupabaseError(error, 'changelog_entries') }
+  );
   return (data || []).map(mapChangelogEntry);
 }
 

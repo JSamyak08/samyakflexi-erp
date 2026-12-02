@@ -7,9 +7,10 @@ function cell(value, suffix) {
   return displayQuantity(value, 2, suffix);
 }
 
-export default function RollLineageSummary({ record }) {
-  const lineage = buildRollLineage(record || {});
+export default function RollLineageSummary({ record, inventoryRolls = [] }) {
+  const lineage = buildRollLineage(record || {}, { inventoryRolls });
   const summary = lineage.summary || {};
+  const resolvedRolls = Array.isArray(lineage.resolvedRolls) ? lineage.resolvedRolls : [];
   return (
     <div style={{ margin: '16px 0 24px', padding: '20px', background: '#f8fafc', border: '1.5px solid #cbd5e1', borderRadius: '12px' }}>
       <h4 style={{ margin: '0 0 8px', fontSize: '1.05rem', fontWeight: '900', color: '#0f172a' }}>
@@ -72,6 +73,12 @@ export default function RollLineageSummary({ record }) {
           )}
         </table>
       </div>
+      {resolvedRolls.length > 0 && (
+        <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px dashed #cbd5e1', fontSize: '0.75rem', color: '#475569' }}>
+          <strong>Resolved Roll Lineage Barcodes ({resolvedRolls.length}): </strong>
+          {resolvedRolls.map((r) => `${r.barcodeId || r.barcode} (${r.status || 'In Stock'})`).join(' • ')}
+        </div>
+      )}
       {lineage.findings.length > 0 && (
         <ul style={{ margin: '12px 0 0', paddingLeft: '18px', color: '#9a3412', fontSize: '0.78rem' }}>
           {lineage.findings.map((finding, index) => (

@@ -64,7 +64,15 @@ import StationWiseInksManager from './StationWiseInksManager';
 import { calculateStationInksMetrics } from '../utils/inkStationCalculations';
 import { canSeeInkCosting, isInkCostItem } from '../utils/inkCostVisibility';
 import { derivedBalanceMeters, enteredMetersRun } from '../utils/printRunMeters';
-import { saveProductionRecordToSupabase } from '../services/supabaseDataService';
+import {
+  fetchHistoricalInventoryRolls,
+  fetchRollConsumptionExceptions,
+  fetchSystemSetting,
+  resolveMissingInventoryRolls,
+  resolveRollConsumptionException,
+  saveProductionRecordToSupabase
+} from '../services/supabaseDataService';
+import { hydrateMissingRollsForRecord, mergeInventoryRollsByBarcode } from '../utils/inventoryRollStatuses';
 import ProductionRecordCorrectionModal from './ProductionRecordCorrectionModal';
 import { fetchProductionRecordCorrections } from '../services/productionCorrections';
 import { canAdminCorrectEntry, formatCorrectionValue, isEntryLocked } from '../utils/productionCorrections';
@@ -95,7 +103,6 @@ import {
   validateProductionEntry
 } from '../utils/jobMasterGuardrails';
 import { factoryCalendarDate } from '../services/employeeAttendance';
-import { fetchSystemSetting, fetchRollConsumptionExceptions, resolveRollConsumptionException } from '../services/supabaseDataService';
 import { openRollConsumptionWarnings } from '../utils/rollLedger';
 import { buildYieldReconciliation, YIELD_BAND_SETTING_KEY } from '../utils/yieldReconciliation';
 import { canSeeServerCheckFlags, getServerChecksForRecord, isRecordFlagged } from '../utils/serverValidationRules';
@@ -654,17 +661,39 @@ export default function ProductionRecordManagement({
   const [isCorrectionModalOpen, setIsCorrectionModalOpen] = useState(false);
   const [correctionHistory, setCorrectionHistory] = useState([]);
   const [correctionSuccessNotice, setCorrectionSuccessNotice] = useState('');
+  const [historicalRollsForRecord, setHistoricalRollsForRecord] = useState([]);
   const [activeJobCardData, setActiveJobCardData] = useState(null);
   const [filterStatus, setFilterStatus] = useState('all');
 
   const selectedRecordLocked = isEntryLocked(selectedRecord);
   const canCorrectSelected = canAdminCorrectEntry(currentUser);
 
+  const selectedRecordCombinedRolls = useMemo(
+    () => mergeInventoryRollsByBarcode(inventoryRolls, historicalRollsForRecord),
+    [inventoryRolls, historicalRollsForRecord]
+  );
+
   React.useEffect(() => {
     setShowAllServerRules(false);
     setIsCorrectionModalOpen(false);
     setCorrectionSuccessNotice('');
-  }, [selectedRecord?.id]);
+    setHistoricalRollsForRecord([]);
+    if (!selectedRecord) return undefined;
+    let cancelled = false;
+    hydrateMissingRollsForRecord({
+      record: selectedRecord,
+      inventoryRolls,
+      resolveMissingFn: resolveMissingInventoryRolls,
+      fetchOrderHistoryFn: fetchHistoricalInventoryRolls
+    })
+      .then(({ historicalRolls }) => {
+        if (!cancelled && historicalRolls.length > 0) {
+          setHistoricalRollsForRecord(historicalRolls);
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [selectedRecord?.id, selectedRecord?.orderId]);
 
   const flaggedRecordsCount = useMemo(() => {
     if (!canViewFlags) return 0;
@@ -3340,9 +3369,10 @@ export default function ProductionRecordManagement({
               (selectedRecord.jobCode && String(j.jobCode || '').toUpperCase() === String(selectedRecord.jobCode).toUpperCase()) ||
               (selectedRecord.jobName && (j.jobName || '').toLowerCase().trim() === (selectedRecord.jobName || '').toLowerCase().trim())
             ) || {}} 
+            inventoryRolls={selectedRecordCombinedRolls}
           />
 
-          <RollLineageSummary record={selectedRecord} />
+          <RollLineageSummary record={selectedRecord} inventoryRolls={selectedRecordCombinedRolls} />
 
           {/* Ingredient Materials Breakdown Table */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
@@ -4139,6 +4169,7 @@ export default function ProductionRecordManagement({
           {isCorrectionModalOpen && canCorrectSelected && (
             <ProductionRecordCorrectionModal
               record={selectedRecord}
+              inventoryRolls={selectedRecordCombinedRolls}
               onClose={() => setIsCorrectionModalOpen(false)}
               onApplied={async (result) => {
                 setIsCorrectionModalOpen(false);

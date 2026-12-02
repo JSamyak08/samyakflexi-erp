@@ -5,6 +5,7 @@
 
 import { supabase } from './supabaseClient.js';
 import { ensureValidSession, handleSupabaseError } from './supabaseDataService.js';
+import { paginateQuery } from '../utils/supabasePagination.js';
 import {
   mapDeadlineRevisionRow,
   nextClientInformed,
@@ -82,11 +83,14 @@ export async function saveOrderClientInformed(order, input) {
 export async function fetchOrderDeadlineHistory(orderId) {
   if (!orderId) return [];
   await ensureValidSession();
-  const { data, error } = await supabase
-    .from('order_deadline_revisions')
-    .select('*')
-    .eq('order_id', orderId)
-    .order('acted_at', { ascending: false });
-  if (error) handleSupabaseError(error, 'order_deadline_revisions');
+  const data = await paginateQuery(
+    () => supabase
+      .from('order_deadline_revisions')
+      .select('*')
+      .eq('order_id', orderId)
+      .order('acted_at', { ascending: false })
+      .order('id', { ascending: true }),
+    { label: 'order_deadline_revisions', onError: (error) => handleSupabaseError(error, 'order_deadline_revisions') }
+  );
   return (data || []).map(mapDeadlineRevisionRow);
 }

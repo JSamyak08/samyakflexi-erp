@@ -26,17 +26,24 @@ function formatMeters(val) {
   return num === null || num <= 0 ? NOT_RECORDED : `${Math.round(num).toLocaleString()} m`;
 }
 
-export default function RollToRollVisualFlow({ record = {}, jobMaster = {} }) {
+export default function RollToRollVisualFlow({ record = {}, jobMaster = {}, inventoryRolls = [] }) {
+  const rollByBarcode = new Map();
+  for (const invRoll of inventoryRolls || []) {
+    const code = String(invRoll?.barcodeId || invRoll?.barcode || invRoll?.id || '').trim().toLowerCase();
+    if (code) rollByBarcode.set(code, invRoll);
+  }
   const printWidthMm = finiteNumber(record.printWidthMm ?? jobMaster.printWidthMm) || 1000;
   const filmGsm = finiteNumber(record.printLayerGsm ?? jobMaster.printLayerGsm) || 16.8; // default 12u PET
   const laminateGsm = finiteNumber(record.totalLaminateGsm ?? jobMaster.totalLaminateGsm) || 45.0;
 
   // 1. STAGE: Printing
   const printInputRolls = (record.inputRollsList || []).map((r, idx) => {
+    const rawCode = String(r.barcodeId || r.barcode || '').trim();
+    const resolvedRoll = rawCode ? rollByBarcode.get(rawCode.toLowerCase()) : null;
     const kg = finiteNumber(r.consumedWeightKg ?? r.weightKg ?? r.netWeightKg) || 0;
-    const width = finiteNumber(r.widthMm) || printWidthMm;
-    const micron = finiteNumber(r.micron) || 12;
-    let meters = finiteNumber(r.metersRun ?? r.lengthMeters ?? r.meters);
+    const width = finiteNumber(r.widthMm ?? resolvedRoll?.widthMm) || printWidthMm;
+    const micron = finiteNumber(r.micron ?? resolvedRoll?.micron) || 12;
+    let meters = finiteNumber(r.metersRun ?? r.lengthMeters ?? r.meters ?? resolvedRoll?.lengthMeters);
     if (!meters && r.lengthMeters && r.initialWeightKg && kg > 0) {
       meters = metersFromParentLength({
         lengthMeters: r.lengthMeters,
@@ -45,12 +52,13 @@ export default function RollToRollVisualFlow({ record = {}, jobMaster = {} }) {
       });
     }
     return {
-      barcode: r.barcodeId || r.barcode || `IN-ROLL-${idx + 1}`,
-      filmType: r.filmType || record.printFilmType || 'Base Film',
+      barcode: rawCode || `IN-ROLL-${idx + 1}`,
+      filmType: r.filmType || resolvedRoll?.filmType || record.printFilmType || 'Base Film',
       micron,
       widthMm: width,
       kg,
-      meters
+      meters,
+      status: resolvedRoll?.status || r.status || ''
     };
   });
 

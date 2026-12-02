@@ -45,7 +45,8 @@ import {
 } from '../utils/barcodeCode';
 import { deletedBarcodeMessage, findRetiredBarcode } from '../utils/barcodeRegistry';
 import { displayItemName } from '../services/inventoryIdentity';
-import { loadDeletedBarcodes } from '../services/supabaseDataService';
+import { loadDeletedBarcodes, resolveMissingInventoryRolls } from '../services/supabaseDataService';
+import { hydrateMissingRollsForRecord, mergeInventoryRollsByBarcode } from '../utils/inventoryRollStatuses';
 import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
 import { fetchPayloadRecords } from '../services/businessRecords';
 import { paginateQuery } from '../utils/supabasePagination';
@@ -121,6 +122,12 @@ export default function UniversalBarcodeScannerModal({
   const [deletedBarcodes, setDeletedBarcodes] = useState([]);
   const [ledgerEntries, setLedgerEntries] = useState([]);
   const [fetchedStoreIssues, setFetchedStoreIssues] = useState([]);
+  const [historicalRolls, setHistoricalRolls] = useState([]);
+
+  const combinedInventoryRolls = useMemo(
+    () => mergeInventoryRollsByBarcode(inventoryRolls, historicalRolls),
+    [inventoryRolls, historicalRolls]
+  );
   
   const inputRef = useRef(null);
   const shellRef = useRef(null);
@@ -313,9 +320,38 @@ export default function UniversalBarcodeScannerModal({
     if (inputRef.current) inputRef.current.focus();
   };
 
+  useEffect(() => {
+    if (!isOpen || !activeBarcode || !isSupabaseConfigured()) return undefined;
+    const clean = String(activeBarcode || '').trim();
+    if (!clean) return undefined;
+    let cancelled = false;
+    const relatedRecords = (productionRecords || []).filter(
+      (r) => r && JSON.stringify(r).toLowerCase().includes(clean.toLowerCase())
+    );
+    const seedBarcodes = [clean];
+    for (const g of sfgGoods || []) {
+      if (String(g?.barcodeId || g?.sfgBatchCode || '').toLowerCase() === clean.toLowerCase()) {
+        for (const p of g.inputBarcodeIds || []) seedBarcodes.push(p);
+      }
+    }
+    hydrateMissingRollsForRecord({
+      record: relatedRecords[0] || null,
+      inventoryRolls: combinedInventoryRolls,
+      extraBarcodes: seedBarcodes,
+      resolveMissingFn: resolveMissingInventoryRolls
+    })
+      .then(({ historicalRolls: nextHist }) => {
+        if (!cancelled && nextHist.length > 0) {
+          setHistoricalRolls((prev) => mergeInventoryRollsByBarcode(prev, nextHist));
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [isOpen, activeBarcode]);
+
   const traceBarcode = (args) => resolveBarcodeMaterials({
     productionRecords,
-    inventoryRolls,
+    inventoryRolls: combinedInventoryRolls,
     grns,
     sfgGoods,
     storeIssues: [...(storeIssueTransactions || []), ...(fetchedStoreIssues || [])],
@@ -404,7 +440,7 @@ export default function UniversalBarcodeScannerModal({
     // 1. Inventory Rolls & Inward Packages Search (Highest Priority for Barcodes)
     // Pass 1: exact barcode id / roll id. Pass 2: batch, invoice, or GRN.
     // Pass 3: partial barcode match only when the query is at least 4 characters.
-    const matchedRoll = findInventoryRollByScan(inventoryRolls, query);
+    const matchedRoll = findInventoryRollByScan(combinedInventoryRolls, query);
 
     if (matchedRoll) {
       // The roll's own GRN id or number. A shared batch or a similar name is not a link.
@@ -929,7 +965,7 @@ export default function UniversalBarcodeScannerModal({
     }
 
     return { notFound: true, query: activeBarcode };
-  }, [activeBarcode, deletedBarcodes, inventoryRolls, orders, cylinders, jobMasters, grns, inks, dispatchShipments, deliveryChallans, inventory, vendors, productionRecords, scrapItems, storeIssueTransactions, fetchedStoreIssues, ledgerEntries, sfgGoods]);
+  }, [activeBarcode, deletedBarcodes, combinedInventoryRolls, orders, cylinders, jobMasters, grns, inks, dispatchShipments, deliveryChallans, inventory, vendors, productionRecords, scrapItems, storeIssueTransactions, fetchedStoreIssues, ledgerEntries, sfgGoods]);
 
   const handleCopyDetails = () => {
     if (!searchResults || searchResults.notFound || searchResults.deleted) return;
