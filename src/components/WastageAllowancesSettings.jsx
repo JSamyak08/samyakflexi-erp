@@ -63,7 +63,7 @@ export default function WastageAllowancesSettings({
         className="glass-panel"
         style={{ padding: '24px', color: '#334155' }}
       >
-        Wastage allowances are not available for operator accounts.
+        Wastage allowances are restricted to Admin and Plant Manager accounts.
       </div>
     );
   }

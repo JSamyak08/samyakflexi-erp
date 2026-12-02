@@ -258,3 +258,9 @@ test('Migration 20261204120000 widens production_record_flags to Production Mana
   assert.deepEqual(await readAs('00000000-0000-0000-0000-000000000003'), { flags: 1, allow: 0 }, 'Production Manager sees flags ONLY, not allowances');
   assert.deepEqual(await readAs('00000000-0000-0000-0000-000000000004'), { flags: 0, allow: 0 }, 'Operator sees neither');
 });
+
+test('WastageAllowancesSettings hidden panel does not label non-viewer roles as operator accounts', () => {
+  const settingsSrc = fs.readFileSync(path.join(root, 'src/components/WastageAllowancesSettings.jsx'), 'utf8');
+  assert.equal(/operator accounts/i.test(settingsSrc), false);
+  assert.match(settingsSrc, /restricted to Admin and Plant Manager/i);
+});
