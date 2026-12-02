@@ -54,6 +54,7 @@ import { openArtworkViewer } from '../services/supabaseStorageService';
 import { pushSlugState } from '../utils/slugRouter';
 import { formatInrAmount, parseInrAmount } from '../utils/cylinderCost';
 import { canonicalJobPrinting } from '../utils/wastageAllowances';
+import { generateDefaultRouting as generateDefaultProcessRouting } from '../utils/jobRouting';
 
 /**
  * Helper: Auto-detect CSV Header Mapping for Job Masters Bulk Upload
@@ -601,117 +602,9 @@ export default function JobMasterDirectory({
   const [adhesiveGsm, setAdhesiveGsm] = useState('1.5');
 
   // Helper: Auto-generate Process Routing based on layers and available machinery
-  const generateDefaultRouting = (layersList = layers, availableMachines = machines) => {
-    const list = Array.isArray(layersList) && layersList.length > 0 ? layersList : [
-      { id: 1, filmType: 'PET', micron: 12 },
-      { id: 2, filmType: 'METPET', micron: 12 },
-      { id: 3, filmType: 'Natural GP LD', micron: 35 }
-    ];
-    
-    // Find machinery matching type or default from Settings
-    const rotoMachine = (availableMachines || []).find(m => (m.type || '').toLowerCase().includes('roto') || (m.name || '').toLowerCase().includes('roto') || (m.type || '').toLowerCase().includes('print')) || (availableMachines || [])[0] || { id: 'MAC-ROTO-1', name: 'Rotogravure Press 1', type: 'Rotogravure', maxSpeedMpm: 250 };
-    const lamMachine = (availableMachines || []).find(m => (m.type || '').toLowerCase().includes('lam') || (m.name || '').toLowerCase().includes('lam')) || (availableMachines || [])[1] || { id: 'MAC-LAM-1', name: 'Solventless Laminator 1', type: 'Lamination', maxSpeedMpm: 300 };
-    const slitMachine = (availableMachines || []).find(m => (m.type || '').toLowerCase().includes('slit') || (m.name || '').toLowerCase().includes('slit')) || (availableMachines || [])[2] || { id: 'MAC-SLIT-1', name: 'High Speed Slitter 1', type: 'Slitting', maxSpeedMpm: 400 };
-
-    const routing = [];
-    let stepNo = 1;
-
-    // 1. Printing Operation (Pass 1) -> SFG
-    routing.push({
-      id: `step-${Date.now()}-${stepNo}`,
-      stepNumber: stepNo++,
-      operation: 'Rotogravure Printing',
-      machineId: rotoMachine.id || 'MAC-ROTO-1',
-      machineName: rotoMachine.name || 'Rotogravure Press',
-      machineType: rotoMachine.type || 'Rotogravure',
-      pass: 'Pass 1 (Single Pass)',
-      stageOutput: 'Semi-Finished Goods (SFG)',
-      stageDescription: `SFG - Printed Web (${list[0]?.filmType || 'PET'} ${list[0]?.micron || 12}µ)`,
-      targetSpeedMpm: rotoMachine.maxSpeedMpm || 250,
-      notes: ''
-    });
-
-    // 2. Multi-Pass Lamination based on layers count -> SFG
-    if (list.length >= 2) {
-      routing.push({
-        id: `step-${Date.now()}-${stepNo}`,
-        stepNumber: stepNo++,
-        operation: 'Solventless Lamination',
-        machineId: lamMachine.id || 'MAC-LAM-1',
-        machineName: lamMachine.name || 'Solventless Laminator',
-        machineType: lamMachine.type || 'Lamination',
-        pass: 'Pass 1 (Layer 1 + Layer 2)',
-        stageOutput: 'Semi-Finished Goods (SFG)',
-        stageDescription: `SFG - 2-Ply Laminate (${list[0]?.filmType || 'L1'} + ${list[1]?.filmType || 'L2'})`,
-        targetSpeedMpm: lamMachine.maxSpeedMpm || 280,
-        notes: ''
-      });
-    }
-
-    if (list.length >= 3) {
-      routing.push({
-        id: `step-${Date.now()}-${stepNo}`,
-        stepNumber: stepNo++,
-        operation: 'Solventless Lamination',
-        machineId: lamMachine.id || 'MAC-LAM-1',
-        machineName: lamMachine.name || 'Solventless Laminator',
-        machineType: lamMachine.type || 'Lamination',
-        pass: 'Pass 2 (2-Ply + Layer 3)',
-        stageOutput: 'Semi-Finished Goods (SFG)',
-        stageDescription: `SFG - 3-Ply Triplex Laminate`,
-        targetSpeedMpm: lamMachine.maxSpeedMpm || 260,
-        notes: ''
-      });
-    }
-
-    if (list.length >= 4) {
-      routing.push({
-        id: `step-${Date.now()}-${stepNo}`,
-        stepNumber: stepNo++,
-        operation: 'Solventless Lamination',
-        machineId: lamMachine.id || 'MAC-LAM-1',
-        machineName: lamMachine.name || 'Solventless Laminator',
-        machineType: lamMachine.type || 'Lamination',
-        pass: 'Pass 3 (3-Ply + Layer 4)',
-        stageOutput: 'Semi-Finished Goods (SFG)',
-        stageDescription: 'SFG - 4-Ply Quadplex Laminate',
-        targetSpeedMpm: lamMachine.maxSpeedMpm || 240,
-        notes: ''
-      });
-    }
-
-    // 3. Slitting & Rewinding -> SFG
-    routing.push({
-      id: `step-${Date.now()}-${stepNo}`,
-      stepNumber: stepNo++,
-      operation: 'Slitting & Rewinding',
-      machineId: slitMachine.id || 'MAC-SLIT-1',
-      machineName: slitMachine.name || 'High Speed Slitter',
-      machineType: slitMachine.type || 'Slitting',
-      pass: 'Single Pass',
-      stageOutput: 'Semi-Finished Goods (SFG)',
-      stageDescription: 'SFG - Slit Rolls',
-      targetSpeedMpm: slitMachine.maxSpeedMpm || 400,
-      notes: ''
-    });
-
-    // 4. Final Packing & Dispatch stage -> FG
-    routing.push({
-      id: `step-${Date.now()}-${stepNo}`,
-      stepNumber: stepNo++,
-      operation: 'Final Inspection & Dispatch',
-      machineId: 'MANUAL-PACKING',
-      machineName: 'Dispatch Bay',
-      machineType: 'Packing / QC',
-      pass: 'Final Stage',
-      stageOutput: 'Finished Goods (FG)',
-      stageDescription: 'Finished Goods (FG) - Ready for Dispatch',
-      targetSpeedMpm: 0,
-      notes: ''
-    });
-
-    return routing;
-  };
+  const generateDefaultRouting = (layersList = layers, availableMachines = machines) => (
+    generateDefaultProcessRouting(layersList, availableMachines)
+  );
 
   const applyRoutingPreset = (presetType) => {
     const defaultRoto = (machines || []).find(m => (m.type || '').toLowerCase().includes('roto') || (m.name || '').toLowerCase().includes('roto') || (m.type || '').toLowerCase().includes('print')) || (machines || [])[0] || { id: 'MAC-ROTO-1', name: 'Rotogravure Press 1' };

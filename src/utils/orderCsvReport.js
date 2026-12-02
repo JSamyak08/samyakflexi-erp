@@ -54,6 +54,7 @@ import {
   plantCalendarDate,
 } from './orderDeadlineReminder.js';
 import { DEFAULT_EXTRA_PRINT_PERCENT, planOrderExtraPrint } from './extraPrintRule.js';
+import { recordBelongsToOrder } from './jobRouting.js';
 
 export const PENDING_ORDER_CSV_HEADERS = [
   'Order No',
@@ -294,21 +295,8 @@ function requirementsFor(order, orders, context) {
   }).requirements;
 }
 
-function cleanId(value) {
-  return String(value || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-}
-
 function recordMatchesOrder(record, order) {
-  if (!record || !order) return false;
-  const orderId = cleanId(order.id);
-  const recordId = cleanId(record.orderId || record.order_id);
-  if (orderId && recordId && orderId === recordId) return true;
-  const orderCode = String(order.jobCode || '').trim().toLowerCase();
-  const recordCode = String(record.jobCode || record.job_code || '').trim().toLowerCase();
-  if (orderCode && recordCode && orderCode === recordCode) return true;
-  const orderName = String(order.jobName || '').trim().toLowerCase();
-  const recordName = String(record.jobName || record.job_name || '').trim().toLowerCase();
-  return Boolean(orderName && recordName && (recordName === orderName || recordName.includes(orderName) || orderName.includes(recordName)));
+  return recordBelongsToOrder(record, order, { includeBatchId: true, matchJobName: true });
 }
 
 function positiveNumber(...values) {
@@ -515,7 +503,8 @@ function reportOrders(options) {
     const stageInfo = getOrderStageInfo(order, options.sfgGoods || [], options.productionRecords || [], {
       challans: options.deliveryChallans || options.challans || [],
       shipments: options.dispatchShipments || options.shipments || [],
-      settings: options.orderCloseSettings
+      settings: options.orderCloseSettings,
+      jobMasters: options.jobMasters || []
     });
     if (options.kind === 'overdue') return isOverdueOrder(order, stageInfo, options.today);
     return isPendingOrder(order, stageInfo);
@@ -545,7 +534,8 @@ export function buildOrderReportRows(options = {}) {
     const stageInfo = getOrderStageInfo(order, options.sfgGoods || [], options.productionRecords || [], {
       challans: options.deliveryChallans || options.challans || [],
       shipments: options.dispatchShipments || options.shipments || [],
-      settings: options.orderCloseSettings
+      settings: options.orderCloseSettings,
+      jobMasters: options.jobMasters || []
     });
     const progress = stageProgress(order, stageInfo, options.productionRecords || []);
     const due = committedDueDate(order);
