@@ -41,6 +41,7 @@ const PERMISSIONS = {
   'Sales Manager': { material_indents: false, inventory: false, purchase_orders: false, pellet_fuel: true, printing_scheduler: false },
   'Accounts Manager': { material_indents: false, inventory: true, purchase_orders: false, pellet_fuel: true, printing_scheduler: false },
   'Printing Operator': { material_indents: false, inventory: true, purchase_orders: false, pellet_fuel: false, printing_scheduler: true },
+  'Lamination Operator': { material_indents: false, inventory: false, purchase_orders: false, pellet_fuel: false, printing_scheduler: false },
   'Shop Floor Operator': { material_indents: false, inventory: true, purchase_orders: false, pellet_fuel: false, printing_scheduler: true },
 };
 
@@ -305,7 +306,7 @@ test('each plant role is allowed or denied on the three approval checks', () => 
       PELLET_RECORD_ROLES.includes(role),
       `${role} pellet record`
     );
-    assert.equal(PERMISSIONS[role].pellet_fuel, !['Printing Operator', 'Shop Floor Operator'].includes(role) || false);
+    assert.equal(PERMISSIONS[role].pellet_fuel, !['Printing Operator', 'Lamination Operator', 'Shop Floor Operator'].includes(role) || false);
   }
   assert.equal(canApproveMaterialIndent({ role: 'Store Manager', assigned_roles: ['Admin'] }), true);
   assert.equal(canDecideGrnQc({ role: 'Store Manager', assigned_roles: ['QC Chemist'] }), true);

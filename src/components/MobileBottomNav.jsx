@@ -1,5 +1,5 @@
 import React from 'react';
-import { LayoutDashboard, Package, ScanLine, Truck, Menu, ShoppingBag, ClipboardList } from 'lucide-react';
+import { LayoutDashboard, Package, ScanLine, Truck, Menu, ShoppingBag, ClipboardList, Layers } from 'lucide-react';
 
 export default function MobileBottomNav({
   activeTab,
@@ -13,18 +13,20 @@ export default function MobileBottomNav({
   const isDispatchAllowed = isTabAllowed ? isTabAllowed('dispatch') : true;
   const isOrdersAllowed = isTabAllowed ? isTabAllowed('orders') : false;
   const isSalesAllowed = isTabAllowed ? isTabAllowed('sales') : false;
+  const isLaminationAllowed = isTabAllowed ? isTabAllowed('lamination') : false;
+  const isSfgStoreAllowed = isTabAllowed ? isTabAllowed('sfg_store') : false;
 
-  // Secondary slot fallback if user doesn't have inventory permissions
-  const showSecondSlot = isInventoryAllowed || isOrdersAllowed;
-  const secondSlotTab = isInventoryAllowed ? 'inventory' : 'orders';
-  const secondSlotIcon = isInventoryAllowed ? Package : ClipboardList;
-  const secondSlotLabel = isInventoryAllowed ? 'Inventory' : 'Orders';
+  // Secondary slot fallback if user doesn't have inventory/orders permissions (e.g. Lamination Operator)
+  const showSecondSlot = isInventoryAllowed || isOrdersAllowed || isLaminationAllowed;
+  const secondSlotTab = isInventoryAllowed ? 'inventory' : (isOrdersAllowed ? 'orders' : 'lamination');
+  const secondSlotIcon = isInventoryAllowed ? Package : (isOrdersAllowed ? ClipboardList : Layers);
+  const secondSlotLabel = isInventoryAllowed ? 'Inventory' : (isOrdersAllowed ? 'Orders' : 'Lamination');
 
-  // Fourth slot fallback if user doesn't have dispatch permissions
-  const showFourthSlot = isDispatchAllowed || isSalesAllowed;
-  const fourthSlotTab = isDispatchAllowed ? 'dispatch' : 'sales';
-  const fourthSlotIcon = isDispatchAllowed ? Truck : ShoppingBag;
-  const fourthSlotLabel = isDispatchAllowed ? 'Dispatch' : 'Sales';
+  // Fourth slot fallback if user doesn't have dispatch/sales permissions
+  const showFourthSlot = isDispatchAllowed || isSalesAllowed || isSfgStoreAllowed;
+  const fourthSlotTab = isDispatchAllowed ? 'dispatch' : (isSalesAllowed ? 'sales' : 'sfg_store');
+  const fourthSlotIcon = isDispatchAllowed ? Truck : (isSalesAllowed ? ShoppingBag : Layers);
+  const fourthSlotLabel = isDispatchAllowed ? 'Dispatch' : (isSalesAllowed ? 'Sales' : 'SFG Store');
 
   const SecondIcon = secondSlotIcon;
   const FourthIcon = fourthSlotIcon;

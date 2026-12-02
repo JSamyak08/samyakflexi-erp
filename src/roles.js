@@ -15,5 +15,6 @@ export const SYSTEM_ROLES = [
   'Sales Manager',
   'Accounts Manager',
   'Printing Operator',
+  'Lamination Operator',
   'Shop Floor Operator',
 ];

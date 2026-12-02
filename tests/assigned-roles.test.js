@@ -6,6 +6,7 @@ import { createServer } from 'vite';
 import { generateFullRolePermissions } from '../src/factoryStore.js';
 import { roleHasModule, canReadPayroll, cachesToDrop } from '../src/bootAccess.js';
 import {
+  PLANT_ROLE_OPTIONS,
   assignedRolesOf,
   hasOnlyRole,
   primaryRole,
@@ -146,7 +147,8 @@ test('the plant role field is a multi-select of the FlexiERP roles', async () =>
       }),
     );
     const boxes = html.match(/type="checkbox"/g) || [];
-    assert.equal(boxes.length, 11);
+    assert.equal(boxes.length, PLANT_ROLE_OPTIONS.length);
+    assert.match(html, /Lamination Operator/);
     assert.match(html, /Store Manager/);
     assert.match(html, /Sales Manager/);
     assert.match(html, /Accounts Manager/);

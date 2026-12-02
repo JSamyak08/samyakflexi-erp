@@ -7,7 +7,7 @@
  */
 import { assignedRolesOf } from '../assignedRoles.js';
 
-export const INK_COST_HIDDEN_ROLES = ['Printing Operator', 'Shop Floor Operator'];
+export const INK_COST_HIDDEN_ROLES = ['Printing Operator', 'Shop Floor Operator', 'Lamination Operator'];
 
 export function canSeeInkCosting(user) {
   const roles = assignedRolesOf(user);

@@ -202,11 +202,11 @@ export default function UserManagement({
       return;
     }
     if (moduleKey === 'sfg_store' && SFG_VIEW_ONLY_ROLES.includes(roleName)) {
-      alert('Printing Operator and Shop Floor Operator stay view-only on the SFG / FG Store. Inventory and the Printing Scheduler stay full entry and edit.');
+      alert('Printing Operator, Shop Floor Operator, and Lamination Operator stay view-only on the SFG / FG Store.');
       return;
     }
     const currentVal = rolePermissions[roleName]?.[moduleKey];
-    const nextVal = moduleKey === 'sfg_store'
+    const nextVal = (moduleKey === 'sfg_store' || moduleKey === 'lamination')
       ? nextSfgStorePermission(currentVal)
       : currentVal !== true;
     const updated = {
@@ -336,7 +336,7 @@ export default function UserManagement({
                     </td>
                     {SYSTEM_ROLES.map(r => {
                       const cellValue = rolePermissions[r]?.[mod.key];
-                      const isView = mod.key === 'sfg_store' && cellValue === 'view';
+                      const isView = (mod.key === 'sfg_store' || mod.key === 'lamination') && cellValue === 'view';
                       const isAllowed = cellValue === true;
                       const label = isAllowed ? 'ALLOW' : isView ? 'VIEW' : 'BLOCK';
                       const color = isAllowed ? '#047857' : isView ? '#b45309' : '#dc2626';
@@ -360,9 +360,9 @@ export default function UserManagement({
                               mod.key === 'print_run_analytics'
                                 ? 'Fixed by role: Admin, Plant Manager, and Production Manager'
                                 : mod.key === 'sfg_store' && SFG_VIEW_ONLY_ROLES.includes(r)
-                                ? 'Fixed by role: Printing Operator and Shop Floor Operator stay view-only'
-                                : mod.key === 'sfg_store'
-                                ? (isAllowed ? `Full SFG access for ${r}. Click for view-only` : isView ? `View-only for ${r}. Click to block` : `No SFG access for ${r}. Click to grant full access`)
+                                ? 'Fixed by role: Printing Operator, Shop Floor Operator, and Lamination Operator stay view-only'
+                                : (mod.key === 'sfg_store' || mod.key === 'lamination')
+                                ? (isAllowed ? `Full access for ${r}. Click for view-only` : isView ? `View-only for ${r}. Click to block` : `No access for ${r}. Click to grant full access`)
                                 : (isAllowed ? `Allowed for ${r}. Click to revoke` : `Restricted for ${r}. Click to grant`)
                             }
                           >

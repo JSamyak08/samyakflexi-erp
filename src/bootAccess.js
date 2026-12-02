@@ -24,8 +24,8 @@ function asRoleList(roleOrRoles) {
 function permissionOpensModule(permissions, moduleKey) {
   const value = permissions?.[moduleKey];
   if (value === true) return true;
-  // "view" is only defined for SFG / FG Store. Other modules stay boolean.
-  return moduleKey === 'sfg_store' && value === 'view';
+  // "view" is supported for SFG / FG Store and read-only Lamination view (Store Manager).
+  return (moduleKey === 'sfg_store' || moduleKey === 'lamination') && value === 'view';
 }
 
 export function roleHasModule(matrix, roleOrRoles, moduleKey) {
@@ -72,6 +72,12 @@ export function roleCanEditSfgStore(matrix, roleOrUser) {
   });
 }
 
+export function roleCanEditLamination(matrix, roleOrUser) {
+  const roles = namesOf(roleOrUser);
+  if (roles.includes('Admin')) return true;
+  return roles.some((role) => matrix?.[role]?.lamination === true);
+}
+
 export function roleNeedsAny(matrix, roleOrRoles, moduleKeys) {
   return (moduleKeys || []).some((key) => roleHasModule(matrix, roleOrRoles, key));
 }
@@ -87,21 +93,21 @@ export function canReadPayroll(roleOrRoles) {
 }
 
 export const BOOT_NEEDS = {
-  orders: ['dashboard', 'orders', 'job_punching', 'sales', 'production_records', 'printing_scheduler', 'dispatch', 'inventory', 'scrap_analytics'],
-  jobMasters: ['job_masters', 'job_punching', 'orders', 'cylinders', 'printing_scheduler', 'production_records'],
-  inventory: ['inventory', 'material_indents', 'purchase_orders', 'production_records', 'printing_scheduler', 'ink_management', 'pellet_fuel', 'dispatch'],
+  orders: ['dashboard', 'orders', 'job_punching', 'sales', 'production_records', 'printing_scheduler', 'lamination', 'dispatch', 'inventory', 'scrap_analytics'],
+  jobMasters: ['job_masters', 'job_punching', 'orders', 'cylinders', 'printing_scheduler', 'lamination', 'production_records'],
+  inventory: ['inventory', 'material_indents', 'purchase_orders', 'production_records', 'printing_scheduler', 'lamination', 'ink_management', 'pellet_fuel', 'dispatch'],
   cylinders: ['cylinders', 'job_masters', 'printing_scheduler', 'orders'],
   vendors: ['vendors', 'purchase_orders', 'inventory', 'ink_management', 'pellet_fuel'],
   clients: ['clients', 'sales', 'orders', 'job_punching', 'dispatch'],
-  machines: ['printing_scheduler', 'production_records', 'doc_settings', 'material_indents'],
+  machines: ['printing_scheduler', 'lamination', 'production_records', 'doc_settings', 'material_indents'],
   schedules: ['printing_scheduler', 'production_records'],
   grns: ['inventory', 'purchase_orders', 'pellet_fuel'],
   productionRecords: ['dashboard', 'production_records', 'scrap_analytics', 'printing_scheduler', 'dispatch'],
   datasheets: ['job_masters', 'production_records', 'scrap_analytics', 'job_punching'],
-  rolls: ['inventory', 'material_indents', 'production_records', 'printing_scheduler'],
+  rolls: ['inventory', 'material_indents', 'production_records', 'printing_scheduler', 'lamination'],
   shipments: ['dispatch', 'sales', 'inventory', 'scrap_analytics'],
   inks: ['ink_management', 'inventory'],
-  sfg: ['production_records', 'inventory', 'printing_scheduler', 'sfg_store'],
+  sfg: ['production_records', 'inventory', 'printing_scheduler', 'lamination', 'sfg_store'],
   challans: ['dispatch', 'sales', 'inventory', 'scrap_analytics'],
   coas: ['inventory', 'production_records', 'dispatch'],
   // Fuel rows are not part of Inventory or the printing scheduler.
@@ -150,6 +156,7 @@ const LANDING_ORDER = [
   'job_punching',
   'orders',
   'dispatch',
+  'lamination',
   'sfg_store',
   'ink_management',
   'pellet_fuel',
