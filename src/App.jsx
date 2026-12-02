@@ -241,6 +241,7 @@ import {
   planDispatchRollDeductions,
   commitSequentialUpdates,
   applyCommittedByIndex,
+  consumePartialHeadline,
   assertAllSaved
 } from './services/guardedWrite';
 import { createDirectoryUser, updateDirectoryUser, deleteDirectoryUser } from './services/adminUserService';
@@ -5081,7 +5082,11 @@ export default function App() {
           }
         });
       } catch (e) {
-        followUpFailures.push({ label: `substrate balance ${balance.parentBarcodeId}`, error: e });
+        followUpFailures.push({
+          label: `substrate balance ${balance.parentBarcodeId}`,
+          parentBarcodeId: balance.parentBarcodeId,
+          error: e
+        });
       }
     }
 
@@ -5247,7 +5252,11 @@ export default function App() {
 
     logAudit('UPDATE', 'SFG Store', `Consumed ${logEntry.consumedKg} kg SFG from batch "${updatedSfgItem.sfgBatchCode}" for stage "${logEntry.targetProcess}". Remaining Balance: ${updatedSfgItem.availableKg} kg`, updatedSfgItem.sfgBatchCode);
     assertAllSaved(
-      `SFG consumption for ${updatedSfgItem.sfgBatchCode} was saved (${updatedSfgItem.availableKg} kg remaining). Do not submit this consumption again.`,
+      consumePartialHeadline({
+        sfgBatchCode: updatedSfgItem.sfgBatchCode,
+        availableKg: updatedSfgItem.availableKg,
+        followUpFailures
+      }),
       followUpFailures
     );
     return { ...(packingResult || {}), balanceRolls: createdBalanceRolls };

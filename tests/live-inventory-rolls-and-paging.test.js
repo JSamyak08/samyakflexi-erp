@@ -18,6 +18,11 @@ import {
   fetchWithTruncationCheck,
   throwIfRowsTruncated
 } from '../src/utils/supabasePagination.js';
+import {
+  assertAllSaved,
+  consumePartialHeadline,
+  PartialSaveError
+} from '../src/services/guardedWrite.js';
 import { buildRollLineage } from '../src/utils/rollLineage.js';
 import {
   buildReconciliationRollRows,
@@ -662,4 +667,50 @@ test('Balance roll creation inserts -BAL before zeroing parent, avoids double-sc
   assert.match(appSrc, /handleUpdateInventoryRolls\s*=\s*async\s*\(updatedRollsList,\s*options\s*=\s*\{\}\)/);
   assert.match(appSrc, /await persistSubstrateBalanceStep\(/);
   assert.match(appSrc, /saveNewBalanceRollToSupabase\(rollToInsert\)/);
+  assert.match(appSrc, /consumePartialHeadline\(/);
+
+  // 6. PartialSaveError wording when -BAL balance step fails vs other follow-ups
+  const balFailList = [{
+    label: 'substrate balance RM-300',
+    parentBarcodeId: 'RM-300',
+    error: new Error('Barcode "RM-300-BAL" already exists')
+  }];
+  let balErr = null;
+  try {
+    assertAllSaved(
+      consumePartialHeadline({ sfgBatchCode: 'SFG-1', availableKg: 10, followUpFailures: balFailList }),
+      balFailList
+    );
+  } catch (err) {
+    balErr = err;
+  }
+  assert.ok(balErr instanceof PartialSaveError);
+  const [firstLine, secondLine] = balErr.message.split('\n');
+  assert.equal(
+    firstLine,
+    'The balance roll for RM-300 was NOT saved. The parent roll is unchanged and its leftover kg is still available.'
+  );
+  assert.equal(
+    secondLine,
+    'The SFG consumption itself was saved. Do not submit it again. Create the balance roll again from the roll screen, or contact an admin.'
+  );
+  assert.match(balErr.message, /was NOT saved/);
+  assert.match(balErr.message, /parent roll is unchanged/);
+  assert.match(balErr.message, /Do not submit it again/);
+
+  // Other follow-ups (and post-insert parent-zeroing error) keep existing headline
+  const otherFailList = [{ label: 'production record', error: new Error('timeout') }];
+  assert.match(
+    consumePartialHeadline({ sfgBatchCode: 'SFG-1', availableKg: 10, followUpFailures: otherFailList }),
+    /^SFG consumption for SFG-1 was saved \(10 kg remaining\)\. Do not submit this consumption again\.$/
+  );
+  const postInsertFailList = [{
+    label: 'substrate balance RM-301',
+    parentBarcodeId: 'RM-301',
+    error: new Error('Balance roll RM-301-BAL was created, but marking parent RM-301 at 0 kg failed: timeout')
+  }];
+  assert.match(
+    consumePartialHeadline({ sfgBatchCode: 'SFG-1', availableKg: 10, followUpFailures: postInsertFailList }),
+    /^SFG consumption for SFG-1 was saved \(10 kg remaining\)\. Do not submit this consumption again\.$/
+  );
 });
