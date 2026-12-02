@@ -29,8 +29,13 @@ async function withViteSsr(fn) {
 }
 
 const MIGRATION_NAME = '20261205100000_purchase_order_indents_and_numbering.sql';
+const FOLLOWUP_MIGRATION_NAME = '20261205110000_tighten_indent_rpc_role_gates.sql';
 const migrationSql = fs.readFileSync(
   new URL(`../supabase/migrations/${MIGRATION_NAME}`, import.meta.url),
+  'utf8'
+);
+const followUpSql = fs.readFileSync(
+  new URL(`../supabase/migrations/${FOLLOWUP_MIGRATION_NAME}`, import.meta.url),
   'utf8'
 );
 
@@ -84,6 +89,7 @@ async function createTestDb(seedRows = []) {
   }
 
   await db.exec(migrationSql);
+  await db.exec(followUpSql);
   return db;
 }
 
@@ -93,12 +99,17 @@ test('migration is ordered after 20261204120000, idempotent, and does not rewrit
     .filter((name) => name.endsWith('.sql'))
     .sort();
   assert.ok(names.indexOf(MIGRATION_NAME) > names.indexOf('20261204120000_role_gates_flags_and_allowances.sql'));
+  assert.ok(names.indexOf(FOLLOWUP_MIGRATION_NAME) > names.indexOf(MIGRATION_NAME));
   assert.doesNotMatch(migrationSql, /UPDATE\s+public\.purchase_orders/i);
   assert.doesNotMatch(migrationSql, /UPDATE\s+public\.material_indents/i);
+  assert.doesNotMatch(followUpSql, /UPDATE\s+public\.purchase_orders/i);
+  assert.doesNotMatch(followUpSql, /UPDATE\s+public\.material_indents/i);
+  assert.doesNotMatch(followUpSql, /UPDATE\s+public\.role_permissions/i);
 
   const db = await createTestDb();
-  // Re-running migration must succeed idempotently
+  // Re-running both migrations must succeed idempotently
   await db.exec(migrationSql);
+  await db.exec(followUpSql);
   const oldPo = await db.query(
     `SELECT po_number, indent_number, indent_date FROM public.purchase_orders WHERE id = 'PO-OLD-1'`
   );
@@ -407,4 +418,220 @@ test('ConsumablesAndIndents uses shared generator and keeps real indentNo withou
   );
   assert.match(raisePoBlock, /targetIndentForPO\?\.indentNo/);
   assert.doesNotMatch(raisePoBlock, /"IND-2026-001"|'IND-2026-001'/);
+});
+
+test('indent RPC role gates deny Sales Manager, QC Chemist, and Printing Operator while allowing authorized roles and protecting bound claims', async () => {
+  const year = indiaYear();
+  const db = new PGlite();
+  await db.exec(`
+    CREATE SCHEMA IF NOT EXISTS auth;
+    CREATE SCHEMA IF NOT EXISTS private;
+    CREATE ROLE anon NOINHERIT;
+    CREATE ROLE authenticated NOINHERIT;
+    CREATE ROLE service_role NOINHERIT;
+
+    CREATE OR REPLACE FUNCTION auth.uid()
+    RETURNS uuid LANGUAGE sql STABLE AS $$
+      SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+    $$;
+
+    CREATE TABLE public.users (
+      id text PRIMARY KEY,
+      auth_user_id uuid,
+      role text,
+      assigned_roles text[] DEFAULT ARRAY[]::text[],
+      active boolean DEFAULT true,
+      status text DEFAULT 'Active'
+    );
+    CREATE TABLE public.role_permissions (
+      role text PRIMARY KEY,
+      permissions jsonb NOT NULL DEFAULT '{}'::jsonb
+    );
+    CREATE TABLE public.material_indents (
+      id text PRIMARY KEY,
+      payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE public.purchase_orders (
+      id text PRIMARY KEY,
+      po_number text UNIQUE,
+      po_date date,
+      delivery_date date,
+      promised_delivery_date date,
+      vendor_id text,
+      vendor_name text,
+      vendor_details jsonb,
+      category text,
+      items jsonb,
+      total_qty_kg numeric,
+      subtotal numeric,
+      tax_amount numeric,
+      total_amount numeric,
+      payment_terms text,
+      logistic_details text,
+      notes text,
+      remarks text,
+      status text,
+      source text,
+      linked_order_id text,
+      linked_order_name text,
+      linked_requirements jsonb,
+      created_by text,
+      created_at timestamptz DEFAULT now(),
+      updated_at timestamptz DEFAULT now()
+    );
+
+    CREATE OR REPLACE FUNCTION private.app_roles()
+    RETURNS text[] LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+      SELECT COALESCE((
+        SELECT ARRAY(
+          SELECT DISTINCT candidate
+          FROM (
+            SELECT u.role AS candidate
+            UNION ALL
+            SELECT unnest(coalesce(u.assigned_roles, ARRAY[]::text[]))
+          ) AS raw(candidate)
+        )
+        FROM public.users u
+        WHERE u.auth_user_id = auth.uid()
+        LIMIT 1
+      ), ARRAY[]::text[]);
+    $$;
+
+    CREATE OR REPLACE FUNCTION private.has_role(allowed text[])
+    RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+      SELECT EXISTS (
+        SELECT 1 FROM unnest(private.app_roles()) AS r(name)
+        WHERE r.name = ANY(allowed)
+      );
+    $$;
+
+    CREATE OR REPLACE FUNCTION private.can_any(modules text[])
+    RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+      SELECT EXISTS (
+        SELECT 1
+        FROM unnest(private.app_roles()) AS granted(role_name)
+        WHERE granted.role_name = 'Admin'
+           OR EXISTS (
+             SELECT 1
+             FROM public.role_permissions rp, unnest(modules) m(module_key)
+             WHERE rp.role = granted.role_name
+               AND rp.permissions -> m.module_key = 'true'::jsonb
+           )
+      );
+    $$;
+
+    INSERT INTO public.role_permissions (role, permissions) VALUES
+      ('Admin', '{"dashboard":true}'::jsonb),
+      ('Plant Manager', '{"dashboard":true}'::jsonb),
+      ('Production Manager', '{"purchase_orders":true,"material_indents":true}'::jsonb),
+      ('Store Manager', '{"purchase_orders":true,"material_indents":true,"inventory":true}'::jsonb),
+      ('Purchase Manager', '{"purchase_orders":true,"material_indents":true,"inventory":true}'::jsonb),
+      ('Sales Manager', '{"orders":true,"job_punching":true,"sales":true,"purchase_orders":false,"material_indents":false}'::jsonb),
+      ('QC Chemist', '{"inventory":true,"purchase_orders":false,"material_indents":false}'::jsonb),
+      ('Printing Operator', '{"inventory":true,"printing_scheduler":true,"purchase_orders":false,"material_indents":false}'::jsonb);
+
+    INSERT INTO public.users (id, auth_user_id, role, assigned_roles) VALUES
+      ('U-ADMIN', '10000000-0000-0000-0000-000000000001', 'Admin', ARRAY['Admin']),
+      ('U-PLANT', '10000000-0000-0000-0000-000000000002', 'Plant Manager', ARRAY['Plant Manager']),
+      ('U-PROD',  '10000000-0000-0000-0000-000000000003', 'Production Manager', ARRAY['Production Manager']),
+      ('U-STORE', '10000000-0000-0000-0000-000000000004', 'Store Manager', ARRAY['Store Manager']),
+      ('U-PURCH', '10000000-0000-0000-0000-000000000005', 'Purchase Manager', ARRAY['Purchase Manager']),
+      ('U-SALES', '10000000-0000-0000-0000-000000000006', 'Sales Manager', ARRAY['Sales Manager']),
+      ('U-QC',    '10000000-0000-0000-0000-000000000007', 'QC Chemist', ARRAY['QC Chemist']),
+      ('U-PRINT', '10000000-0000-0000-0000-000000000008', 'Printing Operator', ARRAY['Printing Operator']);
+  `);
+
+  await db.exec(migrationSql);
+  await db.exec(followUpSql);
+  await db.exec(`
+    GRANT USAGE ON SCHEMA private TO authenticated;
+    GRANT EXECUTE ON FUNCTION private.app_roles() TO authenticated;
+    GRANT EXECUTE ON FUNCTION private.has_role(text[]) TO authenticated;
+    GRANT EXECUTE ON FUNCTION private.can_any(text[]) TO authenticated;
+  `);
+
+  const switchRole = async (uid) => {
+    await db.exec('RESET ROLE');
+    await db.query(`SELECT set_config('request.jwt.claim.sub', $1, false)`, [uid]);
+    await db.query(`SELECT set_config('request.jwt.claim.role', 'authenticated', false)`);
+    await db.exec('SET ROLE authenticated');
+  };
+
+  // Seed one unbound claim via Admin and assert Printing Operator/Sales Manager/QC Chemist cannot release, allocate, or create PO+indent
+  await switchRole('10000000-0000-0000-0000-000000000001');
+  const firstAlloc = await db.query(`SELECT public.allocate_indent_number() AS indent_no`);
+  const unboundNo = firstAlloc.rows[0].indent_no;
+  assert.equal(unboundNo, `IND-${year}-101`);
+
+  const basePo = (poNo) => JSON.stringify({
+    id: poNo,
+    po_number: poNo,
+    po_date: `${year}-12-02`,
+    vendor_name: 'Vendor',
+    items: [{ id: '1', itemDesc: 'PET 12µ', qtyKg: 100, rate: 150, amount: 15000 }],
+  });
+  const baseIndent = JSON.stringify({
+    date: `${year}-12-02`,
+    items: [{ id: '1', itemName: 'PET 12µ', reqQty: 100 }],
+  });
+
+  // Denied roles: Sales Manager, QC Chemist, Printing Operator
+  for (const [label, uid] of [
+    ['Sales Manager', '10000000-0000-0000-0000-000000000006'],
+    ['QC Chemist', '10000000-0000-0000-0000-000000000007'],
+    ['Printing Operator', '10000000-0000-0000-0000-000000000008'],
+  ]) {
+    await switchRole(uid);
+    await assert.rejects(
+      db.query(`SELECT public.allocate_indent_number()`),
+      (err) => err.code === '42501',
+      `${label} must be denied allocate_indent_number`
+    );
+    await assert.rejects(
+      db.query(`SELECT public.release_indent_number($1)`, [unboundNo]),
+      (err) => err.code === '42501',
+      `${label} must be denied release_indent_number`
+    );
+    await assert.rejects(
+      db.query(`SELECT public.create_consolidated_order_po_with_indent($1::jsonb, $2::jsonb)`, [basePo(`PO-DENY-${label}`), baseIndent]),
+      (err) => err.code === '42501',
+      `${label} must be denied create_consolidated_order_po_with_indent`
+    );
+  }
+
+  // Purchase Manager can release the unbound claim
+  await switchRole('10000000-0000-0000-0000-000000000005');
+  await db.query(`SELECT public.release_indent_number($1)`, [unboundNo]);
+
+  // Allowed roles: Store Manager, Purchase Manager, Production Manager, Plant Manager, Admin
+  let seq = 1;
+  for (const [label, uid] of [
+    ['Store Manager', '10000000-0000-0000-0000-000000000004'],
+    ['Purchase Manager', '10000000-0000-0000-0000-000000000005'],
+    ['Production Manager', '10000000-0000-0000-0000-000000000003'],
+    ['Plant Manager', '10000000-0000-0000-0000-000000000002'],
+    ['Admin', '10000000-0000-0000-0000-000000000001'],
+  ]) {
+    await switchRole(uid);
+    const poNo = `PO-ALLOW-${seq++}`;
+    const res = await db.query(
+      `SELECT public.create_consolidated_order_po_with_indent($1::jsonb, $2::jsonb) AS res`,
+      [basePo(poNo), baseIndent]
+    );
+    const createdIndentNo = res.rows[0].res.indent.indentNo;
+    assert.ok(createdIndentNo.startsWith(`IND-${year}-`), `${label} must succeed cleanly`);
+
+    // Calling release_indent_number on a bound claim must NOT delete the claim
+    await db.query(`SELECT public.release_indent_number($1)`, [createdIndentNo]);
+  }
+
+  // Verify bound claims stayed protected
+  await db.exec('RESET ROLE');
+  const claims = await db.query(
+    `SELECT count(*)::int AS n FROM private.indent_number_claims WHERE indent_id IS NOT NULL`
+  );
+  assert.equal(claims.rows[0].n, 5);
+  await db.close();
 });
