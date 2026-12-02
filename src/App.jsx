@@ -224,6 +224,7 @@ import {
   fetchPelletConsumptionsFromSupabase, savePelletConsumptionToSupabase, deletePelletConsumptionFromSupabase,
   allocatePelletGrnNumber, savePelletInwardWithGrn,
   fetchPurchaseOrders, savePurchaseOrderToSupabase, deletePurchaseOrderFromSupabase, sanitizePurchaseOrder,
+  createMaterialIndentInSupabase, createConsolidatedPoWithIndentInSupabase,
   fetchOrderConfirmations, saveOrderConfirmation, saveOrderConfirmationAmendment, getCachedOrderConfirmations,
   fetchFilmSubstratesFromSupabase,
   fetchAllSystemSettings,
@@ -723,6 +724,28 @@ export default function App() {
       return [saved, ...currentList.filter(p => p && p.poNumber !== saved.poNumber && p.id !== saved.id)];
     });
     return saved;
+  };
+
+  const handleSaveConsolidatedPoWithIndent = async (po, indent) => {
+    requireDatabaseConnection('save consolidated purchase order and material indent');
+    const { po: savedPo, indent: savedIndent } = await createConsolidatedPoWithIndentInSupabase(po, indent);
+    setPurchaseOrders(prev => {
+      const currentList = Array.isArray(prev) ? prev : [];
+      return [savedPo, ...currentList.filter(p => p && p.poNumber !== savedPo.poNumber && p.id !== savedPo.id)];
+    });
+    if (savedIndent) {
+      setIndents(prev => {
+        const currentList = Array.isArray(prev) ? prev : [];
+        return [savedIndent, ...currentList.filter(i => i && i.id !== savedIndent.id)];
+      });
+    }
+    logAudit(
+      'CREATE',
+      'Purchase Orders',
+      `Issued consolidated PO ${savedPo.poNumber} with material indent ${savedIndent?.indentNo || ''}`,
+      savedPo.poNumber
+    );
+    return { po: savedPo, indent: savedIndent };
   };
 
   const handleUpdatePurchaseOrder = async (po) => {
@@ -2931,6 +2954,17 @@ export default function App() {
     await replacePayloadRecords(supabase, 'consumables', newConsumables);
     setConsumables(newConsumables);
     logAudit('UPDATE', 'Consumable Store', `Updated consumable store inventory levels`, 'CONSUMABLES');
+  };
+
+  const handleCreateMaterialIndent = async (indent) => {
+    requireDatabaseConnection('create material indent');
+    const saved = await createMaterialIndentInSupabase(indent, { autoNumber: true });
+    setIndents(prev => {
+      const currentList = Array.isArray(prev) ? prev : [];
+      return [saved, ...currentList.filter(i => i && i.id !== saved.id)];
+    });
+    logAudit('CREATE', 'Material Indents', `Raised material indent ${saved.indentNo || saved.id}`, saved.indentNo || saved.id);
+    return saved;
   };
 
   const handleUpdateIndents = async (newIndents) => {
@@ -6833,6 +6867,7 @@ export default function App() {
             grns={grns}
             purchaseOrders={purchaseOrders}
             onSavePurchaseOrder={handleSavePurchaseOrder}
+            onSaveConsolidatedPoWithIndent={handleSaveConsolidatedPoWithIndent}
             jobMasters={jobMasters}
             cylinders={cylinders}
             inks={inks}
@@ -7018,11 +7053,13 @@ export default function App() {
             userName={currentUser?.name || ""}
             vendors={vendors}
             orders={orders}
+            onAddPO={handleSavePurchaseOrder}
             machines={machines}
             consumables={consumables}
             onUpdateConsumables={handleUpdateConsumables}
             indents={indents}
             onUpdateIndents={handleUpdateIndents}
+            onCreateIndent={handleCreateMaterialIndent}
             machineIssues={machineIssues}
             onUpdateMachineIssues={handleUpdateMachineIssues}
             inventory={inventory}

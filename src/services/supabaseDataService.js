@@ -74,6 +74,7 @@ import { linesForSave, normalizeInvoiceNo, stampLineIds } from './grnDocument';
 import { pelletConsumptionFromRow, pelletInwardFromRow } from './pelletFuel';
 import { inventoryDbColumns } from './bulkStockUpload.js';
 import { revisionFieldsForStorage, revisionFromRow, revisionToRow } from '../utils/poAmendment';
+import { normalizeIndentNumber } from '../utils/materialIndents';
 import { deadlineFieldsFromRow } from '../utils/orderDeadlineReminder';
 import { closeColumnsForOrderSave, closeDetail, explicitCloseMode, statusForOrderSave } from '../utils/orderCloseWrite';
 import { reportBackgroundFailure } from '../utils/backgroundFailure';
@@ -5212,12 +5213,20 @@ export function sanitizePurchaseOrder(raw) {
   }
   const vendorName = raw.vendor_name || raw.vendorName || vendorObj.companyName || vendorObj.name || 'Vendor';
 
+  const indentNumber = normalizeIndentNumber(raw.indent_number ?? raw.indentNumber);
+  const rawIndentDate = raw.indent_date ?? raw.indentDate ?? '';
+  const indentDate = indentNumber && rawIndentDate
+    ? (toSqlDate(rawIndentDate) || String(rawIndentDate).trim())
+    : null;
+
   return {
     id,
     poNumber,
     poDate: raw.po_date || raw.poDate || raw.date || new Date().toISOString().split('T')[0],
     deliveryDate: raw.delivery_date || raw.deliveryDate || raw.promised_delivery_date || raw.promisedDeliveryDate || '',
     promisedDeliveryDate: raw.promised_delivery_date || raw.promisedDeliveryDate || raw.delivery_date || raw.deliveryDate || '',
+    indentNumber,
+    indentDate,
     vendorId: raw.vendor_id || raw.vendorId || vendorObj.id || null,
     vendorName,
     vendor: {
@@ -5282,22 +5291,15 @@ export async function fetchPurchaseOrders() {
   return list;
 }
 
-export async function savePurchaseOrderToSupabase(po) {
-  if (!isSupabaseConfigured() || !po) {
-    throw new Error("Cannot save purchase order: Supabase database connection is not available.");
-  }
-  await ensureValidSession();
-  const clean = sanitizePurchaseOrder(po);
-  if (!clean || !clean.poNumber) {
-    throw new Error("Invalid purchase order data: PO number is required.");
-  }
-
-  const dbPayload = {
+function purchaseOrderDbPayload(clean) {
+  return {
     id: clean.id,
     po_number: clean.poNumber,
     po_date: toSqlDate(clean.poDate) || new Date().toISOString().split('T')[0],
     delivery_date: toSqlDate(clean.deliveryDate),
     promised_delivery_date: toSqlDate(clean.promisedDeliveryDate),
+    indent_number: clean.indentNumber || null,
+    indent_date: clean.indentNumber && clean.indentDate ? toSqlDate(clean.indentDate) : null,
     vendor_id: clean.vendorId || null,
     vendor_name: clean.vendorName,
     vendor_details: clean.vendor || {},
@@ -5319,6 +5321,65 @@ export async function savePurchaseOrderToSupabase(po) {
     created_by: clean.createdBy || 'Operations Desk',
     updated_at: new Date().toISOString()
   };
+}
+
+export async function allocateIndentNumber() {
+  if (!isSupabaseConfigured()) {
+    throw new Error('Supabase is not configured.');
+  }
+  await ensureValidSession();
+  const { data, error } = await supabase.rpc('allocate_indent_number');
+  if (error) handleSupabaseError(error, 'allocate_indent_number');
+  const indentNo = String(data || '').trim();
+  if (!indentNo) throw new Error('The database did not return a material indent number.');
+  return indentNo;
+}
+
+export async function createMaterialIndentInSupabase(indent, { autoNumber = true } = {}) {
+  if (!isSupabaseConfigured() || !indent) {
+    throw new Error('Cannot save material indent: Supabase database connection is not available.');
+  }
+  await ensureValidSession();
+  const payload = autoNumber ? { ...indent, autoNumber: true } : { ...indent };
+  const { data, error } = await supabase.rpc('save_material_indent', { p_indent: payload });
+  if (error) handleSupabaseError(error, 'material_indents');
+  return data;
+}
+
+export async function createConsolidatedPoWithIndentInSupabase(po, indent) {
+  if (!isSupabaseConfigured() || !po || !indent) {
+    throw new Error('Cannot save consolidated PO and material indent: Supabase database connection is not available.');
+  }
+  await ensureValidSession();
+  const clean = sanitizePurchaseOrder(po);
+  if (!clean || !clean.poNumber) {
+    throw new Error('Invalid purchase order data: PO number is required.');
+  }
+  const dbPo = purchaseOrderDbPayload(clean);
+  const { data, error } = await supabase.rpc('create_consolidated_order_po_with_indent', {
+    p_po: dbPo,
+    p_indent: indent
+  });
+  if (error) handleSupabaseError(error, 'create_consolidated_order_po_with_indent');
+  const savedPo = sanitizePurchaseOrder(data?.po) || {
+    ...clean,
+    indentNumber: data?.indent?.indentNo || clean.indentNumber || null,
+    indentDate: data?.indent?.date || clean.indentDate || null
+  };
+  return { po: savedPo, indent: data?.indent };
+}
+
+export async function savePurchaseOrderToSupabase(po) {
+  if (!isSupabaseConfigured() || !po) {
+    throw new Error("Cannot save purchase order: Supabase database connection is not available.");
+  }
+  await ensureValidSession();
+  const clean = sanitizePurchaseOrder(po);
+  if (!clean || !clean.poNumber) {
+    throw new Error("Invalid purchase order data: PO number is required.");
+  }
+
+  const dbPayload = purchaseOrderDbPayload(clean);
 
   // Leave revision columns off the write until an amendment sets them.
   // A routine GRN update of an original PO then matches the previous payload.

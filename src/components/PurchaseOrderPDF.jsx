@@ -8,6 +8,7 @@ import { formatPlantDateTime } from '../utils/dbDates';
 import { displayAmendmentLabel, revisionNumber } from '../utils/poAmendment';
 import { getAuthorisedSignature, getCompanyLogo, generateDocRefNumber, getDocumentTerms } from '../services/settingsService';
 import { generateSyncQrSvg } from '../utils/qrCodeSvg';
+import { resolvePoIndentDisplay } from '../utils/materialIndents';
 import './purchaseOrderPrint.css';
 
 export default function PurchaseOrderPDF({ poData, vendors = [], onClose }) {
@@ -35,16 +36,20 @@ export default function PurchaseOrderPDF({ poData, vendors = [], onClose }) {
   const qrSvg = generateSyncQrSvg(qrValue, 0);
   const qrDataUrl = qrSvg ? `data:image/svg+xml;utf8,${encodeURIComponent(qrSvg)}` : '';
 
+  const indentDisplay = resolvePoIndentDisplay(poData);
   const {
     poDate = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' }),
-    deliveryDate = "24/07/2026",
     ocDate = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' }),
-    indentDate = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' }),
-    indentNumber = "IND/107",
     logisticDetails = "Freight Included within Indore",
     vendor = {},
     items = []
   } = poData;
+  const resolvedDeliveryDate = String(
+    poData.deliveryDate ?? poData.delivery_date ?? poData.promisedDeliveryDate ?? poData.promised_delivery_date ?? ''
+  ).trim();
+  const displayDeliveryDate = resolvedDeliveryDate || '—';
+  const displayIndentNumber = indentDisplay.indentNumber;
+  const displayIndentDate = indentDisplay.hasIndent ? (indentDisplay.indentDate || '—') : '';
 
   // Dynamically resolve vendor record from vendors list if available
   const rawVendorName = typeof vendor === 'string' ? vendor : (vendor?.companyName || vendor?.name || '');
@@ -77,27 +82,7 @@ export default function PurchaseOrderPDF({ poData, vendors = [], onClose }) {
     setCurrentTerms(prev => prev.filter((_, i) => i !== index));
   };
 
-  // Standard sample items if empty
-  const poItems = items && items.length > 0 ? items : [
-    {
-      id: 1,
-      description: "Flint Process Magenta (REVERSE)",
-      itemId: "WCL4-302K-01FW",
-      make: "Flint",
-      hsnCode: "3215",
-      qtyKg: 400,
-      rate: 250
-    },
-    {
-      id: 2,
-      description: "Flint Super White 55B (REVERSE)",
-      itemId: "WCL4-001K-01GD",
-      make: "Flint",
-      hsnCode: "3215",
-      qtyKg: 500,
-      rate: 240
-    }
-  ];
+  const poItems = Array.isArray(items) && items.length > 0 ? items : [];
 
   // Calculated Totals
   const totalQtyKg = poItems.reduce((acc, item) => acc + (parseFloat(item.qtyKg) || 0), 0);
@@ -266,7 +251,7 @@ export default function PurchaseOrderPDF({ poData, vendors = [], onClose }) {
                 </tr>
                 <tr>
                   <td className="label-col">Delivery Date</td>
-                  <td className="value-col">{deliveryDate}</td>
+                  <td className="value-col">{displayDeliveryDate}</td>
                   <td className="label-col">Amendment</td>
                   <td className="value-col">{amendmentLabel}{amendmentDate ? ` · ${amendmentDate}` : ''}</td>
                 </tr>
@@ -280,7 +265,7 @@ export default function PurchaseOrderPDF({ poData, vendors = [], onClose }) {
                   <td className="label-col">No of Items</td>
                   <td className="value-col">{poItems.length} SKUs</td>
                   <td className="label-col">Indent Date</td>
-                  <td className="value-col">{indentDate}</td>
+                  <td className="value-col">{displayIndentDate}</td>
                 </tr>
                 <tr>
                   <td className="label-col">Payment Terms</td>
@@ -298,7 +283,7 @@ export default function PurchaseOrderPDF({ poData, vendors = [], onClose }) {
                     </span>
                   </td>
                   <td className="label-col">Indent Number</td>
-                  <td className="value-col">{indentNumber}</td>
+                  <td className="value-col">{displayIndentNumber}</td>
                 </tr>
                 <tr>
                   <td className="label-col">Logistic Details</td>
@@ -383,6 +368,13 @@ export default function PurchaseOrderPDF({ poData, vendors = [], onClose }) {
                   </tr>
                 );
               })}
+              {poItems.length === 0 && (
+                <tr>
+                  <td colSpan="9" style={{ textAlign: 'center', padding: '12px', color: '#64748b' }}>
+                    No line items specified
+                  </td>
+                </tr>
+              )}
             </tbody>
             <tfoot>
               <tr>

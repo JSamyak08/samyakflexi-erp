@@ -54,8 +54,9 @@ import DeadlineReminderBanner from './DeadlineReminderBanner';
 import PrintingDeadlineSummaryCard from './PrintingDeadlineSummaryCard';
 import { canManageOrderDeadline, printingDeadlineReminderRows } from '../utils/orderDeadlineReminder';
 import { downloadOrderCsvReport, filterOrdersLikeManagement } from '../utils/orderCsvReport';
-import { saveOrderToSupabase, savePurchaseOrderToSupabase, fetchClients, getCachedOrderConfirmations, saveOrderConfirmationAmendment, loadDeletedBarcodes } from '../services/supabaseDataService';
+import { saveOrderToSupabase, savePurchaseOrderToSupabase, createConsolidatedPoWithIndentInSupabase, fetchClients, getCachedOrderConfirmations, saveOrderConfirmationAmendment, loadDeletedBarcodes } from '../services/supabaseDataService';
 import { getNextDocRefNumber } from '../services/settingsService';
+import { buildConsolidatedIndent, createConsolidatedPoWithIndentTransactional, indiaTodayIso } from '../utils/materialIndents';
 
 export default function OrderManagement({ 
   urlParams = {},
@@ -66,6 +67,7 @@ export default function OrderManagement({
   grns = [],
   purchaseOrders = [],
   onSavePurchaseOrder,
+  onSaveConsolidatedPoWithIndent,
   jobMasters = [],
   cylinders = [],
   currentUser,
@@ -1296,7 +1298,7 @@ export default function OrderManagement({
 
   const handleGenerateConsolidatedPO = async (e) => {
     e.preventDefault();
-    const vendorObj = vendors.find(v => v.id === selectedVendorId) || vendors[0];
+    const vendorObj = vendors.find(v => v.id === selectedVendorId) || vendors[0] || {};
     const poNo = `PO-2026-${100 + (orders || []).length * 10 + (selectedRequirements || []).length}`;
 
     const poItems = editablePoItems.map(item => {
@@ -1317,14 +1319,18 @@ export default function OrderManagement({
 
     const totalQtyKg = poItems.reduce((sum, it) => sum + (it.qtyKg || 0), 0);
     const subtotal = poItems.reduce((sum, it) => sum + (it.amount || 0), 0);
+    const todayStr = indiaTodayIso();
+    const orderIds = Array.from(new Set(poItems.map(it => it.orderId).filter(Boolean).map(String)));
+    const orderNames = Array.from(new Set((selectedRequirements || []).map(r => r?.jobName).filter(Boolean).map(String)));
 
     const poData = {
       id: poNo,
       poNumber: poNo,
       date: new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
-      poDate: new Date().toISOString().split('T')[0],
+      poDate: todayStr,
       vendor: vendorObj,
-      vendorName: vendorObj.companyName || vendorObj.name,
+      vendorId: vendorObj.id || null,
+      vendorName: vendorObj.companyName || vendorObj.name || 'Vendor',
       category: 'Film Substrates',
       items: poItems,
       totalQtyKg: totalQtyKg,
@@ -1337,25 +1343,50 @@ export default function OrderManagement({
       remarks: poRemarks,
       notes: poRemarks,
       source: `Consolidated Order Requirements (${selectedRequirements.length} lines)`,
-      linkedRequirements: Object.keys(selectedReqIds)
+      linkedOrderId: orderIds.length === 1 ? orderIds[0] : (orderIds.join(', ') || null),
+      linkedOrderName: orderNames.join(', ') || null,
+      linkedRequirements: Object.keys(selectedReqIds),
+      createdBy: loggedInActorLabel(currentUser)
     };
 
+    const indentDraft = buildConsolidatedIndent({
+      date: todayStr,
+      poNumber: poNo,
+      poDate: todayStr,
+      vendorName: poData.vendorName,
+      selectedRequirements,
+      editablePoItems,
+      selectedReqKeys: Object.keys(selectedReqIds),
+      currentUser,
+      department: 'Order Planning & Procurement',
+      remarks: poRemarks || `Consolidated order requirements (${selectedRequirements.length} lines) for ${poNo}`
+    });
+
+    let savedPo = poData;
     try {
-      if (onSavePurchaseOrder) await onSavePurchaseOrder(poData);
-      else await savePurchaseOrderToSupabase(poData);
+      const saveRpc = onSaveConsolidatedPoWithIndent
+        ? (poArg, indentArg) => onSaveConsolidatedPoWithIndent(poArg, indentArg)
+        : (poArg, indentArg) => createConsolidatedPoWithIndentInSupabase(poArg, indentArg);
+      const result = await createConsolidatedPoWithIndentTransactional({
+        poData,
+        indentDraft,
+        saveConsolidatedRpc: saveRpc
+      });
+      savedPo = result.po || poData;
     } catch (err) {
-      alert(`The purchase order was not saved: ${err.message || err}`);
+      alert(`The purchase order and material indent were not saved: ${err.message || err}`);
       return;
     }
 
     // Update PO status in orders state & database
+    const finalPoNumber = savedPo.poNumber || poNo;
     orders.forEach(order => {
       let orderUpdated = false;
       const existingReqs = getOrderMaterialRequirements(order);
       const updatedReqs = existingReqs.map(r => {
         if (selectedReqIds[requirementStockKey(order.id, r)]) {
           orderUpdated = true;
-          return { ...r, poIssued: true, poNumber: poNo };
+          return { ...r, poIssued: true, poNumber: finalPoNumber };
         }
         return r;
       });
@@ -1367,14 +1398,14 @@ export default function OrderManagement({
           materialRequirements: updatedReqs,
           rawMaterialRequirements: updatedReqs,
           poIssued: allIssued,
-          poNumber: poNo
+          poNumber: finalPoNumber
         });
       }
     });
 
     setIsPoModalOpen(false);
     setSelectedReqIds({});
-    setActivePoPdfData(poData);
+    setActivePoPdfData(savedPo);
   };
 
   const handleToggleHoldOrder = (order, e) => {
