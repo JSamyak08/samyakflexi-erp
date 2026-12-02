@@ -78,7 +78,7 @@ import {
 import { notifyGRNPendingQC, notifyGRNQCVarianceModified } from '../services/emailService';
 import { selectOverdueGrns, sendQcOverdueAlert } from '../services/qcEscalationDigest';
 
-import { sanitizeInventoryItem, sanitizeGRN, formatFilmItemName, allocateGrnNumber, allocateOrderIdFromServer, loadDeletedBarcodes, findDeletedBarcodeHits, previewInventoryItemDelete, deleteInwardQcInspection, setInventoryRollAvailability, fetchHistoricalInventoryRolls, findBarcodeConflictsInDatabase, formatBarcodeConflictMessage, generateFreshDatabaseBarcode, resolveMissingInventoryRolls } from '../services/supabaseDataService';
+import { sanitizeInventoryItem, sanitizeGRN, formatFilmItemName, allocateGrnNumber, allocateOrderIdFromServer, loadDeletedBarcodes, findDeletedBarcodeHits, previewInventoryItemDelete, deleteInwardQcInspection, setInventoryRollAvailability, fetchHistoricalInventoryRolls, fetchInventoryRollsByBarcodes, findBarcodeConflictsInDatabase, formatBarcodeConflictMessage, generateFreshDatabaseBarcode, resolveMissingInventoryRolls } from '../services/supabaseDataService';
 import { HISTORICAL_INVENTORY_ROLL_STATUSES } from '../utils/inventoryRollStatuses';
 import { grnInwardLedgerEntries, ledgerLineMatchesSearch, ledgerRowLink, ledgerRowRate, ledgerSearchText, rollBelongsOnItemLedger } from '../services/inventoryLedgerMatch';
 import { ledgerRollMeters, mapRollLedgerRow, materialCoveredByRollLedger, rollLedgerTransactions } from '../utils/rollLedger';
@@ -2275,7 +2275,9 @@ export default function InventoryManagement({
       plan,
       saveProductionRecord: onSaveProductionRecord,
       saveSfgGood: onSaveSFGGood,
-      saveInventoryRoll: onAddRoll
+      saveInventoryRoll: onAddRoll,
+      existingInventoryRolls: inventoryRolls,
+      resolveExistingRollBarcodes: (codes) => fetchInventoryRollsByBarcodes(codes)
     });
     setSelectedRollForBarcodeModal((plan.childInventoryRolls && plan.childInventoryRolls.length) ? plan.childInventoryRolls : plan.outputRolls);
     setIsSfgFgModalOpen(false);
@@ -3322,7 +3324,7 @@ export default function InventoryManagement({
     }
 
     // Pre-calculate individual roll/unit breakdown and barcodeId for each item
-    const preparedItemsBreakdown = itemsToSave.map((item, index) => {
+    const preparedItemsBreakdown = await Promise.all(itemsToSave.map(async (item, index) => {
       const i = index + 1;
       const itemGross = parseFloat(item.grossWeightKg) || 0;
       const itemTare = parseFloat(item.tareWeightKg) || 0;
@@ -3330,9 +3332,15 @@ export default function InventoryManagement({
       const itemLength = parseFloat(item.lengthMeters) || (isFilm ? calculateFilmRollLength(itemNet, grnWidthMm, grnMicron, grnFilmType) : null);
       const itemVendorRoll = (item.vendorRollNo || '').trim();
 
-      const barcodeId = unitCount > 1 
-        ? `${isFilm ? 'RM-BC' : 'CON-BC'}-${grnCode}-${i}` 
-        : generateBarcodeId(isFilm ? 'RM-BC' : 'CON-BC');
+      const prefix = isFilm ? 'RM-BC' : 'CON-BC';
+      const barcodeId = unitCount > 1
+        ? `${prefix}-${grnCode}-${i}`
+        : await generateFreshDatabaseBarcode({
+          existingRolls: inventoryRolls,
+          deletedBarcodes,
+          generator: generateBarcodeId,
+          prefix
+        });
 
       const itemRemarkVal = (item.itemRemarks || item.notes || grnItemRemarks || '').trim();
 
@@ -3350,9 +3358,14 @@ export default function InventoryManagement({
         metallocenePct: mPct,
         metallocene_pct: mPct
       };
-    });
+    }));
 
     const allBarcodes = preparedItemsBreakdown.map(b => b.barcodeId);
+    const preConflicts = await findBarcodeConflictsInDatabase(allBarcodes);
+    if (preConflicts.length > 0) {
+      alert(`🚫 BARCODE CONFLICT PREVENTED:\n\n${preConflicts.map((c) => formatBarcodeConflictMessage(c.barcode, c)).join('\n')}`);
+      return;
+    }
     const barcodeSummaryStr = allBarcodes.join(', ');
     const grnOverallRemark = (grnItemRemarks || '').trim();
 
@@ -3588,10 +3601,15 @@ export default function InventoryManagement({
       grnPoNo
     } = grnConfirmationModal.pendingData;
 
+    const previousBarcodeSet = new Set(
+      (previousRolls || [])
+        .map((r) => String(r.barcodeId || r.id || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
     const deletedHits = [];
     for (const roll of newRolls || []) {
       const code = roll.barcodeId || roll.barcode || roll.id;
-          const cached = findRetiredBarcode(deletedBarcodes, code);
+      const cached = findRetiredBarcode(deletedBarcodes, code);
       if (cached) {
         deletedHits.push(cached);
         continue;
@@ -3606,6 +3624,17 @@ export default function InventoryManagement({
     if (deletedHits.length) {
       alert(`These barcodes are Deleted and cannot be received on a GRN:\n${deletedHits.map((hit) => deletedBarcodeMessage(hit)).join('\n')}`);
       return;
+    }
+
+    const newInwardBarcodes = (newRolls || [])
+      .map((r) => String(r.barcodeId || r.barcode || r.id || '').trim())
+      .filter((code) => code && (mode !== 'edit' || !previousBarcodeSet.has(code.toLowerCase())));
+    if (newInwardBarcodes.length > 0) {
+      const conflicts = await findBarcodeConflictsInDatabase(newInwardBarcodes);
+      if (conflicts.length > 0) {
+        alert(`These barcodes already exist and cannot be overwritten on a GRN:\n${conflicts.map((c) => formatBarcodeConflictMessage(c.barcode, c)).join('\n')}`);
+        return;
+      }
     }
 
     const lots = Array.isArray(newInvItems) && newInvItems.length > 0
@@ -3685,24 +3714,42 @@ export default function InventoryManagement({
       grnLineItemId: roll.grnLineItemId || `${storedGRN.id || storedGRN.grnNo}-L1`,
       lineNo: roll.lineNo || 1
     }));
-    const keptBarcodes = new Set(rollsToStore.map((roll) => String(roll.barcodeId || roll.id)));
+    const keptBarcodes = new Set(rollsToStore.map((roll) => String(roll.barcodeId || roll.id).trim().toLowerCase()));
     const voidedRolls = mode === 'edit'
-      ? (previousRolls || []).filter((roll) => !keptBarcodes.has(String(roll.barcodeId || roll.id))).map((roll) => ({
+      ? (previousRolls || []).filter((roll) => !keptBarcodes.has(String(roll.barcodeId || roll.id).trim().toLowerCase())).map((roll) => ({
         ...roll,
         status: 'Void',
         qcStatus: 'Void',
         availableWeightKg: 0
       }))
       : [];
+    const rollsToUpsert = mode === 'edit'
+      ? [
+          ...voidedRolls,
+          ...rollsToStore.filter((roll) => previousBarcodeSet.has(String(roll.barcodeId || roll.id || '').trim().toLowerCase()))
+        ]
+      : [];
+    const newInwardRolls = mode === 'edit'
+      ? rollsToStore.filter((roll) => !previousBarcodeSet.has(String(roll.barcodeId || roll.id || '').trim().toLowerCase()))
+      : rollsToStore;
 
     // 4. Register EACH INDIVIDUAL roll/item with its own separate barcode into stock rolls/batches ledger
     try {
       if (onUpdateInventoryRolls) {
-        await onUpdateInventoryRolls([...voidedRolls, ...rollsToStore]);
+        if (rollsToUpsert.length > 0) {
+          await onUpdateInventoryRolls(rollsToUpsert, { insertOnly: false });
+        }
+        if (newInwardRolls.length > 0) {
+          await onUpdateInventoryRolls(newInwardRolls, { insertOnly: true, skipConflictCheck: true });
+        }
       } else {
-        for (const rollObj of rollsToStore) {
+        for (const rollObj of rollsToUpsert) {
+          if (rollObj.status === 'Void' && onUpdateRoll) await onUpdateRoll(rollObj);
+          else if (onAddRoll) await onAddRoll(rollObj, { insertOnly: false });
+        }
+        for (const rollObj of newInwardRolls) {
           if (onAddRoll) {
-            await onAddRoll(rollObj);
+            await onAddRoll(rollObj, { insertOnly: true, skipConflictCheck: true });
           }
         }
       }
@@ -4931,10 +4978,10 @@ export default function InventoryManagement({
         }
       }
 
-      // 2. Save newly added film rolls (insert-only: never overwrite historical rows)
+      // 2. Save newly added film rolls (insert-only; batch conflict check ran above)
       for (const addedRoll of plan.newRolls) {
         if (onAddRoll) {
-          await onAddRoll(addedRoll, { insertOnly: true });
+          await onAddRoll(addedRoll, { insertOnly: true, skipConflictCheck: true });
         }
       }
 
@@ -5255,10 +5302,17 @@ export default function InventoryManagement({
           alert(`These barcodes are already in stock, so nothing from this file was saved:\n${clashes.map((roll) => roll.barcodeId).join(', ')}\n\nOpen the file again so the preview can block those rows.`);
           return;
         }
+        const registryConflicts = await findBarcodeConflictsInDatabase(
+          payload.rolls.map((roll) => roll.barcodeId)
+        );
+        if (registryConflicts.length > 0) {
+          alert(`These barcodes conflict with existing or historical records, so nothing from this file was saved:\n${registryConflicts.map((c) => formatBarcodeConflictMessage(c.barcode, c)).join('\n')}`);
+          return;
+        }
         if (onUpdateInventoryRolls) {
-          await onUpdateInventoryRolls(payload.rolls);
+          await onUpdateInventoryRolls(payload.rolls, { insertOnly: true, skipConflictCheck: true });
         } else if (onAddRoll) {
-          for (const roll of payload.rolls) await onAddRoll(roll);
+          for (const roll of payload.rolls) await onAddRoll(roll, { insertOnly: true, skipConflictCheck: true });
         } else {
           throw new Error('Roll saving is not available.');
         }

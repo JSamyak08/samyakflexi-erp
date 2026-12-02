@@ -1118,9 +1118,27 @@ test('child roll metres are the printed metres shared by weight and are written 
     plan,
     saveProductionRecord: async () => ({ consumptionWarnings: [] }),
     saveSfgGood: async () => {},
-    saveInventoryRoll: async (roll) => { calls.push(roll.barcodeId); }
+    saveInventoryRoll: async (roll, opts) => { calls.push({ barcodeId: roll.barcodeId, insertOnly: opts?.insertOnly }); }
   });
-  assert.deepEqual(calls, ['SFG-PRN-A', 'SFG-PRN-B']);
+  assert.deepEqual(calls, [
+    { barcodeId: 'SFG-PRN-A', insertOnly: true },
+    { barcodeId: 'SFG-PRN-B', insertOnly: true }
+  ]);
+
+  // Re-saving an existing batch uses insertOnly=false for barcodes already in inventory_rolls (including historical) and insertOnly=true for newly added child rolls
+  const resaveCalls = [];
+  await commitSfgFgBatch({
+    plan,
+    saveProductionRecord: async () => ({ consumptionWarnings: [] }),
+    saveSfgGood: async () => {},
+    existingInventoryRolls: [],
+    resolveExistingRollBarcodes: async () => [{ barcodeId: 'SFG-PRN-A', status: 'Consumed' }],
+    saveInventoryRoll: async (roll, opts) => { resaveCalls.push({ barcodeId: roll.barcodeId, insertOnly: opts?.insertOnly }); }
+  });
+  assert.deepEqual(resaveCalls, [
+    { barcodeId: 'SFG-PRN-A', insertOnly: false },
+    { barcodeId: 'SFG-PRN-B', insertOnly: true }
+  ]);
 
   const opening = buildSfgFgBatchPlan(base({
     isOpeningBalance: true,

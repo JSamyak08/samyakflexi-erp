@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { supabase } from './services/supabaseClient';
 import { applyRemoteCompanyProfile, getCompanyProfile } from './services/companyProfile';
-import { 
+import {
   isReconciliationDue,
   DEFAULT_ROLE_PERMISSIONS,
   applyBarcodePermissionDefaults,
@@ -51,16 +51,16 @@ import {
   nextScheduleCopy,
   syncJobMasterStructure,
 } from './services/structureSync';
-import { 
-  LayoutDashboard, 
-  Calculator, 
-  ShoppingBag, 
-  Building2, 
+import {
+  LayoutDashboard,
+  Calculator,
+  ShoppingBag,
+  Building2,
   Briefcase,
-  Package, 
-  Layers, 
-  AlertTriangle, 
-  FileCheck, 
+  Package,
+  Layers,
+  AlertTriangle,
+  FileCheck,
   FileSpreadsheet,
   Users,
   Bell,
@@ -196,7 +196,7 @@ import { recordDispatchPackingConsumption } from './services/dispatchPacking';
 import { isSupabaseConfigured, checkSupabaseConnection, withTimeout } from './services/supabaseClient';
 import { cancelQcOverdueEscalationDigest } from './services/qcEscalationDigest';
 import { publishPrintingDeadlineDigest } from './services/printingDeadlineDigest';
-import { 
+import {
   fetchOrders, saveOrderToSupabase, deleteOrderFromSupabase, allocateOrderIdFromServer,
   fetchVendors, saveVendorToSupabase, deleteVendorFromSupabase,
   fetchInventory, saveInventoryItemToSupabase, saveInventoryBatchToSupabase, deleteInventoryItemFromSupabase, archiveInventoryItemsFromSupabase, reactivateInventoryItemsFromSupabase, writeOffInventoryItemsFromSupabase, sanitizeInventoryItem,
@@ -205,7 +205,7 @@ import {
   fetchProductionRecords, saveProductionRecordToSupabase, deleteProductionRecordFromSupabase,
   fetchUsers,
   fetchJobDataSheets, saveJobDataSheetToSupabase, deleteJobDataSheetFromSupabase,
-  fetchInventoryRolls, saveInventoryRollToSupabase, setInventoryRollAvailability, fetchRecordBalanceRolls, fetchRollConsumptionExceptions,
+  fetchInventoryRolls, saveInventoryRollToSupabase, saveNewBalanceRollToSupabase, persistSubstrateBalanceStep, setInventoryRollAvailability, fetchRecordBalanceRolls, fetchRollConsumptionExceptions,
   fetchDispatchShipments, saveDispatchShipmentToSupabase, deleteDispatchShipmentFromSupabase,
   fetchPrintingMachines, savePrintingMachineToSupabase, deletePrintingMachineFromSupabase,
   fetchProductionSchedules, saveProductionScheduleToSupabase, deleteProductionScheduleFromSupabase,
@@ -241,6 +241,7 @@ import {
   planDispatchRollDeductions,
   commitSequentialUpdates,
   applyCommittedByIndex,
+  consumePartialHeadline,
   assertAllSaved
 } from './services/guardedWrite';
 import { createDirectoryUser, updateDirectoryUser, deleteDirectoryUser } from './services/adminUserService';
@@ -1476,11 +1477,11 @@ export default function App() {
         const remember = (moduleKey, storageKey, value) => {
           if (allow(moduleKey)) safeLocalStorageSet(storageKey, value);
           else {
-            try { localStorage.removeItem(storageKey); } catch (e) {}
+            try { localStorage.removeItem(storageKey); } catch (e) { }
           }
         };
         cachesToDrop(accessMatrix, roleNames).forEach((key) => {
-          try { localStorage.removeItem(key); } catch (e) {}
+          try { localStorage.removeItem(key); } catch (e) { }
         });
         if (!hrAllowed && isMounted) {
           setEmployees([]);
@@ -1536,7 +1537,7 @@ export default function App() {
           loadedOrders = cleanOrders;
           remember('orders', 'samyak_cache_orders', cleanOrders);
 
-          const runningInDb = cleanOrders.find(o => 
+          const runningInDb = cleanOrders.find(o =>
             (o.status === 'In Production' || o.printingStatus === 'In Production') &&
             o.printingStartTime &&
             !o.printingEndTime &&
@@ -1839,7 +1840,7 @@ export default function App() {
           try {
             localStorage.removeItem('samyak_cache_audit_logs');
             localStorage.removeItem('samyak_erp_audit_logs');
-          } catch (e) {}
+          } catch (e) { }
         }
 
         // Process batch settings returned from single query
@@ -2283,7 +2284,7 @@ export default function App() {
 
   // Session comes only from Supabase Auth. A saved browser profile is not a login.
   useEffect(() => {
-    try { localStorage.removeItem('samyak_erp_current_user'); } catch (e) {}
+    try { localStorage.removeItem('samyak_erp_current_user'); } catch (e) { }
 
     if (!isSupaActive) {
       const stub = e2eStubUser();
@@ -2337,7 +2338,7 @@ export default function App() {
       const profile = await fetchSessionProfile();
       if (!mounted) return;
       if (!profile || profile.pending || profile.inactive) {
-        if (profile) await supabase.auth.signOut().catch(() => {});
+        if (profile) await supabase.auth.signOut().catch(() => { });
         setSessionProfile(null);
         setCurrentUser(null);
         setIsAuthenticated(false);
@@ -2352,7 +2353,7 @@ export default function App() {
     const { data: authListener } = supabase.auth.onAuthStateChange((event) => {
       if (!mounted) return;
       if (event === 'SIGNED_OUT') {
-        try { sessionStorage.removeItem('samyak_erp_ui_role_preview'); } catch (e) {}
+        try { sessionStorage.removeItem('samyak_erp_ui_role_preview'); } catch (e) { }
         setSessionProfile(null);
         setCurrentUser(null);
         setIsAuthenticated(false);
@@ -2398,7 +2399,7 @@ export default function App() {
     setSalaryAdvances([]);
     setSalaryPayments([]);
     ['samyak_cache_employees', 'samyak_cache_employee_attendance', 'samyak_cache_salary_advances', 'samyak_cache_salary_payments'].forEach((key) => {
-      try { localStorage.removeItem(key); } catch (e) {}
+      try { localStorage.removeItem(key); } catch (e) { }
     });
   };
 
@@ -2407,7 +2408,7 @@ export default function App() {
     try {
       localStorage.removeItem('samyak_erp_current_user');
       sessionStorage.removeItem('samyak_erp_ui_role_preview');
-    } catch (e) {}
+    } catch (e) { }
     setSessionProfile(null);
     setCurrentUser(null);
     setIsAuthenticated(false);
@@ -2437,7 +2438,7 @@ export default function App() {
     clearHrCache();
     setSfgGoods([]);
     setBarcodeRegistryRows([]);
-    try { localStorage.removeItem('samyak_cache_barcode_registry'); } catch (e) {}
+    try { localStorage.removeItem('samyak_cache_barcode_registry'); } catch (e) { }
 
     recoveryHandledRef.current = false;
     passwordRecoveryRef.current = false;
@@ -2731,8 +2732,8 @@ export default function App() {
 
     const unitStr = item.unit || 'Kg';
     const itemNameStr = item.itemName || `${item.filmType || ''} ${item.micron && item.micron !== '-' ? `${item.micron}µ` : ''}`.trim() || `${item.category || 'Store'} Item`;
-    const rateVal = unitPrice !== undefined && unitPrice !== null && !isNaN(parseFloat(unitPrice)) 
-      ? Number(unitPrice) 
+    const rateVal = unitPrice !== undefined && unitPrice !== null && !isNaN(parseFloat(unitPrice))
+      ? Number(unitPrice)
       : Number(item.unitPrice || item.purchaseRatePerKg || 0);
 
     // 1. Update Inventory State and Supabase
@@ -2846,7 +2847,7 @@ export default function App() {
     }
 
     let currentMaterials = Array.isArray(targetRecord.materialsList) ? [...targetRecord.materialsList] : [];
-    const matIdx = currentMaterials.findIndex(m => 
+    const matIdx = currentMaterials.findIndex(m =>
       (m.itemId && m.itemId === item.id) ||
       (m.itemName && m.itemName.toLowerCase().trim() === itemNameStr.toLowerCase().trim()) ||
       (m.filmType && m.filmType.toLowerCase().trim() === (item.filmType || item.itemName || '').toLowerCase().trim())
@@ -3422,7 +3423,7 @@ export default function App() {
     const endIso = endTime || endData.endTime || new Date().toISOString();
     const computedDurationMinutes = durationMinutes || endData.durationMinutes || (order.printingStartTime ? Math.max(1, Math.round((new Date(endIso).getTime() - new Date(order.printingStartTime).getTime()) / 60000)) : null);
     const durationFormatted = computedDurationMinutes ? (computedDurationMinutes >= 60 ? `${Math.floor(computedDurationMinutes / 60)}h ${computedDurationMinutes % 60}m` : `${computedDurationMinutes}m`) : 'Completed';
-    
+
     const actualMetersPrinted = parseFloat(endData.actualMetersPrinted) || parseFloat(order.targetMeters) || 0;
     const inkGsmInSpeed = Number.isFinite(parseFloat(endData.inkGsmInSpeed)) ? parseFloat(endData.inkGsmInSpeed) : null;
     const printedOutputKg = parseFloat(endData.printedOutputKg) || parseFloat(order.printLayerNetKg || order.quantityKg || order.quantity || order.orderQtyKg || 0);
@@ -3495,10 +3496,10 @@ export default function App() {
       const cleanRId = String(r.id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
       const cleanROrderId = String(r.orderId || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
       return cleanROrderId === cleanTargetOrderId ||
-             cleanRId === cleanTargetOrderId ||
-             r.orderId === order.id ||
-             r.id === order.id ||
-             (order.jobCode && r.jobCode && r.jobCode === order.jobCode);
+        cleanRId === cleanTargetOrderId ||
+        r.orderId === order.id ||
+        r.id === order.id ||
+        (order.jobCode && r.jobCode && r.jobCode === order.jobCode);
     });
     const sameName = productionRecords.filter(r => order.jobName && r.jobName && r.jobName.trim().toLowerCase() === order.jobName.trim().toLowerCase());
     const existingRec = byOrder[0] || (sameName.length === 1 ? sameName[0] : null);
@@ -3529,9 +3530,9 @@ export default function App() {
       printedOutputKg: finiteNumber(updatedOrder.printedOutputKg) ?? printedOutputKg,
       inputRollsList: updatedOrder.inputRollsList || endData.inputRollsList || baseRecord.inputRollsList || [],
       rollsBreakdown: endData.rollsBreakdown || baseRecord.rollsBreakdown || [],
-        outputRolls: endData.rollsBreakdown || baseRecord.outputRolls || [],
-        materialsList: baseRecord.materialsList || [],
-        totalInputConsumedKg: endData.totalInputConsumedKg || 0,
+      outputRolls: endData.rollsBreakdown || baseRecord.outputRolls || [],
+      materialsList: baseRecord.materialsList || [],
+      totalInputConsumedKg: endData.totalInputConsumedKg || 0,
       inputRollWidthMm: endData.inputRollWidthMm || null,
       isBiggerSize: endData.isBiggerSize || false,
       excessFilmWastageKg: endData.excessFilmWastageKg || 0,
@@ -3594,22 +3595,22 @@ export default function App() {
     }
     try {
       await handleSaveSchedule({
-      id: `SCHED-${order.id}`,
-      orderId: order.id,
-      jobName: order.jobName || '',
-      clientName: order.clientName || order.customerName || '',
-      machineId: order.machineId || 'UNASSIGNED',
-      shift: endData.shift || '',
-      scheduledDate: factoryCalendarDate(),
-      endTime: new Date(endIso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false }),
-      orderQtyKg: Number(order.quantityKg || order.quantity || order.orderQtyKg || 0),
-      widthMm: Number(order.widthMm || order.printWidthMm || 0),
-      micron: Number(order.micron) || null,
-      filmType: endData.printFilmType || order.printFilmType || order.filmType || '',
-      status: 'Completed',
-      priority: order.priority || 'Normal',
-      totalDurationMins: computedDurationMinutes || 0
-    });
+        id: `SCHED-${order.id}`,
+        orderId: order.id,
+        jobName: order.jobName || '',
+        clientName: order.clientName || order.customerName || '',
+        machineId: order.machineId || 'UNASSIGNED',
+        shift: endData.shift || '',
+        scheduledDate: factoryCalendarDate(),
+        endTime: new Date(endIso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false }),
+        orderQtyKg: Number(order.quantityKg || order.quantity || order.orderQtyKg || 0),
+        widthMm: Number(order.widthMm || order.printWidthMm || 0),
+        micron: Number(order.micron) || null,
+        filmType: endData.printFilmType || order.printFilmType || order.filmType || '',
+        status: 'Completed',
+        priority: order.priority || 'Normal',
+        totalDurationMins: computedDurationMinutes || 0
+      });
     } catch (error) {
       followUpError = followUpError || error;
     }
@@ -4010,7 +4011,7 @@ export default function App() {
     const targetJob = (cyl.jobName || '').trim().toLowerCase();
     const targetSku = (cyl.sku || '').trim().toLowerCase();
 
-    const existingOrder = (orders || []).find(o => 
+    const existingOrder = (orders || []).find(o =>
       (o.cylinderDetails && o.cylinderDetails.sku && o.cylinderDetails.sku.trim().toLowerCase() === targetSku) ||
       (o.jobName && targetJob && o.jobName.trim().toLowerCase() === targetJob)
     );
@@ -4335,7 +4336,8 @@ export default function App() {
     const rollId = newRoll.barcodeId || newRoll.id;
     const cleanRoll = { ...newRoll, id: rollId, barcodeId: rollId };
     const insertOnly = options?.insertOnly !== false;
-    await saveInventoryRollToSupabase(cleanRoll, { insertOnly });
+    const skipConflictCheck = options?.skipConflictCheck === true;
+    await saveInventoryRollToSupabase(cleanRoll, { insertOnly, skipConflictCheck });
     setInventoryRolls(prev => [cleanRoll, ...prev.filter(r => (r.barcodeId || r.id) !== rollId)]);
     logAudit('CREATE', 'Inventory Rolls', `Generated child roll barcode ${rollId} (${newRoll.netWeightKg} kg)`, rollId);
   };
@@ -4365,16 +4367,18 @@ export default function App() {
     logAudit('UPDATE', 'Inventory Rolls', `Updated roll barcode ${rollId} status to "${updatedRoll.status || updatedRoll.qcStatus}"`, rollId);
   };
 
-  const handleUpdateInventoryRolls = async (updatedRollsList) => {
+  const handleUpdateInventoryRolls = async (updatedRollsList, options = {}) => {
     if (!Array.isArray(updatedRollsList) || updatedRollsList.length === 0) return;
     requireDatabaseConnection('update inventory rolls');
+    const insertOnly = options?.insertOnly === true;
+    const skipConflictCheck = options?.skipConflictCheck === true;
     const saved = [];
     const failed = [];
     for (const roll of updatedRollsList) {
       const rollId = roll.barcodeId || roll.id;
       const cleanRoll = { ...roll, id: rollId, barcodeId: rollId };
       try {
-        await writeWithRetry(() => saveInventoryRollToSupabase(cleanRoll));
+        await writeWithRetry(() => saveInventoryRollToSupabase(cleanRoll, { insertOnly, skipConflictCheck }));
         saved.push(cleanRoll);
       } catch (error) {
         failed.push({ label: `inventory roll ${rollId}`, error });
@@ -4467,8 +4471,8 @@ export default function App() {
     }
 
     // 3. Synchronize to respective Job Production Record
-    const matchedRec = (productionRecords || []).find(r => 
-      (shipOrderId && String(r.orderId) === String(shipOrderId)) || 
+    const matchedRec = (productionRecords || []).find(r =>
+      (shipOrderId && String(r.orderId) === String(shipOrderId)) ||
       (shipJobName && (r.jobName || '').trim().toLowerCase() === shipJobName)
     );
 
@@ -4480,7 +4484,7 @@ export default function App() {
       const existingOutputRolls = Array.isArray(matchedRec.outputRolls) ? matchedRec.outputRolls : [];
       let remDispatchForRolls = totalDispatchNetKg;
       const updatedOutputRolls = skipStock ? existingOutputRolls : existingOutputRolls.map(or => {
-        const isMatch = shipmentItems.some(it => 
+        const isMatch = shipmentItems.some(it =>
           (it.barcodeId && (or.barcodeId === it.barcodeId || or.rollId === it.barcodeId)) ||
           (it.sourceFgBarcode && (or.barcodeId === it.sourceFgBarcode || or.rollId === it.sourceFgBarcode))
         );
@@ -5025,50 +5029,64 @@ export default function App() {
     const createdBalanceRolls = [];
     for (const balance of balancePlan) {
       try {
-        await writeWithRetry(() => setInventoryRollAvailability(balance.parentBarcodeId, {
-          availableWeightKg: 0,
-          status: balance.status
-        }));
-        setInventoryRolls(prev => prev.map(roll => (
-          (roll.barcodeId || roll.id) === balance.parentBarcodeId
-            ? { ...roll, availableWeightKg: 0, status: balance.status }
-            : roll
-        )));
-        if (!(balance.balanceKg > 0) || !balance.balanceBarcodeId) continue;
-        const parent = (inventoryRolls || []).find(roll => (roll.barcodeId || roll.id) === balance.parentBarcodeId);
-        const inwardDatetime = new Date().toISOString();
-        const balanceRoll = inheritBalanceDetails({
-          id: balance.balanceBarcodeId,
-          barcodeId: balance.balanceBarcodeId,
-          parentBarcodeId: balance.parentBarcodeId,
-          balanceRoll: true,
-          rollType: 'RAW_MATERIAL',
-          category: 'Raw Material (RM)',
-          itemId: balance.itemId || parent?.itemId || '',
-          itemName: parent?.itemName || '',
-          filmType: balance.filmType || parent?.filmType || '',
-          micron: balance.micron ?? parent?.micron ?? null,
-          widthMm: balance.widthMm ?? parent?.widthMm ?? null,
-          netWeightKg: balance.balanceKg,
-          availableWeightKg: balance.balanceKg,
-          grossWeightKg: balance.balanceKg,
-          orderId: balance.orderId || parent?.orderId || '',
-          jobName: balance.jobName || parent?.jobName || '',
-          jobCode: parent?.jobCode || '',
-          clientName: parent?.clientName || updatedSfgItem.clientName || '',
-          status: 'In Stock (RM)',
-          qcStatus: 'Approved',
-          inwardDatetime,
-          productionDate: inwardDatetime.split('T')[0],
-          locationBay: parent?.locationBay || 'RM Store - Substrate Rolls',
-          lengthMeters: substrateBalanceLengthMeters(balance, parent),
-          metadata: { balanceRoll: true, parentBarcodeId: balance.parentBarcodeId }
-        }, { rolls: inventoryRolls, inventory });
-        await writeWithRetry(() => saveInventoryRollToSupabase(balanceRoll));
-        createdBalanceRolls.push(balanceRoll);
-        setInventoryRolls(prev => [balanceRoll, ...prev.filter(roll => (roll.barcodeId || roll.id) !== balance.balanceBarcodeId)]);
+        let balanceRoll = null;
+        if (balance.balanceKg > 0 && balance.balanceBarcodeId) {
+          const parent = (inventoryRolls || []).find(roll => (roll.barcodeId || roll.id) === balance.parentBarcodeId);
+          const inwardDatetime = new Date().toISOString();
+          balanceRoll = inheritBalanceDetails({
+            id: balance.balanceBarcodeId,
+            barcodeId: balance.balanceBarcodeId,
+            parentBarcodeId: balance.parentBarcodeId,
+            balanceRoll: true,
+            rollType: 'RAW_MATERIAL',
+            category: 'Raw Material (RM)',
+            itemId: balance.itemId || parent?.itemId || '',
+            itemName: parent?.itemName || '',
+            filmType: balance.filmType || parent?.filmType || '',
+            micron: balance.micron ?? parent?.micron ?? null,
+            widthMm: balance.widthMm ?? parent?.widthMm ?? null,
+            netWeightKg: balance.balanceKg,
+            availableWeightKg: balance.balanceKg,
+            grossWeightKg: balance.balanceKg,
+            orderId: balance.orderId || parent?.orderId || '',
+            jobName: balance.jobName || parent?.jobName || '',
+            jobCode: parent?.jobCode || '',
+            clientName: parent?.clientName || updatedSfgItem.clientName || '',
+            status: 'In Stock (RM)',
+            qcStatus: 'Approved',
+            inwardDatetime,
+            productionDate: inwardDatetime.split('T')[0],
+            locationBay: parent?.locationBay || 'RM Store - Substrate Rolls',
+            lengthMeters: substrateBalanceLengthMeters(balance, parent),
+            metadata: { balanceRoll: true, parentBarcodeId: balance.parentBarcodeId }
+          }, { rolls: inventoryRolls, inventory });
+        }
+        await persistSubstrateBalanceStep({
+          balance,
+          balanceRoll,
+          saveBalanceRollFn: async (rollToInsert) => {
+            await writeWithRetry(() => saveNewBalanceRollToSupabase(rollToInsert));
+            createdBalanceRolls.push(rollToInsert);
+            setInventoryRolls(prev => [rollToInsert, ...prev.filter(roll => (roll.barcodeId || roll.id) !== balance.balanceBarcodeId)]);
+          },
+          markParentZeroFn: async (bal) => {
+            await writeWithRetry(() => setInventoryRollAvailability(bal.parentBarcodeId, {
+              availableWeightKg: 0,
+              status: bal.status
+            }));
+            setInventoryRolls(prev => prev.map(roll => (
+              (roll.barcodeId || roll.id) === bal.parentBarcodeId
+                ? { ...roll, availableWeightKg: 0, status: bal.status }
+                : roll
+            )));
+          }
+        });
       } catch (e) {
-        followUpFailures.push({ label: `substrate balance ${balance.parentBarcodeId}`, error: e });
+        followUpFailures.push({
+          label: `substrate balance ${balance.parentBarcodeId}`,
+          parentBarcodeId: balance.parentBarcodeId,
+          error: e
+        });
       }
     }
 
@@ -5088,8 +5106,8 @@ export default function App() {
     }
 
     // 6. Sync to Job's Production Record (Pre-fill Stage Quantities & Scrap Wastage)
-    let matchedRec = (productionRecords || []).find(r => 
-      (targetOrderId && String(r.orderId) === String(targetOrderId)) || 
+    let matchedRec = (productionRecords || []).find(r =>
+      (targetOrderId && String(r.orderId) === String(targetOrderId)) ||
       (r.jobName && (r.jobName || '').trim().toLowerCase() === targetJobName)
     );
 
@@ -5234,7 +5252,11 @@ export default function App() {
 
     logAudit('UPDATE', 'SFG Store', `Consumed ${logEntry.consumedKg} kg SFG from batch "${updatedSfgItem.sfgBatchCode}" for stage "${logEntry.targetProcess}". Remaining Balance: ${updatedSfgItem.availableKg} kg`, updatedSfgItem.sfgBatchCode);
     assertAllSaved(
-      `SFG consumption for ${updatedSfgItem.sfgBatchCode} was saved (${updatedSfgItem.availableKg} kg remaining). Do not submit this consumption again.`,
+      consumePartialHeadline({
+        sfgBatchCode: updatedSfgItem.sfgBatchCode,
+        availableKg: updatedSfgItem.availableKg,
+        followUpFailures
+      }),
       followUpFailures
     );
     return { ...(packingResult || {}), balanceRolls: createdBalanceRolls };
@@ -5302,7 +5324,7 @@ export default function App() {
   });
   if (showBootLoader) {
     return (
-      <Preloader 
+      <Preloader
         isReady={bootLoaderIsReady({ isAuthReady, isDataReady })}
         statusText={
           databaseStatus === 'checking'
@@ -5313,7 +5335,7 @@ export default function App() {
         }
         onComplete={() => {
           setIsSigningIn(false);
-        }} 
+        }}
       />
     );
   }
@@ -5322,29 +5344,29 @@ export default function App() {
   if (mustSetPassword || !isAuthenticated || !currentUser) {
     return (
       <div data-module="login" data-section={mustSetPassword ? 'recovery' : (routeInfo.section || 'signin')}>
-      <AuthScreen
-        onLogin={handleLogin}
-        recoveryMode={mustSetPassword}
-        linkError={authLinkError}
-        initialView={routeInfo.section === 'forgot-password' ? 'forgot_password' : 'signin'}
-        onViewChange={(mode) => {
-          const section = mode === 'forgot_password' ? 'forgot-password' : 'signin';
-          const href = pushSlugState('login', { section });
-          setRouteInfo({ tab: 'login', section, params: { section }, unknown: false, canonical: href });
-        }}
-        onPasswordUpdated={async () => {
-          recoveryHandledRef.current = true;
-          passwordRecoveryRef.current = false;
-          if (typeof window !== 'undefined') {
-            window.history.replaceState({ tab: 'dashboard' }, '', '/dashboard');
-          }
-          setMustSetPassword(false);
-          const profile = await fetchSessionProfile();
-          if (profile && !profile.pending && !profile.inactive) {
-            applyAuthenticatedProfile(profile);
-          }
-        }}
-      />
+        <AuthScreen
+          onLogin={handleLogin}
+          recoveryMode={mustSetPassword}
+          linkError={authLinkError}
+          initialView={routeInfo.section === 'forgot-password' ? 'forgot_password' : 'signin'}
+          onViewChange={(mode) => {
+            const section = mode === 'forgot_password' ? 'forgot-password' : 'signin';
+            const href = pushSlugState('login', { section });
+            setRouteInfo({ tab: 'login', section, params: { section }, unknown: false, canonical: href });
+          }}
+          onPasswordUpdated={async () => {
+            recoveryHandledRef.current = true;
+            passwordRecoveryRef.current = false;
+            if (typeof window !== 'undefined') {
+              window.history.replaceState({ tab: 'dashboard' }, '', '/dashboard');
+            }
+            setMustSetPassword(false);
+            const profile = await fetchSessionProfile();
+            if (profile && !profile.pending && !profile.inactive) {
+              applyAuthenticatedProfile(profile);
+            }
+          }}
+        />
       </div>
     );
   }
@@ -6036,16 +6058,16 @@ export default function App() {
           {/* Top Bar Active User & Logout Controls (ACCOUNT / ROLE SWITCHER) */}
           <div data-testid="app-header-user" className="app-header-user-actions">
             {/* Database Health Badge - Concise Icon & Status Dot */}
-            <div 
+            <div
               className="header-badge-db"
               onClick={() => runDatabaseHealthCheck()}
-              style={{ 
-                display: 'flex', 
-                alignItems: 'center', 
+              style={{
+                display: 'flex',
+                alignItems: 'center',
                 justifyContent: 'center',
-                gap: '5px', 
-                padding: '4px 8px', 
-                borderRadius: '20px', 
+                gap: '5px',
+                padding: '4px 8px',
+                borderRadius: '20px',
                 cursor: 'pointer',
                 minHeight: '32px',
                 background: databaseStatus === 'connected' ? '#ecfdf5' : (databaseStatus === 'checking' ? '#fef3c7' : '#fef2f2'),
@@ -6067,18 +6089,18 @@ export default function App() {
             </div>
 
             {/* PWA Role-Based Notifications Bell */}
-            <div 
+            <div
               data-testid="pwa-notifications-bell-desktop"
               className="header-badge-notifications"
               onClick={() => setIsNotificationsOpen(true)}
-              style={{ 
-                display: 'flex', 
-                alignItems: 'center', 
+              style={{
+                display: 'flex',
+                alignItems: 'center',
                 justifyContent: 'center',
                 position: 'relative',
-                gap: '6px', 
-                padding: '4px 10px', 
-                borderRadius: '20px', 
+                gap: '6px',
+                padding: '4px 10px',
+                borderRadius: '20px',
                 cursor: 'pointer',
                 minHeight: '32px',
                 background: pwaNotificationsData.unreadCount > 0 ? '#eff6ff' : '#f8fafc',
@@ -6113,8 +6135,8 @@ export default function App() {
             </div>
 
             <WeighingScaleWidget />
-            <div 
-              data-testid="active-user-control" 
+            <div
+              data-testid="active-user-control"
               className="active-user-control"
               title={`Active User: ${currentUser?.email || currentUser?.name || 'Select User'}`}
             >
@@ -6248,7 +6270,7 @@ export default function App() {
                 Welcome, {currentUser?.name || 'Printing Operator'}. Live press jobs, specifications, and execution queue.
               </p>
             </div>
-            <ProductionScheduler 
+            <ProductionScheduler
               orders={orders}
               inventory={inventory}
               inventoryRolls={inventoryRolls}
@@ -6256,7 +6278,7 @@ export default function App() {
               schedules={schedules}
               jobMasters={jobMasters}
               cylinders={cylinders}
-            inks={inks}
+              inks={inks}
               productionRecords={productionRecords}
               sfgGoods={sfgGoods}
               deliveryChallans={deliveryChallans}
@@ -6320,15 +6342,15 @@ export default function App() {
 
               {/* Average Ink Cost (100% Solid Equivalent) Card */}
               {canSeeInkCosting(currentUser) && (
-              <div className="glass-card stats-card" style={{ cursor: 'pointer', borderLeft: '4px solid #6366f1' }} onClick={() => handleTabChange('ink_management')}>
-                <span className="stats-title" style={{ color: '#4f46e5', fontWeight: '700' }}>Avg Ink Cost (100% Solid Eq.)</span>
-                <span className="stats-value" style={{ color: '#4f46e5', fontSize: '1.5rem', fontWeight: '800' }}>
-                  ₹ {Number(avgSolidEqInkCost || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} <span style={{ fontSize: '0.9rem', color: 'var(--text-muted)' }}>/ kg</span>
-                </span>
-                <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                  Based on solid content % across {(inks || []).length} active ink{(inks || []).length === 1 ? '' : 's'}
-                </span>
-              </div>
+                <div className="glass-card stats-card" style={{ cursor: 'pointer', borderLeft: '4px solid #6366f1' }} onClick={() => handleTabChange('ink_management')}>
+                  <span className="stats-title" style={{ color: '#4f46e5', fontWeight: '700' }}>Avg Ink Cost (100% Solid Eq.)</span>
+                  <span className="stats-value" style={{ color: '#4f46e5', fontSize: '1.5rem', fontWeight: '800' }}>
+                    ₹ {Number(avgSolidEqInkCost || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} <span style={{ fontSize: '0.9rem', color: 'var(--text-muted)' }}>/ kg</span>
+                  </span>
+                  <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                    Based on solid content % across {(inks || []).length} active ink{(inks || []).length === 1 ? '' : 's'}
+                  </span>
+                </div>
               )}
 
               {/* RBAC Protected Total Stock Purchase Valuation Card */}
@@ -6361,9 +6383,9 @@ export default function App() {
                 <span className="stats-value">
                   {scrapMetrics.formattedAvg}
                 </span>
-                <span style={{ 
-                  fontSize: '0.8rem', 
-                  fontWeight: '700', 
+                <span style={{
+                  fontSize: '0.8rem',
+                  fontWeight: '700',
                   color: scrapMetrics.momDirection === 'up' ? '#dc2626' : (scrapMetrics.momDirection === 'down' ? '#059669' : 'var(--text-secondary)'),
                   display: 'flex',
                   alignItems: 'center',
@@ -6440,17 +6462,17 @@ export default function App() {
                             </td>
                             <td>
                               <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
-                                <span 
-                                  style={{ 
-                                    padding: '3px 8px', 
-                                    borderRadius: '6px', 
-                                    fontSize: '0.74rem', 
-                                    fontWeight: '800', 
+                                <span
+                                  style={{
+                                    padding: '3px 8px',
+                                    borderRadius: '6px',
+                                    fontSize: '0.74rem',
+                                    fontWeight: '800',
                                     whiteSpace: 'nowrap',
                                     display: 'inline-flex',
                                     alignItems: 'center',
                                     gap: '4px',
-                                    ...stageInfo.badgeStyle 
+                                    ...stageInfo.badgeStyle
                                   }}
                                   title={`Current Stage: ${stageInfo.stage}`}
                                 >
@@ -6551,7 +6573,7 @@ export default function App() {
                         const unitStr = i.unit && i.unit !== '-' ? i.unit : (isFilm ? 'kg' : 'Pcs');
                         const displayName = i.itemName ||
                           (isFilm && i.filmType ? [i.filmType, (i.micron && i.micron !== '-') ? `${i.micron}µ` : ''].filter(Boolean).join(' ') : (i.filmType || `${category} Item`));
-                        
+
                         // Badge logic: Only film items with valid numeric micron show micron badge; other items show category/product type badge
                         const hasValidMicron = isFilm && i.micron && i.micron !== '-' && !isNaN(Number(i.micron));
 
@@ -6565,7 +6587,7 @@ export default function App() {
                               </>
                             );
                           }
-                          
+
                           // Doctor Blades & Wipers
                           if (category === 'Doctor Blades & Wipers' || category === 'Doctor Blades' || (i.itemName && i.itemName.toLowerCase().includes('blade'))) {
                             const gradeVal = i.grade || (i.filmType && i.filmType !== category && i.filmType !== 'PET' ? i.filmType : '');
@@ -6672,7 +6694,7 @@ export default function App() {
 
         {/* TAB: SALES MANAGEMENT & QUOTATION ENGINE */}
         {moduleOpen && activeTab === 'sales' && (
-          <SalesManagement 
+          <SalesManagement
             urlParams={urlParams}
             orders={orders}
             clients={clients}
@@ -6692,7 +6714,7 @@ export default function App() {
 
         {/* TAB: PRODUCTION RECORDS & APPROVAL FLOW */}
         {moduleOpen && activeTab === 'production_records' && !['job-data-sheets', 'sheet', 'sheet-new'].includes(routeInfo.section) && (
-          <ProductionRecordManagement 
+          <ProductionRecordManagement
             urlParams={urlParams}
             productionRecords={productionRecords}
             orders={orders}
@@ -6736,7 +6758,7 @@ export default function App() {
 
         {/* TAB: CLIENTS */}
         {moduleOpen && activeTab === 'clients' && (
-          <ClientManagement 
+          <ClientManagement
             urlParams={urlParams}
             clients={clients}
             orders={orders}
@@ -6751,7 +6773,7 @@ export default function App() {
 
         {/* TAB: JOB MASTER DIRECTORY */}
         {moduleOpen && activeTab === 'job_masters' && (
-          <JobMasterDirectory 
+          <JobMasterDirectory
             urlParams={urlParams}
             jobMasters={jobMasters}
             orders={orders}
@@ -6777,10 +6799,10 @@ export default function App() {
 
         {/* TAB 1: JOB PUNCHING & PRE-COSTING */}
         {moduleOpen && activeTab === 'job_punching' && (
-          <JobPunchingForm 
+          <JobPunchingForm
             key={selectedJobMasterForPunch?.id || urlParams.jobMasterId || (urlParams.view === 'ocns' || urlParams.section === 'ocns' ? 'ocns' : 'punch')}
-            onSaveOrder={handleAddOrder} 
-            onNavigateToDashboard={() => handleTabChange('dashboard')} 
+            onSaveOrder={handleAddOrder}
+            onNavigateToDashboard={() => handleTabChange('dashboard')}
             initialJobMasterData={selectedJobMasterForPunch || (jobMasters || []).find((job) => String(job.id) === String(urlParams.jobMasterId)) || null}
             clients={clients}
             jobMasters={jobMasters}
@@ -6802,9 +6824,9 @@ export default function App() {
 
         {/* TAB 2: ORDER MANAGEMENT */}
         {moduleOpen && activeTab === 'orders' && (
-          <OrderManagement 
+          <OrderManagement
             urlParams={urlParams}
-            orders={orders} 
+            orders={orders}
             clients={clients}
             vendors={vendors}
             inventory={inventory}
@@ -6819,7 +6841,7 @@ export default function App() {
             sfgGoods={sfgGoods}
             deliveryChallans={deliveryChallans}
             dispatchShipments={dispatchShipments}
-            onUpdateOrder={handleUpdateOrder} 
+            onUpdateOrder={handleUpdateOrder}
             onDeleteOrder={handleDeleteOrder}
             onUpdateCylinder={handleUpdateCylinder}
             onAddGRN={handleAddGRN}
@@ -6844,19 +6866,19 @@ export default function App() {
 
         {/* TAB 5: VENDOR MANAGEMENT */}
         {moduleOpen && activeTab === 'vendors' && (
-          <VendorManagement 
-            urlParams={urlParams} 
-            vendors={vendors} 
-            orders={orders} 
-            onAddVendor={handleAddVendor} 
-            onUpdateVendor={handleAddVendor} 
-            onDeleteVendor={handleDeleteVendor} 
+          <VendorManagement
+            urlParams={urlParams}
+            vendors={vendors}
+            orders={orders}
+            onAddVendor={handleAddVendor}
+            onUpdateVendor={handleAddVendor}
+            onDeleteVendor={handleDeleteVendor}
           />
         )}
 
         {/* TAB: PURCHASE ORDER MANAGEMENT */}
         {moduleOpen && activeTab === 'purchase_orders' && (
-          <PurchaseOrderManagement 
+          <PurchaseOrderManagement
             urlParams={urlParams}
             purchaseOrders={purchaseOrders}
             onAddPurchaseOrder={handleSavePurchaseOrder}
@@ -6883,7 +6905,7 @@ export default function App() {
         )}
 
         {moduleOpen && activeTab === 'inventory' && (
-          <InventoryManagement 
+          <InventoryManagement
             urlParams={urlParams}
             inventory={inventory}
             grns={grns}
@@ -6941,7 +6963,7 @@ export default function App() {
 
         {/* TAB: DEDICATED SFG STORE MANAGEMENT */}
         {moduleOpen && activeTab === 'sfg_store' && (
-          <SFGStoreManagement 
+          <SFGStoreManagement
             urlParams={urlParams}
             previewScrapItems={e2eScrapPreview?.rows || null}
             sfgGoods={sfgGoods}
@@ -6967,7 +6989,7 @@ export default function App() {
 
         {/* TAB: INK MASTER & COSTING */}
         {moduleOpen && activeTab === 'ink_management' && (
-          <InkManagement 
+          <InkManagement
             urlParams={urlParams}
             inks={inks}
             inventory={inventory}
@@ -6987,7 +7009,7 @@ export default function App() {
 
         {/* TAB: MATERIAL INDENTS & CONSUMABLE STORE */}
         {moduleOpen && activeTab === 'material_indents' && (
-          <ConsumablesAndIndents 
+          <ConsumablesAndIndents
             urlParams={urlParams}
             currentUser={currentUser}
             users={users}
@@ -7019,7 +7041,7 @@ export default function App() {
 
         {/* TAB: BOILER PELLET FUEL STOCK & CONSUMPTION */}
         {moduleOpen && activeTab === 'pellet_fuel' && (
-          <PelletFuelManagement 
+          <PelletFuelManagement
             urlParams={urlParams}
             currentUser={currentUser}
             userRole={currentUser?.role || ""}
@@ -7056,7 +7078,7 @@ export default function App() {
 
         {/* TAB: DISPATCH, DELIVERY CHALLAN & COA HUB */}
         {moduleOpen && activeTab === 'dispatch' && (
-          <DispatchManagement 
+          <DispatchManagement
             urlParams={urlParams}
             deliveryChallans={deliveryChallans}
             certificateOfAnalyses={certificateOfAnalyses}
@@ -7083,7 +7105,7 @@ export default function App() {
 
         {/* TAB 7: USER MANAGEMENT (RBAC) */}
         {moduleOpen && activeTab === 'user_management' && (
-          <UserManagement 
+          <UserManagement
             users={users}
             currentUser={currentUser}
             rolePermissions={rolePermissions}
@@ -7097,7 +7119,7 @@ export default function App() {
 
         {/* TAB: EMPLOYEE MANAGEMENT & PAYROLL HR */}
         {moduleOpen && activeTab === 'employees' && (
-          <EmployeeManagement 
+          <EmployeeManagement
             urlParams={urlParams}
             employees={employees}
             attendanceRecords={employeeAttendance}
@@ -7117,7 +7139,7 @@ export default function App() {
 
         {/* TAB 8: CYLINDER DATABASE & UTILISATION */}
         {moduleOpen && activeTab === 'cylinders' && (
-          <CylinderManagement 
+          <CylinderManagement
             urlParams={urlParams}
             cylinders={cylinders}
             inks={inks}
@@ -7141,7 +7163,7 @@ export default function App() {
 
         {/* TAB 9: PRINTING MACHINE PRODUCTION SCHEDULER */}
         {moduleOpen && activeTab === 'printing_scheduler' && (
-          <ProductionScheduler 
+          <ProductionScheduler
             orders={orders}
             inventory={inventory}
             inventoryRolls={inventoryRolls}
@@ -7209,7 +7231,7 @@ export default function App() {
 
         {/* TAB: SCRAP & WASTAGE ANALYSIS */}
         {moduleOpen && activeTab === 'scrap_analytics' && (
-          <ScrapWastageAnalysis 
+          <ScrapWastageAnalysis
             productionRecords={productionRecords}
             orders={orders}
             deliveryChallans={deliveryChallans}
@@ -7241,7 +7263,7 @@ export default function App() {
 
         {/* TAB: SYSTEM AUDIT LOGS (ADMIN ONLY) */}
         {moduleOpen && activeTab === 'audit_logs' && (
-          <AuditLogsManagement 
+          <AuditLogsManagement
             auditLogs={auditLogs}
             auditLogTotal={auditLogTotal}
             users={users}
@@ -7280,7 +7302,7 @@ export default function App() {
       </div>
 
       {/* Universal Barcode & 2D QR Inspector Modal */}
-      <UniversalBarcodeScannerModal 
+      <UniversalBarcodeScannerModal
         isOpen={isBarcodeScannerOpen}
         onClose={() => setIsBarcodeScannerOpen(false)}
         inventoryRolls={inventoryRolls}

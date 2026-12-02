@@ -18,6 +18,11 @@ import {
   fetchWithTruncationCheck,
   throwIfRowsTruncated
 } from '../src/utils/supabasePagination.js';
+import {
+  assertAllSaved,
+  consumePartialHeadline,
+  PartialSaveError
+} from '../src/services/guardedWrite.js';
 import { buildRollLineage } from '../src/utils/rollLineage.js';
 import {
   buildReconciliationRollRows,
@@ -494,4 +499,218 @@ test('Historical Consumed or Deleted barcodes cannot be added in Reconciliation 
   } finally {
     await close();
   }
+});
+
+test('Balance roll creation inserts -BAL before zeroing parent, avoids double-scan, and GRN/Bulk skip per-roll re-scans', async () => {
+  const { mod, close } = await loadDataService();
+  const {
+    saveInventoryRollToSupabase,
+    saveNewBalanceRollToSupabase,
+    persistSubstrateBalanceStep
+  } = mod;
+
+  const inventoryRollsTable = [
+    { barcode_id: 'RM-100-BAL', roll_type: 'RAW_MATERIAL', item_id: 'ITEM-PET', net_weight_kg: 30, available_weight_kg: 0, status: 'Consumed' }
+  ];
+  const deletedBarcodesTable = [
+    { barcode: 'RM-150-BAL', source_module: 'Raw Material', description: 'Deleted balance roll' }
+  ];
+  const barcodeRegistryTable = [
+    { barcode: 'RM-100-BAL', source_module: 'Raw Material', status: 'Consumed', source_table: 'inventory_rolls' },
+    { barcode: 'RM-150-BAL', source_module: 'Deleted', status: 'Deleted', source_table: 'deleted_barcodes' }
+  ];
+
+  let selectOps = 0;
+  const writeOps = { insert: [], upsert: [] };
+  const client = {
+    from(table) {
+      const tableRows = {
+        inventory_rolls: inventoryRollsTable,
+        deleted_barcodes: deletedBarcodesTable,
+        barcode_registry: barcodeRegistryTable
+      }[table] || [];
+      const state = { inFilters: [], ilikeFilter: null };
+      const api = {
+        select() {
+          selectOps += 1;
+          return api;
+        },
+        in(col, vals) { state.inFilters.push({ col, vals }); return api; },
+        ilike(col, pat) { state.ilikeFilter = { col, pat: String(pat || '').toLowerCase() }; return api; },
+        order() { return api; },
+        limit() {
+          const filtered = tableRows.filter((r) => !state.ilikeFilter || String(r[state.ilikeFilter.col] || '').toLowerCase() === state.ilikeFilter.pat);
+          return Promise.resolve({ data: filtered, error: null });
+        },
+        range(from, to) {
+          let filtered = [...tableRows];
+          for (const { col, vals } of state.inFilters) {
+            filtered = filtered.filter((r) => vals.includes(r[col]));
+          }
+          return Promise.resolve({ data: filtered.slice(from, to + 1), error: null });
+        },
+        insert(payload) {
+          writeOps.insert.push({ table, payload });
+          if (table === 'inventory_rolls') inventoryRollsTable.push(payload);
+          return Promise.resolve({ error: null });
+        },
+        upsert(payload) {
+          writeOps.upsert.push({ table, payload });
+          return Promise.resolve({ error: null });
+        }
+      };
+      return api;
+    }
+  };
+
+  try {
+    // 1. Historical Consumed or Deleted -BAL barcode must reject before any insert or upsert
+    await assert.rejects(
+      saveNewBalanceRollToSupabase(
+        { barcodeId: 'RM-100-BAL', parentBarcodeId: 'RM-100', itemId: 'ITEM-PET', netWeightKg: 25, availableWeightKg: 25 },
+        { client }
+      ),
+      /Consumed|already exists|cannot be reused or overwritten/i
+    );
+    await assert.rejects(
+      saveNewBalanceRollToSupabase(
+        { barcodeId: 'RM-150-BAL', parentBarcodeId: 'RM-150', itemId: 'ITEM-PET', netWeightKg: 25, availableWeightKg: 25 },
+        { client }
+      ),
+      /Deleted|cannot be reused or overwritten/i
+    );
+    assert.equal(writeOps.insert.length, 0);
+    assert.equal(writeOps.upsert.length, 0);
+
+    // 2. Fresh -BAL barcode runs ONE conflict check pass (no double-scan) and inserts without upserting
+    selectOps = 0;
+    await saveNewBalanceRollToSupabase(
+      { barcodeId: 'RM-200-BAL', parentBarcodeId: 'RM-200', itemId: 'ITEM-PET', netWeightKg: 25, availableWeightKg: 25 },
+      { client }
+    );
+    assert.equal(selectOps, 4, 'Expected single findBarcodeConflictsInDatabase pass (inventory in + ilike + deleted + registry)');
+    assert.equal(writeOps.insert.length, 1);
+    assert.equal(writeOps.insert[0].payload.barcode_id, 'RM-200-BAL');
+    assert.equal(writeOps.upsert.length, 0);
+
+    // 3. skipConflictCheck: true skips per-roll select re-scan while still using .insert() instead of .upsert()
+    selectOps = 0;
+    await saveInventoryRollToSupabase(
+      { barcodeId: 'RM-BATCH-01', itemId: 'ITEM-PET', netWeightKg: 30, availableWeightKg: 30 },
+      { insertOnly: true, skipConflictCheck: true, client }
+    );
+    assert.equal(selectOps, 0);
+    assert.equal(writeOps.insert.length, 2);
+    assert.equal(writeOps.upsert.length, 0);
+
+    // 4. persistSubstrateBalanceStep ordering & error handling:
+    // (a) -BAL insert fails -> parent is NEVER zeroed
+    const callOrderFailInsert = [];
+    await assert.rejects(
+      persistSubstrateBalanceStep({
+        balance: { parentBarcodeId: 'RM-300', balanceBarcodeId: 'RM-300-BAL', balanceKg: 15, status: 'Consumed' },
+        balanceRoll: { barcodeId: 'RM-300-BAL', netWeightKg: 15, availableWeightKg: 15 },
+        saveBalanceRollFn: async () => {
+          callOrderFailInsert.push('save_bal');
+          throw new Error('unique violation on RM-300-BAL');
+        },
+        markParentZeroFn: async () => {
+          callOrderFailInsert.push('zero_parent');
+        }
+      }),
+      /unique violation on RM-300-BAL/
+    );
+    assert.deepEqual(callOrderFailInsert, ['save_bal']);
+
+    // (b) -BAL insert succeeds, parent zeroing fails -> reports BOTH created -BAL and zeroing failure
+    const callOrderFailParent = [];
+    await assert.rejects(
+      persistSubstrateBalanceStep({
+        balance: { parentBarcodeId: 'RM-301', balanceBarcodeId: 'RM-301-BAL', balanceKg: 12, status: 'Consumed' },
+        balanceRoll: { barcodeId: 'RM-301-BAL', netWeightKg: 12, availableWeightKg: 12 },
+        saveBalanceRollFn: async () => { callOrderFailParent.push('save_bal'); },
+        markParentZeroFn: async () => {
+          callOrderFailParent.push('zero_parent');
+          throw new Error('network timeout');
+        }
+      }),
+      /Balance roll RM-301-BAL was created, but marking parent RM-301 at 0 kg failed: network timeout/
+    );
+    assert.deepEqual(callOrderFailParent, ['save_bal', 'zero_parent']);
+
+    // (c) Happy path inserts -BAL strictly BEFORE zeroing parent
+    const callOrderOk = [];
+    await persistSubstrateBalanceStep({
+      balance: { parentBarcodeId: 'RM-302', balanceBarcodeId: 'RM-302-BAL', balanceKg: 10, status: 'Consumed' },
+      balanceRoll: { barcodeId: 'RM-302-BAL', netWeightKg: 10, availableWeightKg: 10 },
+      saveBalanceRollFn: async () => { callOrderOk.push('save_bal'); },
+      markParentZeroFn: async () => { callOrderOk.push('zero_parent'); }
+    });
+    assert.deepEqual(callOrderOk, ['save_bal', 'zero_parent']);
+  } finally {
+    await close();
+  }
+
+  // 5. Verify InventoryManagement GRN create/edit/fallback, Reconciliation, Bulk import, and App.jsx wiring
+  const invSrc = fs.readFileSync(path.join(root, 'src/components/InventoryManagement.jsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(root, 'src/App.jsx'), 'utf8');
+
+  // GRN fallback mirrors primary path: rollsToUpsert (insertOnly: false) and newInwardRolls (insertOnly: true, skipConflictCheck: true)
+  assert.match(invSrc, /for \(const rollObj of rollsToUpsert\)[\s\S]*?onAddRoll\(rollObj,\s*\{\s*insertOnly:\s*false\s*\}\)/);
+  assert.match(invSrc, /for \(const rollObj of newInwardRolls\)[\s\S]*?onAddRoll\(rollObj,\s*\{\s*insertOnly:\s*true,\s*skipConflictCheck:\s*true\s*\}\)/);
+  // GRN primary & Bulk import skip redundant per-roll re-scans after batched check
+  assert.match(invSrc, /await onUpdateInventoryRolls\(newInwardRolls,\s*\{\s*insertOnly:\s*true,\s*skipConflictCheck:\s*true\s*\}\)/);
+  assert.match(invSrc, /await onUpdateInventoryRolls\(rollsToUpsert,\s*\{\s*insertOnly:\s*false\s*\}\)/);
+  assert.match(invSrc, /await onUpdateInventoryRolls\(payload\.rolls,\s*\{\s*insertOnly:\s*true,\s*skipConflictCheck:\s*true\s*\}\)/);
+  assert.match(invSrc, /await onAddRoll\(roll,\s*\{\s*insertOnly:\s*true,\s*skipConflictCheck:\s*true\s*\}\)/);
+  // App.jsx handleConsumeSFG uses persistSubstrateBalanceStep + saveNewBalanceRollToSupabase
+  assert.match(appSrc, /handleUpdateInventoryRolls\s*=\s*async\s*\(updatedRollsList,\s*options\s*=\s*\{\}\)/);
+  assert.match(appSrc, /await persistSubstrateBalanceStep\(/);
+  assert.match(appSrc, /saveNewBalanceRollToSupabase\(rollToInsert\)/);
+  assert.match(appSrc, /consumePartialHeadline\(/);
+
+  // 6. PartialSaveError wording when -BAL balance step fails vs other follow-ups
+  const balFailList = [{
+    label: 'substrate balance RM-300',
+    parentBarcodeId: 'RM-300',
+    error: new Error('Barcode "RM-300-BAL" already exists')
+  }];
+  let balErr = null;
+  try {
+    assertAllSaved(
+      consumePartialHeadline({ sfgBatchCode: 'SFG-1', availableKg: 10, followUpFailures: balFailList }),
+      balFailList
+    );
+  } catch (err) {
+    balErr = err;
+  }
+  assert.ok(balErr instanceof PartialSaveError);
+  const [firstLine, secondLine] = balErr.message.split('\n');
+  assert.equal(
+    firstLine,
+    'The balance roll for RM-300 was NOT saved. The parent roll is unchanged and its leftover kg is still available.'
+  );
+  assert.equal(
+    secondLine,
+    'The SFG consumption itself was saved. Do not submit it again. Create the balance roll again from the roll screen, or contact an admin.'
+  );
+  assert.match(balErr.message, /was NOT saved/);
+  assert.match(balErr.message, /parent roll is unchanged/);
+  assert.match(balErr.message, /Do not submit it again/);
+
+  // Other follow-ups (and post-insert parent-zeroing error) keep existing headline
+  const otherFailList = [{ label: 'production record', error: new Error('timeout') }];
+  assert.match(
+    consumePartialHeadline({ sfgBatchCode: 'SFG-1', availableKg: 10, followUpFailures: otherFailList }),
+    /^SFG consumption for SFG-1 was saved \(10 kg remaining\)\. Do not submit this consumption again\.$/
+  );
+  const postInsertFailList = [{
+    label: 'substrate balance RM-301',
+    parentBarcodeId: 'RM-301',
+    error: new Error('Balance roll RM-301-BAL was created, but marking parent RM-301 at 0 kg failed: timeout')
+  }];
+  assert.match(
+    consumePartialHeadline({ sfgBatchCode: 'SFG-1', availableKg: 10, followUpFailures: postInsertFailList }),
+    /^SFG consumption for SFG-1 was saved \(10 kg remaining\)\. Do not submit this consumption again\.$/
+  );
 });

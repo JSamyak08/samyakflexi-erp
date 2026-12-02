@@ -97,6 +97,24 @@ export async function commitSequentialUpdates(updates, saveFn, { attempts = 2 } 
   return { committed, failed };
 }
 
+export function consumePartialHeadline({ sfgBatchCode, availableKg, followUpFailures = [] } = {}) {
+  const balFailure = (followUpFailures || []).find(
+    (item) =>
+      String(item?.label || '').startsWith('substrate balance ') &&
+      !/was created,\s*but marking parent/i.test(String(item?.error?.message || ''))
+  );
+  if (balFailure) {
+    const parentCode =
+      String(balFailure.parentBarcodeId || '').trim() ||
+      String(balFailure.label || '').replace(/^substrate balance\s+/, '').trim();
+    return [
+      `The balance roll for ${parentCode} was NOT saved. The parent roll is unchanged and its leftover kg is still available.`,
+      'The SFG consumption itself was saved. Do not submit it again. Create the balance roll again from the roll screen, or contact an admin.'
+    ].join('\n');
+  }
+  return `SFG consumption for ${sfgBatchCode} was saved (${availableKg} kg remaining). Do not submit this consumption again.`;
+}
+
 export function assertAllSaved(completed, failed) {
   if (!failed || failed.length === 0) return;
   throw new PartialSaveError(unsavedItemsMessage({ completed, failed }), { completed, failed });
