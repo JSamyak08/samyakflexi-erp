@@ -14,6 +14,8 @@ const {
   evaluateLaminationCloseRule,
   inputRollMetersWarning,
   displayBalanceMetersForInput,
+  NCO_OH_RATIO,
+  pairedNcoOhKg,
   validateLaminationWorkspaceDraft,
 } = await import('../src/utils/laminationQueue.js');
 
@@ -344,5 +346,77 @@ test('Lamination UI preserves L-0 test hooks, disables L-2 commits, and never ex
   assert.match(workspaceSrc, /data-testid="lamination-pass-2-btn"/);
   assert.match(workspaceSrc, /data-testid="lamination-post-disabled-l1"/);
   assert.match(workspaceSrc, /data-testid="lamination-close-commit-disabled"/);
+  assert.match(workspaceSrc, /Default NCO:OH = 100:71 by weight \(editable\)\./);
+  assert.match(workspaceSrc, /pairedNcoOhKg\(/);
   assert.match(appSrc, /orders=\{orders\}[\s\S]*sfgGoods=\{sfgGoods\}[\s\S]*jobMasters=\{jobMasters\}/);
+});
+
+test('pairedNcoOhKg applies default 100:71 ratio, rounds to 3 decimals, and keeps manual overrides & invalid inputs safe', () => {
+  assert.deepEqual(NCO_OH_RATIO, { nco: 100, oh: 71 });
+
+  // NCO 10 -> OH 7.1
+  const fromNco = pairedNcoOhKg({ ncoKg: '10', ohKg: '', edited: 'nco' });
+  assert.equal(fromNco.ncoKg, '10');
+  assert.equal(fromNco.ohKg, '7.1');
+
+  // OH 7.1 -> NCO 10
+  const fromOh = pairedNcoOhKg({ ncoKg: '', ohKg: '7.1', edited: 'oh' });
+  assert.equal(fromOh.ncoKg, '10');
+  assert.equal(fromOh.ohKg, '7.1');
+
+  // Rounding to 3 decimals (12.345 * 71 / 100 = 8.76495 -> 8.765)
+  const rounded = pairedNcoOhKg({ ncoKg: '12.345', ohKg: '', edited: 'nco' });
+  assert.equal(rounded.ohKg, '8.765');
+
+  // Manual override of the other field is preserved
+  const ohOverride = pairedNcoOhKg({ ncoKg: '10', ohKg: '8.5', edited: 'oh' });
+  assert.equal(ohOverride.ohKg, '8.5');
+  assert.equal(ohOverride.ncoKg, '11.972');
+  const unknownEdited = pairedNcoOhKg({ ncoKg: '10', ohKg: '8.5', edited: 'none' });
+  assert.deepEqual(unknownEdited, { ncoKg: '10', ohKg: '8.5' });
+
+  // Invalid / negative / blank input leaves the other field untouched
+  const invalidNco = pairedNcoOhKg({ ncoKg: 'abc', ohKg: '7.1', edited: 'nco' });
+  assert.deepEqual(invalidNco, { ncoKg: 'abc', ohKg: '7.1' });
+
+  const negativeOh = pairedNcoOhKg({ ncoKg: '10', ohKg: '-2', edited: 'oh' });
+  assert.deepEqual(negativeOh, { ncoKg: '10', ohKg: '-2' });
+
+  const blankNco = pairedNcoOhKg({ ncoKg: '  ', ohKg: '7.1', edited: 'nco' });
+  assert.deepEqual(blankNco, { ncoKg: '  ', ohKg: '7.1' });
+});
+
+test('1-layer Reverse job with explicit Solventless Lamination routing still resolves laminationPasses = 0 and stays out of queue', () => {
+  const singleReverseExplicitLam = {
+    id: 'ORD-2026-199',
+    jobName: 'Single Layer Reverse Mistaken Routing',
+    clientName: 'Delta Packs',
+    orderQtyKg: 350,
+    printing: 'Reverse',
+    layers: [{ id: 1, filmType: 'PET', micron: 12 }],
+    processRouting: [
+      { id: 's1', operation: 'Rotogravure Printing', pass: 'Pass 1' },
+      { id: 's2', operation: 'Solventless Lamination', pass: 'Pass 1 (Layer 1 + Layer 2)' },
+      { id: 's3', operation: 'Slitting & Rewinding', pass: 'Single Pass' },
+    ],
+  };
+
+  const spec = resolveOrderLaminationSpec(singleReverseExplicitLam);
+  assert.equal(spec.laminationPasses, 0);
+
+  const queue = buildLaminationQueue({
+    orders: [singleReverseExplicitLam],
+    sfgGoods: [
+      {
+        id: 'SFG-PRT-199',
+        sfgBatchCode: 'SFG-PRT-199',
+        orderId: 'ORD-2026-199',
+        jobName: 'Single Layer Reverse Mistaken Routing',
+        sfgType: 'Printed Rolls',
+        totalNetKg: 300,
+        availableKg: 300,
+      },
+    ],
+  });
+  assert.deepEqual(queue, []);
 });

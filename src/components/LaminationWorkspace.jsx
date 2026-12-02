@@ -24,6 +24,7 @@ import {
   evaluateLaminationCloseRule,
   inputRollMetersWarning,
   laminationOrderDraftKey,
+  pairedNcoOhKg,
   resolveOrderLaminationSpec,
   validateLaminationWorkspaceDraft,
 } from '../utils/laminationQueue';
@@ -65,6 +66,7 @@ const WORKSPACE_LABELS = {
     ncoKg: 'NCO (kg)',
     ohKg: 'OH (kg)',
     totalAdhKg: 'Total Adhesive (kg)',
+    adhRatioHint: 'Default NCO:OH = 100:71 by weight (editable).',
     wasteTitle: 'Stage Wastage (0 allowed)',
     plainWasteKg: 'Plain Substrate Waste (kg)',
     lamWasteKg: 'Laminate Waste (kg)',
@@ -124,6 +126,7 @@ const WORKSPACE_LABELS = {
     ncoKg: 'NCO (किग्रा)',
     ohKg: 'OH (किग्रा)',
     totalAdhKg: 'कुल एडहेसिव (किग्रा)',
+    adhRatioHint: 'Default NCO:OH = 100:71 by weight (editable). / डिफ़ॉल्ट अनुपात 100:71 (बदल सकते हैं)।',
     wasteTitle: 'वेस्टेज (0 मान्य है)',
     plainWasteKg: 'प्लेन सब्सट्रेट वेस्ट (किग्रा)',
     lamWasteKg: 'लैमिनेट वेस्ट (किग्रा)',
@@ -942,11 +945,14 @@ export default function LaminationWorkspace({
               <input
                 type="number"
                 inputMode="decimal"
-                step="0.01"
+                step="0.001"
                 min="0"
                 disabled={!canEdit}
                 value={draft.ncoKg}
-                onChange={(e) => setDraft((p) => ({ ...p, ncoKg: e.target.value }))}
+                onChange={(e) => setDraft((p) => ({
+                  ...p,
+                  ...pairedNcoOhKg({ ncoKg: e.target.value, ohKg: p.ohKg, edited: 'nco' }),
+                }))}
                 style={{ width: '100%', minHeight: '48px', padding: '8px 12px', borderRadius: '8px', border: '1.5px solid #5eead4', fontSize: '1rem', fontWeight: '800' }}
               />
             </div>
@@ -955,11 +961,14 @@ export default function LaminationWorkspace({
               <input
                 type="number"
                 inputMode="decimal"
-                step="0.01"
+                step="0.001"
                 min="0"
                 disabled={!canEdit}
                 value={draft.ohKg}
-                onChange={(e) => setDraft((p) => ({ ...p, ohKg: e.target.value }))}
+                onChange={(e) => setDraft((p) => ({
+                  ...p,
+                  ...pairedNcoOhKg({ ncoKg: p.ncoKg, ohKg: e.target.value, edited: 'oh' }),
+                }))}
                 style={{ width: '100%', minHeight: '48px', padding: '8px 12px', borderRadius: '8px', border: '1.5px solid #5eead4', fontSize: '1rem', fontWeight: '800' }}
               />
             </div>
@@ -968,6 +977,9 @@ export default function LaminationWorkspace({
               <div style={{ minHeight: '48px', padding: '10px 12px', borderRadius: '8px', background: '#ffffff', border: '1.5px solid #a7f3d0', fontWeight: '900', fontSize: '1.05rem', color: '#065f46', display: 'flex', alignItems: 'center' }}>
                 {totalAdhesiveKg.toFixed(2)} kg
               </div>
+            </div>
+            <div style={{ gridColumn: '1 / -1', fontSize: '0.78rem', fontWeight: '700', color: '#0f766e' }}>
+              {t.adhRatioHint}
             </div>
           </div>
         </div>

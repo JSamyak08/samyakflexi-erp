@@ -17,6 +17,7 @@ import { normalizePrintingMode, resolveJobMasterPrinting } from './wastageAllowa
 
 export const LAMINATION_CLOSE_THRESHOLD_PCT = 90;
 export const LAMINATION_SHORT_CLOSE_ROLES = ['Admin', 'Plant Manager', 'Production Manager'];
+export const NCO_OH_RATIO = { nco: 100, oh: 71 };
 
 function round2(value) {
   const n = Number(value);
@@ -24,10 +25,48 @@ function round2(value) {
   return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
+function round3(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round((n + Number.EPSILON) * 1000) / 1000;
+}
+
 function finiteNumber(value) {
   if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Computes the paired NCO or OH adhesive kg from the default 100:71 weight ratio.
+ * When `edited` is `'nco'`, OH = round3(ncoKg * 71 / 100).
+ * When `edited` is `'oh'`, NCO = round3(ohKg * 100 / 71).
+ * Leaves the other field untouched when the edited value is blank, negative, or non-numeric.
+ */
+export function pairedNcoOhKg({ ncoKg = '', ohKg = '', edited = 'nco' } = {}) {
+  const rawNco = ncoKg === null || ncoKg === undefined ? '' : String(ncoKg);
+  const rawOh = ohKg === null || ohKg === undefined ? '' : String(ohKg);
+
+  if (edited === 'nco') {
+    const parsed = finiteNumber(ncoKg);
+    if (parsed === null || parsed < 0) {
+      return { ncoKg: rawNco, ohKg: rawOh };
+    }
+    const computedOh = round3((parsed * NCO_OH_RATIO.oh) / NCO_OH_RATIO.nco);
+    return { ncoKg: rawNco, ohKg: String(computedOh) };
+  }
+
+  if (edited === 'oh') {
+    const parsed = finiteNumber(ohKg);
+    if (parsed === null || parsed < 0) {
+      return { ncoKg: rawNco, ohKg: rawOh };
+    }
+    const computedNco = round3((parsed * NCO_OH_RATIO.nco) / NCO_OH_RATIO.oh);
+    return { ncoKg: String(computedNco), ohKg: rawOh };
+  }
+
+  return { ncoKg: rawNco, ohKg: rawOh };
 }
 
 function finitePositive(value) {
@@ -163,15 +202,12 @@ export function resolveOrderLaminationSpec(order, jobMasters = []) {
   )];
 
   let laminationPasses = 0;
-  if (printingMode === 'surface' && layers.length <= 1) {
+  if (layers.length === 1 || (printingMode === 'surface' && layers.length <= 1)) {
+    // Single-layer jobs (Reverse or Surface) never enter lamination, even if routing listed lam steps.
     laminationPasses = 0;
   } else if (explicitRouting) {
     // Even if explicit routing missed a step, UI caps at L1/L2 (<=2).
-    if (layers.length === 1 && routingLamSteps.length === 0) {
-      laminationPasses = 0;
-    } else {
-      laminationPasses = Math.min(2, routingLamSteps.length);
-    }
+    laminationPasses = Math.min(2, routingLamSteps.length);
   } else if (layers.length >= 3) {
     laminationPasses = 2;
   } else if (layers.length === 2) {
