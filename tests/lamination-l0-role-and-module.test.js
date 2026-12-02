@@ -35,6 +35,10 @@ const migrationSql = fs.readFileSync(
   path.join(root, 'supabase/migrations/20261204130000_lamination_role_and_module.sql'),
   'utf8',
 );
+const writeTightenSql = fs.readFileSync(
+  path.join(root, 'supabase/migrations/20261204140000_tighten_lamination_write_policies.sql'),
+  'utf8',
+);
 
 test('Lamination Operator role, module key, view-only boundaries, and defaults are registered cleanly', () => {
   assert.equal(SYSTEM_ROLES.includes('Lamination Operator'), true);
@@ -303,11 +307,13 @@ test('Migration 20261204130000 enforces Lamination Operator and role-by-role RLS
   await db.exec(mChecks);
   await db.exec(mRoleGates);
   await db.exec(migrationSql);
+  await db.exec(writeTightenSql);
 
   const stampBeforeSecondRun = await db.query(
     `SELECT role, permissions, updated_at FROM public.role_permissions ORDER BY role`,
   );
   await db.exec(migrationSql);
+  await db.exec(writeTightenSql);
   const stampAfterSecondRun = await db.query(
     `SELECT role, permissions, updated_at FROM public.role_permissions ORDER BY role`,
   );
@@ -351,12 +357,12 @@ test('Migration 20261204130000 enforces Lamination Operator and role-by-role RLS
     if (!byTable.has(row.tablename)) byTable.set(row.tablename, []);
     byTable.get(row.tablename).push(row);
   }
-  for (const [tbl, expectedMod] of [
-    ['inventory_rolls', 'material_indents'],
-    ['orders', 'job_punching'],
-    ['job_masters', 'cylinders'],
-    ['inventory', 'purchase_orders'],
-    ['printing_machines', 'printing_scheduler'],
+  for (const [tbl, expectedMod, allowLamWrite] of [
+    ['inventory_rolls', 'material_indents', true],
+    ['orders', 'job_punching', false],
+    ['job_masters', 'cylinders', false],
+    ['inventory', 'purchase_orders', false],
+    ['printing_machines', 'printing_scheduler', false],
   ]) {
     const pols = byTable.get(tbl) || [];
     const sel = pols.find((p) => p.cmd === 'SELECT');
@@ -364,9 +370,15 @@ test('Migration 20261204130000 enforces Lamination Operator and role-by-role RLS
     const upd = pols.find((p) => p.cmd === 'UPDATE');
     const del = pols.find((p) => p.cmd === 'DELETE');
     assert.ok(sel && sel.qual.includes('can_read_lamination') && sel.qual.includes(expectedMod), `${tbl} SELECT policy includes lamination read + existing modules`);
-    assert.ok(ins && ins.with_check.includes('can_edit_lamination') && ins.with_check.includes(expectedMod), `${tbl} INSERT policy includes lamination edit + existing modules`);
-    assert.ok(upd && upd.qual.includes('can_edit_lamination') && upd.with_check.includes('can_edit_lamination'), `${tbl} UPDATE policy includes lamination edit`);
-    assert.ok(del && del.qual.includes('can_edit_lamination'), `${tbl} DELETE policy includes lamination edit`);
+    if (allowLamWrite) {
+      assert.ok(ins && ins.with_check.includes('can_edit_lamination') && ins.with_check.includes(expectedMod), `${tbl} INSERT includes lamination edit + existing modules`);
+      assert.ok(upd && upd.qual.includes('can_edit_lamination') && upd.with_check.includes('can_edit_lamination'), `${tbl} UPDATE includes lamination edit`);
+      assert.ok(del && del.qual.includes('can_edit_lamination'), `${tbl} DELETE includes lamination edit`);
+    } else {
+      assert.ok(ins && !ins.with_check.includes('can_edit_lamination') && ins.with_check.includes(expectedMod), `${tbl} INSERT uses existing modules only (no can_edit_lamination)`);
+      assert.ok(upd && !upd.qual.includes('can_edit_lamination') && !upd.with_check.includes('can_edit_lamination'), `${tbl} UPDATE uses existing modules only`);
+      assert.ok(del && !del.qual.includes('can_edit_lamination'), `${tbl} DELETE uses existing modules only`);
+    }
   }
   for (const excluded of ['production_records', 'production_record_flags']) {
     const pols = byTable.get(excluded) || [];
@@ -425,6 +437,22 @@ test('Migration 20261204130000 enforces Lamination Operator and role-by-role RLS
 
   await assert.rejects(
     db.query(`INSERT INTO public.sfg_goods (id, sfg_batch_code) VALUES ('SFG-2', 'SFG-BC-2')`),
+    /row-level security/i,
+  );
+  await assert.rejects(
+    db.query(`INSERT INTO public.orders (id) VALUES ('ORD-LAM-DENY')`),
+    /row-level security/i,
+  );
+  await assert.rejects(
+    db.query(`INSERT INTO public.job_masters (id) VALUES ('JM-LAM-DENY')`),
+    /row-level security/i,
+  );
+  await assert.rejects(
+    db.query(`INSERT INTO public.inventory (id) VALUES ('INV-LAM-DENY')`),
+    /row-level security/i,
+  );
+  await assert.rejects(
+    db.query(`INSERT INTO public.printing_machines (id) VALUES ('PM-LAM-DENY')`),
     /row-level security/i,
   );
   await db.query(`INSERT INTO public.inventory_rolls (id, barcode_id) VALUES ('ROLL-2', 'LAM-BC-2')`);

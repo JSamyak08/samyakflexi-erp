@@ -427,15 +427,17 @@ $seed$;
 
 -- 7. Allow lamination module access on rolls and queue metadata tables without
 --    widening production_records, production_record_flags, or SFG store writes.
---    Replaces the five *_access policies directly (the older table policy helper
---    was dropped in 20261024023000_auth_rls_lockdown.sql) so reads allow
---    can_any(...) OR private.can_read_lamination() (including Store Manager 'view')
---    while writes require can_any(...) OR private.can_edit_lamination().
+--    Replaces the five *_access policies directly so reads allow
+--    can_any(...) OR private.can_read_lamination() (including Store Manager 'view'),
+--    writes on inventory_rolls allow can_any(...) OR private.can_edit_lamination(),
+--    and writes on orders, job_masters, inventory, and printing_machines require
+--    can_any(<existing modules>) only (read-only for Lamination Operator / Store Manager).
 DO $rls$
 DECLARE
   pol record;
   spec record;
   mod_array text;
+  write_expr text;
 BEGIN
   IF to_regprocedure('private.can_any(text[])') IS NULL
      OR to_regprocedure('private.can_read_lamination()') IS NULL
@@ -447,12 +449,12 @@ BEGIN
   FOR spec IN
     SELECT * FROM (
       VALUES
-        ('inventory_rolls',   ARRAY['inventory','material_indents','production_records','printing_scheduler']::text[]),
-        ('orders',            ARRAY['orders','job_punching','sales','production_records','printing_scheduler']::text[]),
-        ('job_masters',       ARRAY['job_masters','job_punching','orders','cylinders','printing_scheduler']::text[]),
-        ('inventory',         ARRAY['inventory','material_indents','purchase_orders','production_records','printing_scheduler']::text[]),
-        ('printing_machines', ARRAY['printing_scheduler','production_records']::text[])
-    ) AS specs(tbl, mods)
+        ('inventory_rolls',   ARRAY['inventory','material_indents','production_records','printing_scheduler']::text[], true),
+        ('orders',            ARRAY['orders','job_punching','sales','production_records','printing_scheduler']::text[], false),
+        ('job_masters',       ARRAY['job_masters','job_punching','orders','cylinders','printing_scheduler']::text[], false),
+        ('inventory',         ARRAY['inventory','material_indents','purchase_orders','production_records','printing_scheduler']::text[], false),
+        ('printing_machines', ARRAY['printing_scheduler','production_records']::text[], false)
+    ) AS specs(tbl, mods, allow_lam_write)
   LOOP
     IF to_regclass('public.' || spec.tbl) IS NULL THEN
       CONTINUE;
@@ -461,6 +463,12 @@ BEGIN
     SELECT 'ARRAY[' || string_agg(quote_literal(k), ',') || ']::text[]'
       INTO mod_array
     FROM unnest(spec.mods) AS u(k);
+
+    IF spec.allow_lam_write THEN
+      write_expr := format('private.can_any(%s) OR private.can_edit_lamination()', mod_array);
+    ELSE
+      write_expr := format('private.can_any(%s)', mod_array);
+    END IF;
 
     EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', spec.tbl);
 
@@ -481,25 +489,25 @@ BEGIN
     );
 
     EXECUTE format(
-      'CREATE POLICY %I ON public.%I FOR INSERT TO authenticated WITH CHECK (private.can_any(%s) OR private.can_edit_lamination())',
+      'CREATE POLICY %I ON public.%I FOR INSERT TO authenticated WITH CHECK (%s)',
       spec.tbl || '_insert',
       spec.tbl,
-      mod_array
+      write_expr
     );
 
     EXECUTE format(
-      'CREATE POLICY %I ON public.%I FOR UPDATE TO authenticated USING (private.can_any(%s) OR private.can_edit_lamination()) WITH CHECK (private.can_any(%s) OR private.can_edit_lamination())',
+      'CREATE POLICY %I ON public.%I FOR UPDATE TO authenticated USING (%s) WITH CHECK (%s)',
       spec.tbl || '_update',
       spec.tbl,
-      mod_array,
-      mod_array
+      write_expr,
+      write_expr
     );
 
     EXECUTE format(
-      'CREATE POLICY %I ON public.%I FOR DELETE TO authenticated USING (private.can_any(%s) OR private.can_edit_lamination())',
+      'CREATE POLICY %I ON public.%I FOR DELETE TO authenticated USING (%s)',
       spec.tbl || '_delete',
       spec.tbl,
-      mod_array
+      write_expr
     );
   END LOOP;
 END
