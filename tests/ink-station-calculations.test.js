@@ -1,12 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   autoGenerateColorTag,
   calculateSolidEquivalentRate,
   calculateStationInksMetrics,
   calculateRollMeters,
   calculateStageWastage,
-  isStationActive
+  extractStationColorNames,
+  isStationActive,
+  reorderStationInks,
+  resolveStationInkId,
+  syncStationInksFields
 } from '../src/utils/inkStationCalculations.js';
 import { calculateJobRawMaterials } from '../src/factoryStore.js';
 
@@ -246,4 +252,91 @@ test('calculateJobRawMaterials uses settings fallback rate when stationWiseInks 
     solventPricePerKg: 150
   });
   assert.equal(resultWithStations.inkDetails.rate, 1188.1);
+});
+
+test('reorderStationInks reorders stations and renumbers stationNo sequentially while preserving ink metadata', () => {
+  const initial = [
+    { stationNo: 1, stationNumber: 1, shade: 'GF Orange', itemCode: '3H-ORA', company: 'Hi Tech', solidContentPct: 20, pricePerKg: 304 },
+    { stationNo: 2, stationNumber: 2, shade: 'Flint White', itemCode: 'WC-55B', company: 'Flint Ink', solidContentPct: 42, pricePerKg: 255 },
+    { stationNo: 3, stationNumber: 3, shade: 'GF Black', itemCode: '8H-BLK', company: 'Hi Tech', solidContentPct: 21, pricePerKg: 238 }
+  ];
+
+  // Move Station 3 (index 2) to Station 1 (index 0)
+  const movedUp = reorderStationInks(initial, 2, 0);
+  assert.deepEqual(movedUp.map((s) => s.stationNo), [1, 2, 3]);
+  assert.deepEqual(movedUp.map((s) => s.stationNumber), [1, 2, 3]);
+  assert.deepEqual(movedUp.map((s) => s.shade), ['GF Black', 'GF Orange', 'Flint White']);
+  assert.deepEqual(movedUp.map((s) => s.itemCode), ['8H-BLK', '3H-ORA', 'WC-55B']);
+
+  // Move Station 1 (index 0) down to Station 2 (index 1)
+  const swapped = reorderStationInks(movedUp, 0, 1);
+  assert.deepEqual(swapped.map((s) => s.stationNo), [1, 2, 3]);
+  assert.deepEqual(swapped.map((s) => s.shade), ['GF Orange', 'GF Black', 'Flint White']);
+
+  // Out of bounds / no-op keeps order & sequential numbering intact
+  const noop = reorderStationInks(initial, -1, 2);
+  assert.deepEqual(noop.map((s) => s.shade), ['GF Orange', 'Flint White', 'GF Black']);
+});
+
+test('resolveStationInkId, extractStationColorNames, and syncStationInksFields support picker resolution and bidirectional sync', () => {
+  const masterInks = [
+    { id: 'ink-1', shade: 'GF Orange', productCode: '3H-ORA-12' },
+    { id: 'ink-2', shade: 'Flint White', productCode: 'WC-55B' }
+  ];
+
+  assert.equal(resolveStationInkId({ inkId: 'ink-2', shade: 'Flint White' }, masterInks), 'ink-2');
+  assert.equal(resolveStationInkId({ itemCode: '3H-ORA-12', shade: '' }, masterInks), 'ink-1');
+  assert.equal(resolveStationInkId({ shade: 'flint white' }, masterInks), 'ink-2');
+  assert.equal(resolveStationInkId({ shade: 'Unlisted Custom Gold', itemCode: 'CG-99' }, masterInks), '');
+
+  const updatedStations = [
+    { stationNo: 1, shade: 'Flint White', itemCode: 'WC-55B' },
+    { stationNo: 2, shade: '-- Select from Ink Master --' },
+    { stationNo: 3, shade: 'GF Orange', itemCode: '3H-ORA-12' }
+  ];
+  assert.deepEqual(extractStationColorNames(updatedStations), ['Flint White', 'GF Orange']);
+
+  const synced = syncStationInksFields(
+    { stationWiseInks: updatedStations, cylinderColors: ['Old Orange', 'Old White'] },
+    { stationWiseInks: [{ stationNo: 1, shade: 'Old Orange' }], cylinderColors: ['Old Orange'] }
+  );
+  assert.equal(synced.stationWiseInks.length, 3);
+  assert.deepEqual(synced.cylinderColors, ['Flint White', 'GF Orange']);
+
+  // Unpopulated source preserves populated target stations cleanly
+  const preserved = syncStationInksFields(
+    { stationWiseInks: [] },
+    { stationWiseInks: updatedStations, cylinderColors: ['Flint White', 'GF Orange'] }
+  );
+  assert.equal(preserved.stationWiseInks.length, 3);
+  assert.deepEqual(preserved.cylinderColors, ['Flint White', 'GF Orange']);
+});
+
+test('StationWiseInksManager uses SearchableSelect, readable column widths, and drag-reorder auto-save across Job Master & Cylinder Job Card', () => {
+  const root = path.resolve(import.meta.dirname, '..');
+  const managerSrc = fs.readFileSync(path.join(root, 'src/components/StationWiseInksManager.jsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(root, 'src/App.jsx'), 'utf8');
+  const jobCardSrc = fs.readFileSync(path.join(root, 'src/CylinderJobCardForm.jsx'), 'utf8');
+  const jobMasterDirSrc = fs.readFileSync(path.join(root, 'src/components/JobMasterDirectory.jsx'), 'utf8');
+
+  // Searchable dropdown instead of raw <select>, with readable column & input sizing
+  assert.match(managerSrc, /import SearchableSelect from '\.\/SearchableSelect'/);
+  assert.match(managerSrc, /<SearchableSelect[\s\S]*?portal=\{true\}[\s\S]*?dropdownWidth=\{440\}/);
+  assert.doesNotMatch(managerSrc, /<select\b/);
+  assert.match(managerSrc, /minWidth:\s*'250px'[\s\S]*?Ink Shade \/ Master Picker/);
+  assert.match(managerSrc, /minWidth:\s*'140px'[\s\S]*?Item Code/);
+  assert.match(managerSrc, /minWidth:\s*'125px'/);
+
+  // Drag-and-drop sequence editor + auto-save
+  assert.match(managerSrc, /reorderStationInks/);
+  assert.match(managerSrc, /draggable=\{!readOnly\}/);
+  assert.match(managerSrc, /onDrop=\{/);
+  assert.match(managerSrc, /persistStationsSave\([\s\S]*?isAutoSave:\s*true/);
+
+  // Bidirectional Job Master <-> Cylinder sync & persisted StationWiseInksManager saves in both places
+  assert.match(appSrc, /syncStationInksFields\(cyl,\s*base\)/);
+  assert.match(appSrc, /syncStationInksFields\(jobMaster,\s*cyl\)/);
+  assert.match(jobCardSrc, /saveJobMasterToSupabase\(updatedJM\)/);
+  assert.match(jobCardSrc, /saveCylinderToSupabase\(updatedCyl\)/);
+  assert.match(jobMasterDirSrc, /if \(editingJob\?\.id\)[\s\S]*?stationWiseInks:\s*updatedStations/);
 });

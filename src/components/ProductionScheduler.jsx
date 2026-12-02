@@ -41,6 +41,7 @@ import StorageImage from './StorageImage';
 import { openArtworkViewer } from '../services/supabaseStorageService';
 import { displayArtworkUrl } from '../utils/cylinderArtwork';
 import StationWiseInksManager from './StationWiseInksManager';
+import { extractStationColorNames } from '../utils/inkStationCalculations';
 import { getMaterialCostSettings } from '../services/settingsService';
 import { saveJobMasterToSupabase, saveCylinderToSupabase, fetchInks } from '../services/supabaseDataService';
 import { 
@@ -372,9 +373,7 @@ export default function ProductionScheduler({
   const handleSaveStationInksFromRun = async (updatedStations) => {
     if (!activeRunningJob) return;
 
-    const colorNames = (updatedStations || [])
-      .map(s => String(s.shade || s.shadeName || s.colorName || '').trim())
-      .filter(name => Boolean(name) && !name.startsWith('--') && !/^station\s*\d+$/i.test(name) && !/^color\s*\d+$/i.test(name));
+    const colorNames = extractStationColorNames(updatedStations);
     const updatedJob = {
       ...activeRunningJob,
       stationWiseInks: updatedStations,

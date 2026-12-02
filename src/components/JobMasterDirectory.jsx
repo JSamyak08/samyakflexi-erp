@@ -46,6 +46,7 @@ import { calculateUtilisation, parseGsmValue, getJobPrintedQtyKg, productionReco
 import { FILM_DENSITIES, isLDFilm, getFilmSlitWidth, isMetalloceneEligibleFilm, METALLOCENE_OPTIONS } from '../factoryStore';
 import CylinderJobCardForm from '../CylinderJobCardForm';
 import StationWiseInksManager from './StationWiseInksManager';
+import { extractStationColorNames } from '../utils/inkStationCalculations';
 import { getMaterialCostSettings } from '../services/settingsService';
 import { canSeeInkCosting } from '../utils/inkCostVisibility';
 import { saveJobMasterToSupabase, saveCylinderToSupabase } from '../services/supabaseDataService';
@@ -1154,7 +1155,7 @@ export default function JobMasterDirectory({
         cylinderSku: skuCode.trim(),
         cylinderCost: formatInrAmount(cylinderCost) || '₹ 0.00',
         stationWiseInks,
-        cylinderColors: stationWiseInks.map(s => s.shadeName).filter(Boolean),
+        cylinderColors: extractStationColorNames(stationWiseInks),
         colorsCount: stationWiseInks.length > 0 ? stationWiseInks.length : (parseInt(colorsCount) || 6),
         engravuresName,
         costBorneBy,
@@ -1185,7 +1186,7 @@ export default function JobMasterDirectory({
               specialInstructions: updatedJobMaster.specialInstructions,
               printing: updatedJobMaster.printing,
               stationWiseInks,
-              cylinderColors: stationWiseInks.map(s => s.shadeName).filter(Boolean),
+              cylinderColors: extractStationColorNames(stationWiseInks),
               colorsCount: stationWiseInks.length > 0 ? stationWiseInks.length : (parseInt(colorsCount) || 6)
             });
           } catch (err) {
@@ -1966,9 +1967,32 @@ export default function JobMasterDirectory({
                     solventPricePerKg={getMaterialCostSettings()?.solventPricePerKg || 150}
                     fallbackInkRate={getMaterialCostSettings()?.liquidInkPrice || 1500}
                     showInkCost={canSeeInkCosting(currentUser)}
-                    onSave={(updatedStations) => {
+                    onSave={async (updatedStations) => {
                       setStationWiseInks(updatedStations);
                       setColorsCount(updatedStations.length);
+                      const editingJob = editingJobId ? jobMasters.find(j => j.id === editingJobId) : null;
+                      if (editingJob?.id) {
+                        const colorNames = extractStationColorNames(updatedStations);
+                        const updatedJM = {
+                          ...editingJob,
+                          stationWiseInks: updatedStations,
+                          cylinderColors: colorNames,
+                          colorsCount: updatedStations.length
+                        };
+                        if (selectedJob && selectedJob.id === editingJob.id) {
+                          setSelectedJob(prev => prev ? {
+                            ...prev,
+                            stationWiseInks: updatedStations,
+                            cylinderColors: colorNames,
+                            colorsCount: updatedStations.length
+                          } : prev);
+                        }
+                        if (onUpdateJobMaster) {
+                          await onUpdateJobMaster(updatedJM);
+                        } else {
+                          await saveJobMasterToSupabase(updatedJM);
+                        }
+                      }
                     }}
                   />
                 </div>
@@ -2821,9 +2845,7 @@ export default function JobMasterDirectory({
             fallbackInkRate={getMaterialCostSettings()?.liquidInkPrice || 1500}
             showInkCost={canSeeInkCosting(currentUser)}
             onSave={async (updatedStations) => {
-              const colorNames = (updatedStations || [])
-                .map(s => String(s.shade || s.shadeName || '').trim())
-                .filter(name => Boolean(name) && !name.startsWith('--') && !/^station\s*\d+$/i.test(name) && !/^color\s*\d+$/i.test(name));
+              const colorNames = extractStationColorNames(updatedStations);
               const updatedJM = {
                 ...selectedJob,
                 stationWiseInks: updatedStations,

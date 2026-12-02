@@ -238,3 +238,89 @@ export function calculateStageWastage({
     wastePct
   };
 }
+
+/**
+ * Reorders station-wise ink rows after dragging/moving `fromIndex` to `toIndex`,
+ * sequentially renumbering `stationNo` and `stationNumber` from 1..N while
+ * keeping every station's ink shade, code, company, color tag, and costing fields intact.
+ */
+export function reorderStationInks(stations = [], fromIndex, toIndex) {
+  if (!Array.isArray(stations)) return [];
+  const list = stations.slice();
+  if (
+    !Number.isInteger(fromIndex) ||
+    !Number.isInteger(toIndex) ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= list.length ||
+    toIndex >= list.length ||
+    fromIndex === toIndex
+  ) {
+    return list.map((s, idx) => ({
+      ...s,
+      stationNo: idx + 1,
+      stationNumber: idx + 1
+    }));
+  }
+
+  const [moved] = list.splice(fromIndex, 1);
+  list.splice(toIndex, 0, moved);
+  return list.map((s, idx) => ({
+    ...s,
+    stationNo: idx + 1,
+    stationNumber: idx + 1
+  }));
+}
+
+/**
+ * Extracts active shade/color names in station order, filtering out unassigned placeholders.
+ */
+export function extractStationColorNames(stations = []) {
+  if (!Array.isArray(stations)) return [];
+  return stations
+    .map((s) => String(s?.shade || s?.shadeName || s?.colorName || '').trim())
+    .filter((name) => Boolean(name) && !name.startsWith('--') && !/^station\s*\d+$/i.test(name) && !/^color\s*\d+$/i.test(name));
+}
+
+/**
+ * Resolves the matching Ink Master ID for a configured station row.
+ */
+export function resolveStationInkId(station, inks = []) {
+  if (!station || !Array.isArray(inks) || inks.length === 0) return '';
+  if (station.inkId !== undefined && station.inkId !== null && String(station.inkId).trim() !== '') {
+    const byId = inks.find((ink) => String(ink?.id) === String(station.inkId));
+    if (byId) return String(byId.id);
+  }
+  const code = String(station.itemCode || station.productCode || '').trim();
+  const shade = String(station.shade || station.shadeName || '').trim();
+  if (!code && !shade) return '';
+
+  const exactMatch = inks.find((ink) => (
+    (code && String(ink?.productCode || '').trim() === code) ||
+    (shade && String(ink?.shade || '').trim() === shade)
+  ));
+  if (exactMatch) return String(exactMatch.id);
+
+  const codeLower = code.toLowerCase();
+  const shadeLower = shade.toLowerCase();
+  const ciMatch = inks.find((ink) => (
+    (codeLower && String(ink?.productCode || '').trim().toLowerCase() === codeLower) ||
+    (shadeLower && String(ink?.shade || '').trim().toLowerCase() === shadeLower)
+  ));
+  return ciMatch ? String(ciMatch.id) : '';
+}
+
+/**
+ * Merges stationWiseInks and cylinderColors cleanly during bidirectional Job Master <-> Cylinder sync.
+ */
+export function syncStationInksFields(source = {}, target = {}) {
+  const srcStations = Array.isArray(source?.stationWiseInks) ? source.stationWiseInks : [];
+  const tgtStations = Array.isArray(target?.stationWiseInks) ? target.stationWiseInks : [];
+  const stationWiseInks = srcStations.length > 0 ? srcStations : tgtStations;
+  const derivedColors = extractStationColorNames(stationWiseInks);
+  const fallbackColors = Array.isArray(source?.cylinderColors) && source.cylinderColors.length > 0
+    ? source.cylinderColors
+    : (Array.isArray(target?.cylinderColors) ? target.cylinderColors : []);
+  const cylinderColors = derivedColors.length > 0 ? derivedColors : fallbackColors;
+  return { stationWiseInks, cylinderColors };
+}

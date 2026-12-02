@@ -45,6 +45,7 @@ import { syncChallansForShipment, tareEditSummary } from './utils/deliveryChalla
 import { withReconciledCosts } from './utils/cylinderCost';
 import { artworkToApply, cylinderIdentityKey, isExplicitCylinderJobLink } from './utils/cylinderArtwork';
 import { cylindersLinkedToJobMaster, skuAfterJobMasterSync, skuWhenLinkingCylinder } from './utils/jobMasterLink';
+import { syncStationInksFields } from './utils/inkStationCalculations';
 import {
   isClosedScheduleStatus,
   jobMasterBaseForSync,
@@ -4149,6 +4150,7 @@ export default function App() {
         pouchOpenWidth: cyl.pouchOpenWidth !== undefined && cyl.pouchOpenWidth !== null ? Number(cyl.pouchOpenWidth) : base.pouchOpenWidth,
         pouchHeight: cyl.pouchHeight !== undefined && cyl.pouchHeight !== null ? Number(cyl.pouchHeight) : base.pouchHeight,
         colorsCount: cyl.colorsCount !== undefined && cyl.colorsCount !== null ? Number(cyl.colorsCount) : base.colorsCount,
+        ...syncStationInksFields(cyl, base),
         cylinderCost: withReconciledCosts({ ...base, ...cyl, circumferenceMm: cyl.circumferenceMm ?? base.repeatLengthMm }).cylinderCost || base.cylinderCost,
         engravuresName: cyl.engravuresName || base.engravuresName,
         costBorneBy: cyl.costBorneBy || base.costBorneBy,
@@ -4231,6 +4233,7 @@ export default function App() {
         pouchOpenWidth: jobMaster.pouchOpenWidth !== undefined && jobMaster.pouchOpenWidth !== null ? Number(jobMaster.pouchOpenWidth) : cyl.pouchOpenWidth,
         pouchHeight: jobMaster.pouchHeight !== undefined && jobMaster.pouchHeight !== null ? Number(jobMaster.pouchHeight) : cyl.pouchHeight,
         colorsCount: jobMaster.colorsCount !== undefined && jobMaster.colorsCount !== null ? Number(jobMaster.colorsCount) : cyl.colorsCount,
+        ...syncStationInksFields(jobMaster, cyl),
         cylinderCost: reconciled.cylinderCost || cyl.cylinderCost,
         costPerCylinder: reconciled.costPerCylinder || cyl.costPerCylinder,
         engravuresName: jobMaster.engravuresName || cyl.engravuresName,
