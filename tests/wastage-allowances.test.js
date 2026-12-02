@@ -103,14 +103,14 @@ test('validateWastageAllowances rejects invalid default or override percentages'
   assert.match(negativeOverride.errors[0], /Slitting & Rewinding: Reverse override/);
 });
 
-test('role checks allow Admin edit, non-operator manager read, and hide allowances from operators', () => {
+test('role checks allow Admin edit, Admin/Plant Manager read, and hide allowances from Production Manager and operators', () => {
   assert.equal(canSeeWastageAllowances({ role: 'Admin' }), true);
   assert.equal(canEditWastageAllowances({ role: 'Admin' }), true);
 
   assert.equal(canSeeWastageAllowances({ role: 'Plant Manager' }), true);
   assert.equal(canEditWastageAllowances({ role: 'Plant Manager' }), false);
 
-  assert.equal(canSeeWastageAllowances({ role: 'Production Manager' }), true);
+  assert.equal(canSeeWastageAllowances({ role: 'Production Manager' }), false);
   assert.equal(canEditWastageAllowances({ role: 'Production Manager' }), false);
 
   assert.equal(canSeeWastageAllowances({ role: 'Printing Operator' }), false);
@@ -119,7 +119,8 @@ test('role checks allow Admin edit, non-operator manager read, and hide allowanc
   assert.equal(canSeeWastageAllowances({ role: 'Shop Floor Operator' }), false);
   assert.equal(canEditWastageAllowances({ role: 'Shop Floor Operator' }), false);
 
-  assert.equal(canSeeWastageAllowances({ role: 'Printing Operator', assigned_roles: ['Production Manager'] }), true);
+  assert.equal(canSeeWastageAllowances({ role: 'Printing Operator', assigned_roles: ['Production Manager'] }), false);
+  assert.equal(canSeeWastageAllowances({ role: 'Printing Operator', assigned_roles: ['Plant Manager'] }), true);
   assert.equal(canEditWastageAllowances({ role: 'Printing Operator', assigned_roles: ['Production Manager'] }), false);
 });
 

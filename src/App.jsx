@@ -142,7 +142,7 @@ import StructureChangeNotices from './components/StructureChangeNotices';
 import SearchableSelect from './components/SearchableSelect';
 import SuccessScreenModal from './components/SuccessScreenModal';
 import { showSuccessScreen, showErrorScreen } from './context/SuccessModalContext';
-import { fetchAuditLogsPage, saveAuditLogToSupabase, createAuditEntry, pruneOldAuditLogs } from './services/auditLogger';
+import { fetchAuditLogsPage, fetchAuditLogsFromSupabase, saveAuditLogToSupabase, createAuditEntry, pruneOldAuditLogs } from './services/auditLogger';
 import { getDocumentPrefixes } from './services/settingsService';
 import { mergeRollsIntoList } from './services/grnDocument';
 import { getRouteFromUrl, getTabFromUrl, pushSlugState, parseLocation, isRecoveryLocation, isAuthCallbackLocation, rememberReturnTo, consumeReturnTo, sameRoute } from './utils/slugRouter';

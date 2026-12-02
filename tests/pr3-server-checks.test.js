@@ -85,14 +85,15 @@ test('PR-3 defines 20 unique rules R01..R20', () => {
   assert.deepEqual(codes, Array.from({ length: 20 }, (_, i) => `R${String(i + 1).padStart(2, '0')}`));
 });
 
-test('Only Admin and Plant Manager can see server check flags', () => {
+test('Admin, Plant Manager, and Production Manager can see server check flags', () => {
   assert.equal(canSeeServerCheckFlags({ role: 'Admin' }), true);
   assert.equal(canSeeServerCheckFlags({ role: 'Plant Manager' }), true);
+  assert.equal(canSeeServerCheckFlags({ role: 'Production Manager' }), true);
   assert.equal(canSeeServerCheckFlags({ role: 'Printing Operator', assigned_roles: ['Plant Manager'] }), true);
+  assert.equal(canSeeServerCheckFlags({ role: 'Printing Operator', assigned_roles: ['Production Manager'] }), true);
 
   assert.equal(canSeeServerCheckFlags({ role: 'Printing Operator' }), false);
   assert.equal(canSeeServerCheckFlags({ role: 'Shop Floor Operator' }), false);
-  assert.equal(canSeeServerCheckFlags({ role: 'Production Manager' }), false);
   assert.equal(canSeeServerCheckFlags({ role: 'Store Manager' }), false);
   assert.equal(canSeeServerCheckFlags({ role: 'Sales' }), false);
   assert.equal(canSeeServerCheckFlags(null), false);
