@@ -562,17 +562,52 @@ export function evaluateServerValidationRules({
   };
 }
 
+const ALLOWANCE_RULE_CODES = new Set(['R01', 'R02', 'R03', 'R04', 'R05', 'R06']);
+
+/**
+ * Strips wastage allowance percentages and labels from R01-R06 flags for roles
+ * that may view server-check flags (e.g. Production Manager) without seeing allowances.
+ */
+export function sanitizeServerFlagForViewer(flag, allowancesVisible = true) {
+  if (!flag || allowancesVisible) return flag;
+  const code = String(flag.code || '').toUpperCase();
+  const hasAllowanceText = /allowance/i.test(`${flag.title || ''} ${flag.message || ''} ${flag.category || ''}`);
+  if (!ALLOWANCE_RULE_CODES.has(code) && !hasAllowanceText) return flag;
+
+  const sanitizeText = (text) => {
+    if (!text) return text;
+    return String(text)
+      .replace(/\bis\s+within\s+\d+(?:\.\d+)?%\s+allowance(?:\s*\([^)]*\))?\.?/gi, 'is within configured waste target.')
+      .replace(/\bexceeds?\s+\d+(?:\.\d+)?%\s+allowance(?:\s*\([^)]*\))?\.?/gi, 'exceeds configured waste target.')
+      .replace(/\bwithin\s+allowance\b/gi, 'within waste target')
+      .replace(/\b(?:wastage\s+)?allowance\b/gi, 'waste target');
+  };
+
+  return {
+    ...flag,
+    category: /allowance/i.test(String(flag.category || '')) ? 'Waste Target' : flag.category,
+    title: sanitizeText(flag.title),
+    expected: null,
+    message: sanitizeText(flag.message)
+  };
+}
+
 /**
  * Extracts normalized server checks summary for a Production Record row given an optional
  * map loaded from `public.production_record_flags`.
  */
-export function getServerChecksForRecord(record, flagsByRecordId = {}) {
+export function getServerChecksForRecord(record, flagsByRecordId = {}, options = {}) {
   if (!record) return null;
+  const allowancesVisible = options?.allowancesVisible !== false;
   const fromMap = flagsByRecordId?.[String(record.id || '')] || record.serverChecks || null;
   if (fromMap && Array.isArray(fromMap.flags)) {
-    const failedCount = Number(fromMap.failedCount ?? fromMap.flags.filter((f) => f.status === 'fail').length) || 0;
+    const flags = allowancesVisible
+      ? fromMap.flags
+      : fromMap.flags.map((f) => sanitizeServerFlagForViewer(f, false));
+    const failedCount = Number(fromMap.failedCount ?? flags.filter((f) => f.status === 'fail').length) || 0;
     return {
       ...fromMap,
+      flags,
       failedCount,
       isFlagged: failedCount > 0
     };
