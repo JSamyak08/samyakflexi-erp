@@ -146,7 +146,9 @@ export default function PurchaseOrderManagement({
     source: 'Direct PO Module',
     linkedOrderId: null,
     linkedOrderName: null,
-    linkedRequirements: []
+    linkedRequirements: [],
+    indentNumber: null,
+    indentDate: null
   }));
   const [amendingFrom, setAmendingFrom] = useState(null);
   const [amendmentReason, setAmendmentReason] = useState('');
@@ -192,7 +194,9 @@ export default function PurchaseOrderManagement({
       source: 'Direct PO Module',
       linkedOrderId: null,
       linkedOrderName: null,
-      linkedRequirements: []
+      linkedRequirements: [],
+      indentNumber: null,
+      indentDate: null
     });
     setIsCreateModalOpen(true);
   };
@@ -231,7 +235,9 @@ export default function PurchaseOrderManagement({
       source: po.source || 'Direct PO Module',
       linkedOrderId: po.linkedOrderId || null,
       linkedOrderName: po.linkedOrderName || null,
-      linkedRequirements: po.linkedRequirements || []
+      linkedRequirements: po.linkedRequirements || [],
+      indentNumber: po.indentNumber || null,
+      indentDate: po.indentDate || null
     });
     setIsCreateModalOpen(true);
   };
@@ -471,7 +477,9 @@ export default function PurchaseOrderManagement({
           totalAmount: formCalculations.totalAmount,
           paymentTerms: poForm.paymentTerms,
           logisticDetails: poForm.logisticDetails,
-          notes: poForm.notes
+          notes: poForm.notes,
+          indentNumber: poForm.indentNumber ?? amendingFrom.indentNumber ?? null,
+          indentDate: poForm.indentDate ?? amendingFrom.indentDate ?? null
         },
         grns,
         actor: amendmentActorName(currentUser),
@@ -547,6 +555,8 @@ export default function PurchaseOrderManagement({
       linkedOrderId: poForm.linkedOrderId || null,
       linkedOrderName: poForm.linkedOrderName || null,
       linkedRequirements: poForm.linkedRequirements || [],
+      indentNumber: poForm.indentNumber || null,
+      indentDate: poForm.indentDate || null,
       createdBy: loggedInActorLabel(currentUser),
       createdAt: new Date().toISOString()
     };
@@ -593,7 +603,7 @@ export default function PurchaseOrderManagement({
         entityType: 'Purchase Order',
         recordId: payload.poNumber,
         details: [
-          { label: 'Vendor Name', value: payload.vendorName || vendorObj?.companyName || 'N/A' },
+          { label: 'Vendor Name', value: payload.vendorName || poForm.vendorDetails?.companyName || 'N/A' },
           { label: 'Promised Delivery', value: payload.deliveryDate || 'N/A' },
           { label: 'Total Value', value: `₹${(payload.totalAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` },
           { label: 'Line Items', value: `${(payload.items || []).length} item(s)` }

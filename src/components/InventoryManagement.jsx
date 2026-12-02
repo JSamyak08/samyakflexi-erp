@@ -1857,6 +1857,8 @@ export default function InventoryManagement({
             poDate: ind.date || new Date().toISOString().split('T')[0],
             promisedDeliveryDate: ind.promisedDeliveryDate || new Date(Date.now() + 3 * 86400000).toISOString().split('T')[0],
             vendor: vendorObj,
+            indentNumber: ind.indentNo || null,
+            indentDate: ind.date || null,
             category: ind.category || 'Store Consumables & Spares',
             source: `Material Indent ${ind.indentNo || ind.id}`,
             items: (ind.items || [{ itemDesc: ind.itemName || 'Store Item', qtyKg: ind.quantity || 100, rate: 250 }]),

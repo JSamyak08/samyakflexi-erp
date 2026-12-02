@@ -48,6 +48,8 @@ import PurchaseOrderPDF from './PurchaseOrderPDF';
 import PelletFuelManagement from './PelletFuelManagement';
 import { notifyPurchaseIndentCreated, notifyPurchaseOrderIssued, notifyLowStockAlert } from '../services/emailService';
 import { generateDocRefNumber, getNextDocRefNumber, getDocumentTerms } from '../services/settingsService';
+import { savePurchaseOrderToSupabase } from '../services/supabaseDataService';
+import { indiaTodayIso, nextIndentNumber } from '../utils/materialIndents';
 import TablePagination, { usePagination } from './TablePagination';
 import { downloadConsumablesStockWorkbook } from '../utils/consumablesStockExport';
 import IndentSlipSignatures from './IndentSlipSignatures';
@@ -98,6 +100,7 @@ export default function ConsumablesAndIndents({
   onUpdateConsumables,
   indents = [],
   onUpdateIndents,
+  onCreateIndent,
   machineIssues = [],
   onUpdateMachineIssues,
   inventory = [],
@@ -317,7 +320,7 @@ export default function ConsumablesAndIndents({
   };
 
   // Submit Purchase Order
-  const handleConfirmIssuePO = (e) => {
+  const handleConfirmIssuePO = async (e) => {
     e.preventDefault();
     if (!selectedVendorName) {
       alert("Please select a Vendor from the dropdown to issue the Purchase Order.");
@@ -346,29 +349,32 @@ export default function ConsumablesAndIndents({
       getNextDocRefNumber('po');
     }
 
-    // Update Indent status to "PO Issued"
-    setIndents(prev => prev.map(ind => {
-      if (ind.id === targetIndentForPO.id) {
-        return {
-          ...ind,
-          status: "PO Issued",
-          poNumber: finalPoNum,
-          vendorName: selectedVendorName,
-          poDate: new Date().toISOString().split('T')[0]
-        };
-      }
-      return ind;
-    }));
+    const todayStr = indiaTodayIso();
+    const deliveryDateStr = poDeliveryDate ? String(poDeliveryDate).slice(0, 10) : todayStr;
+    const realIndentNo = String(targetIndentForPO?.indentNo || '').trim() || null;
+    const realIndentDate = realIndentNo ? (String(targetIndentForPO?.date || targetIndentForPO?.indentDate || '').trim() || '') : '';
 
     // Formatted PO Object for PurchaseOrderPDF viewer & central store
     const poPayload = {
+      id: finalPoNum,
       poNumber: finalPoNum,
-      poDate: new Date().toISOString().split('T')[0],
-      deliveryDate: (poDeliveryDate ? String(poDeliveryDate).slice(0, 10) : new Date().toISOString().split('T')[0]),
-      indentNumber: targetIndentForPO ? targetIndentForPO.indentNo : "IND-2026-001",
+      poDate: todayStr,
+      deliveryDate: deliveryDateStr,
+      promisedDeliveryDate: deliveryDateStr,
+      indentNumber: realIndentNo,
+      indentDate: realIndentDate || null,
       paymentTerms: poPaymentTerms,
       logisticDetails: "Freight Included to Pithampur Factory",
+      vendorId: vendorObj.id || null,
+      vendorName: selectedVendorName,
       vendor: vendorObj,
+      category: targetItemForPO?.category || 'Consumables & Spares',
+      totalQtyKg: qty,
+      subtotal: totalTaxable,
+      taxAmount: gstAmt,
+      totalAmount: totalAmount,
+      status: 'Pending Delivery',
+      source: realIndentNo ? `Material Indent ${realIndentNo}` : 'Material Indents Store',
       items: [
         {
           id: 1,
@@ -385,23 +391,42 @@ export default function ConsumablesAndIndents({
       ]
     };
 
-    if (onAddPO) {
-      onAddPO(poPayload);
+    try {
+      const savedPo = onAddPO
+        ? await onAddPO(poPayload)
+        : await savePurchaseOrderToSupabase(poPayload);
+
+      if (targetIndentForPO?.id) {
+        await setIndents(prev => prev.map(ind => {
+          if (ind.id === targetIndentForPO.id) {
+            return {
+              ...ind,
+              status: "PO Issued",
+              poNumber: savedPo?.poNumber || finalPoNum,
+              vendorName: selectedVendorName,
+              poDate: todayStr
+            };
+          }
+          return ind;
+        }));
+      }
+
+      notifyPurchaseOrderIssued({
+        poNumber: savedPo?.poNumber || finalPoNum,
+        supplierName: selectedVendorName,
+        indentNumber: realIndentNo || 'Direct PO',
+        itemName: targetItemForPO ? (targetItemForPO.name || targetItemForPO.itemName) : "Material Requisition Consumable",
+        qty: qty,
+        unit: targetItemForPO?.unit || 'kg',
+        totalAmount: totalAmount
+      }, vendorObj?.email || 'purchase@samyakinternational.in').catch(err => console.error("PO email notification error:", err));
+
+      setIsRaisePOModalOpen(false);
+      setActivePOData(savedPo || poPayload); // Open PO PDF viewer immediately!
+      alert(`Purchase Order ${savedPo?.poNumber || finalPoNum} issued successfully to ${selectedVendorName}!`);
+    } catch (err) {
+      alert(`The purchase order could not be saved: ${err.message || err}`);
     }
-
-    notifyPurchaseOrderIssued({
-      poNumber: poNumber,
-      supplierName: selectedVendorName,
-      indentNumber: targetIndentForPO ? targetIndentForPO.indentNo : "IND-2026-001",
-      itemName: targetItemForPO ? (targetItemForPO.name || targetItemForPO.itemName) : "Material Requisition Consumable",
-      qty: qty,
-      unit: 'kg',
-      totalAmount: totalAmount
-    }, vendorObj?.email || 'purchase@samyakinternational.in').catch(err => console.error("PO email notification error:", err));
-
-    setIsRaisePOModalOpen(false);
-    setActivePOData(poPayload); // Open PO PDF viewer immediately!
-    alert(`Purchase Order ${poNumber} issued successfully to ${selectedVendorName}!`);
   };
 
   // New Issue Form Data
@@ -633,13 +658,13 @@ export default function ConsumablesAndIndents({
       return;
     }
 
-    const indentId = `IND-2026-${String((indents || []).length + 1).padStart(3, '0')}`;
+    const indentId = nextIndentNumber(indents);
     const actor = loggedInActor(currentUser);
     const raisedBy = actor.label || formatPersonLabel(userName, actor.role || userRole);
     const newIndent = {
       id: indentId,
       indentNo: indentId,
-      date: new Date().toISOString().split('T')[0],
+      date: indiaTodayIso(),
       priority: indentPriority,
       department: indentDept,
       raisedBy,
@@ -654,15 +679,20 @@ export default function ConsumablesAndIndents({
       }))
     };
 
+    let savedIndent = newIndent;
     try {
-      await setIndents(prev => [newIndent, ...prev]);
+      if (onCreateIndent) {
+        savedIndent = (await onCreateIndent(newIndent)) || newIndent;
+      } else {
+        await setIndents(prev => [newIndent, ...prev]);
+      }
     } catch (err) {
       alert(`The material indent was not saved: ${err.message || err}`);
       return;
     }
-    notifyPurchaseIndentCreated(newIndent).catch(err => console.error("Indent email error:", err));
+    notifyPurchaseIndentCreated(savedIndent).catch(err => console.error("Indent email error:", err));
     setIsIndentModalOpen(false);
-    alert(`Material Indent Requisition ${indentId} raised successfully! Pending Admin approval.`);
+    alert(`Material Indent Requisition ${savedIndent.indentNo || indentId} raised successfully! Pending Admin approval.`);
   };
 
   // Indent Line Item Handlers
@@ -1623,7 +1653,7 @@ export default function ConsumablesAndIndents({
                 <input 
                   type="text" 
                   className="form-control" 
-                  placeholder="e.g. IND-2026-001 or ORD-2026-089"
+                  placeholder="e.g. IND-2026-101 or ORD-2026-089"
                   value={issueIndentRef} 
                   onChange={e => setIssueIndentRef(e.target.value)} 
                 />
