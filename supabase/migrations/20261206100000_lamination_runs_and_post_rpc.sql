@@ -783,7 +783,24 @@ BEGIN
   IF to_regprocedure('private.can_any(text[])') IS NOT NULL AND auth.uid() IS NOT NULL THEN
     IF NOT (
       private.can_any(ARRAY['printing_scheduler', 'production_records', 'inventory']::text[])
-      OR (to_regprocedure('private.can_edit_lamination()') IS NOT NULL AND private.can_edit_lamination())
+      OR (
+        to_regprocedure('private.can_edit_lamination()') IS NOT NULL
+        AND private.can_edit_lamination()
+        AND p_origin IN ('production_record', 'production_record_delete')
+        AND (
+          EXISTS (SELECT 1 FROM public.lamination_runs r WHERE r.production_record_id = p_record_id)
+          OR EXISTS (
+            SELECT 1 FROM public.production_records pr
+            WHERE pr.id = p_record_id
+              AND (
+                pr.status ILIKE '%lamination%'
+                OR COALESCE(pr.lamination_meters_l1, 0) <> 0
+                OR COALESCE(pr.lamination_meters_l2, 0) <> 0
+                OR COALESCE(pr.adhesive_consumed_total_kg, 0) <> 0
+              )
+          )
+        )
+      )
     ) THEN
       RAISE EXCEPTION 'Not allowed to post roll consumption'
         USING ERRCODE = '42501';

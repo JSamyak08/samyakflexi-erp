@@ -803,6 +803,34 @@ test('PGlite production_record_roll_ledger + sync_job_roll_issues allows Laminat
     /cannot post lamination runs/i
   );
 
+  // Printing Operator and Store Manager keep sync_job_roll_issues access through can_any (inventory=true)
+  const printSyncRes = await asUser(db, '44444444-4444-4444-4444-444444444444', () =>
+    db.query(`SELECT private.sync_job_roll_issues('ORD-3L', NULL, 'print_run') AS res`)
+  );
+  assert.deepEqual(printSyncRes.rows[0].res, []);
+  const storeSyncRes = await asUser(db, '22222222-2222-2222-2222-222222222222', () =>
+    db.query(`SELECT private.sync_job_roll_issues('ORD-3L', NULL, 'print_run') AS res`)
+  );
+  assert.deepEqual(storeSyncRes.rows[0].res, []);
+
+  // Lamination-only operator must be rejected by sync_job_roll_issues for print_run and non-lamination production_records
+  await assert.rejects(
+    asUser(db, '11111111-1111-1111-1111-111111111111', () =>
+      db.query(`SELECT private.sync_job_roll_issues('ORD-3L', NULL, 'print_run')`)
+    ),
+    /Not allowed to post roll consumption/i
+  );
+  await db.exec(`
+    INSERT INTO public.production_records (id, order_id, job_name, status)
+    VALUES ('PR-NONLAM-1', 'ORD-3L', 'Triplex Chips', 'Printed');
+  `);
+  await assert.rejects(
+    asUser(db, '11111111-1111-1111-1111-111111111111', () =>
+      db.query(`SELECT private.sync_job_roll_issues('ORD-3L', 'PR-NONLAM-1', 'production_record')`)
+    ),
+    /Not allowed to post roll consumption/i
+  );
+
   // A Printing Operator or Store Manager without inventory/printing_scheduler/production_records must still be rejected by sync_job_roll_issues
   await db.exec(`
     UPDATE public.role_permissions
