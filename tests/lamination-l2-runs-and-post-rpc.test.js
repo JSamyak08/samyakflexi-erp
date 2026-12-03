@@ -870,6 +870,14 @@ test('PGlite production_record_roll_ledger + sync_job_roll_issues allows Laminat
   assert.equal(Number(out.run.output_net_kg), 90);
   assert.ok(out.productionRecord?.id, 'Expected production_records row to be written with trigger active');
   assert.equal(out.productionRecord.status, 'Lamination In Progress');
+
+  // Calling the 3-arg wrapper with p_origin='production_record_delete' must also be rejected for Lamination Operator
+  await assert.rejects(
+    asUser(db, '11111111-1111-1111-1111-111111111111', () =>
+      db.query(`SELECT private.sync_job_roll_issues('ORD-3L', $1, 'production_record_delete')`, [out.productionRecord.id])
+    ),
+    /Not allowed to post roll consumption/i
+  );
 });
 
 test('post_lamination_run transitions reused Printed record status to Lamination In Progress then closed without overwriting downstream stages', async () => {
