@@ -42,12 +42,10 @@ function kgOrNull(value) {
 
 function substrateEntries(log) {
   const rows = [];
-  if (Array.isArray(log?.substrate2Rolls) && log.substrate2Rolls.length > 0) {
-    rows.push(...log.substrate2Rolls);
-  } else if (log?.substrate2) {
-    rows.push(log.substrate2);
-  }
-  if (log?.substrate3) rows.push(log.substrate3);
+  if (Array.isArray(log?.substrate2Rolls) && log.substrate2Rolls.length > 0) rows.push(...log.substrate2Rolls);
+  else if (log?.substrate2) rows.push(log.substrate2);
+  if (Array.isArray(log?.substrate3Rolls) && log.substrate3Rolls.length > 0) rows.push(...log.substrate3Rolls);
+  else if (log?.substrate3) rows.push(log.substrate3);
   return rows.filter((row) => row && (row.barcode || row.barcodeId || kgOrNull(row.consumedKg) > 0));
 }
 
@@ -71,18 +69,16 @@ function laminationAdhesiveFromLog(log, stage) {
   if (stage !== 'lamination1' && stage !== 'lamination2') return { kg: 0, hasField: false };
   const sb = log?.scrapBreakdown && typeof log.scrapBreakdown === 'object' ? log.scrapBreakdown : {};
   const candidates = stage === 'lamination2'
-    ? [log?.adhesiveConsumedL2Kg, sb.adhesiveConsumedL2Kg, log?.adhesiveKg, sb.adhesiveKg]
-    : [log?.adhesiveConsumedL1Kg, sb.adhesiveConsumedL1Kg, log?.adhesiveKg, sb.adhesiveKg];
-  let hasField = false;
-  let maxPositive = 0;
+    ? [log?.adhesiveConsumedL2Kg, sb.adhesiveConsumedL2Kg, log?.adhesiveKg]
+    : [log?.adhesiveConsumedL1Kg, sb.adhesiveConsumedL1Kg, log?.adhesiveKg];
+  const hasField = candidates.some((val) => val !== undefined && val !== null);
   for (const val of candidates) {
     const parsed = kgOrNull(val);
     if (parsed !== null) {
-      hasField = true;
-      if (parsed > maxPositive) maxPositive = parsed;
+      return { kg: round2(Math.max(0, parsed)), hasField };
     }
   }
-  return { kg: round2(maxPositive), hasField };
+  return { kg: 0, hasField };
 }
 
 function emptyStep(stage, label) {
@@ -251,7 +247,7 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
     const st = stageKeyFromName(log?.targetProcess);
     if (lamStageMeta[st]) {
       lamStageMeta[st].count += 1;
-      if (laminationAdhesiveFromLog(log, st).kg > 0) lamStageMeta[st].anyLogAdhesive = true;
+      if (laminationAdhesiveFromLog(log, st).hasField) lamStageMeta[st].anyLogAdhesive = true;
     }
   });
 
@@ -268,7 +264,7 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
     const meta = lamStageMeta[stage];
     const singleLogRecordAdhesive = meta && meta.count === 1 && !meta.anyLogAdhesive ? (recordLamAdhesive[stage] || 0) : 0;
     const deferLamToGroup = Boolean(meta && meta.count > 1 && !meta.anyLogAdhesive && (recordLamAdhesive[stage] || 0) > 0);
-    const stepAdhesiveKg = round2(logAdhesive.kg > 0 ? logAdhesive.kg : singleLogRecordAdhesive);
+    const stepAdhesiveKg = round2(logAdhesive.hasField ? logAdhesive.kg : singleLogRecordAdhesive);
     if (parent !== null || substrateKnown) {
       step.inputKg = round2((parent || 0));
       step.addedSubstrateKg = substrateKnown ? round2(substrateKg) : 0;
@@ -420,8 +416,13 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
     if (meta && meta.count > 1 && !meta.anyLogAdhesive && (recordLamAdhesive[grp.stage] || 0) > 0 && grp.hasInput && grp.hasOutput) {
       grp.addedAdhesiveKg = round2(recordLamAdhesive[grp.stage]);
       grp.hasAdhesive = true;
-      grp.findings = [];
-      applyDelta(grp);
+      const deltaCheck = { ...grp, findings: [] };
+      applyDelta(deltaCheck);
+      grp.gainKg = deltaCheck.gainKg ?? 0;
+      grp.hasGain = deltaCheck.gainKg !== null;
+      grp.lossKg = deltaCheck.lossKg ?? 0;
+      grp.hasLoss = deltaCheck.lossKg !== null;
+      grp.findings.push(...deltaCheck.findings);
     }
   }
 

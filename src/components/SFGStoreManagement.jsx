@@ -4605,12 +4605,12 @@ export default function SFGStoreManagement({
                           isPouching={isPouching}
                           isSlitting={isSlitting}
                           parentSlitMeters={slitParentMeters}
-                          warning={extraOutputs.length > 0 ? outputOverReferenceWarning({
+                          warning={outputOverReferenceWarning({
                             outputNetKg: sumOutputNet(outputGrossKg, outputTareKg, extraOutputs),
                             consumedKg: parseFloat(consumedWeightKg) || 0,
                             substrateConsumedKg: isLaminationPass1 ? sumSubstrateConsumed(subConsumedKg, extraSubstrate2) : (isLaminationPass2 ? sumSubstrateConsumed(subConsumedKg, extraSubstrate3) : 0),
                             adhesiveConsumedKg: isLaminationPass1 ? (parseFloat(adhesiveConsumedL1Kg) || 0) : (isLaminationPass2 ? (parseFloat(adhesiveConsumedL2Kg) || 0) : 0)
-                          }) : ''}
+                          })}
                           onAdd={addExtraOutput}
                           onRemove={(key) => setExtraOutputs((prev) => prev.filter((row) => row.key !== key))}
                           onChange={updateExtraOutput}

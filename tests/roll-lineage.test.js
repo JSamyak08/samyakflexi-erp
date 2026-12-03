@@ -311,11 +311,173 @@ test('ORD-2026-237 lamination Pass 1 and Pass 2 include adhesive in mass ceiling
   });
   assert.deepEqual(pass2LineageCheck.blocks, []);
 
-  // Verify SFGStoreManagement and ProductionRecordManagement wire adhesive into assessConsumeStep / outputOverReferenceWarning / lineageProblems
+  // Verify SFGStoreManagement, ConsumeExtraRolls, and ProductionRecordManagement wire adhesive and single-roll warnings
   const sfgSrc = fs.readFileSync(path.join(root, 'src/components/SFGStoreManagement.jsx'), 'utf8');
   assert.match(sfgSrc, /assessConsumeStep\(\{[\s\S]*?adhesiveKg,/);
   assert.match(sfgSrc, /outputOverReferenceWarning\(\{[\s\S]*?adhesiveConsumedKg:/);
+  assert.doesNotMatch(sfgSrc, /extraOutputs\.length > 0 \? outputOverReferenceWarning/);
+  const extraRollsSrc = fs.readFileSync(path.join(root, 'src/components/ConsumeExtraRolls.jsx'), 'utf8');
+  assert.match(extraRollsSrc, /\{warning && \(/);
+  assert.doesNotMatch(extraRollsSrc, /rows\.length > 0 && warning &&/);
   const prodSrc = fs.readFileSync(path.join(root, 'src/components/ProductionRecordManagement.jsx'), 'utf8');
   assert.match(prodSrc, /lineageProblems\(\{[\s\S]*?adhesiveConsumedL1Kg:/);
   assert.match(prodSrc, /lineageProblems\(\{[\s\S]*?adhesiveConsumedL2Kg:/);
+});
+
+test('substrate3Rolls, deferred multi-lot findings preservation, explicit 0/blank adhesive, and fixed priority order', () => {
+  // 1a) Parent 567 + 3 substrate3Rolls [239.7, 201.7, 13] = 454.40 + adhesive 20.84 = 1042.24 -> output 1026 (scrap 16.24) must NOT block
+  const lam2ThreeRollsA = {
+    orderId: 'ORD-PASS2-3ROLLS-A',
+    sfgConsumptions: [{
+      orderId: 'ORD-PASS2-3ROLLS-A',
+      targetProcess: 'Lamination (Pass 2)',
+      sfgBatchCode: 'SFG-LAM1-A',
+      consumedKg: 567,
+      availableKg: 567,
+      substrate3Rolls: [
+        { barcode: 'RM-3A-1', consumedKg: 239.7 },
+        { barcode: 'RM-3A-2', consumedKg: 201.7 },
+        { barcode: 'RM-3A-3', consumedKg: 13 }
+      ],
+      adhesiveConsumedL2Kg: 20.84,
+      outputRoll: { barcode: 'SFG-LAM2-A', netWeightKg: 1026, outputType: 'SFG' }
+    }]
+  };
+  assert.deepEqual(lineageProblems(lam2ThreeRollsA).blocks, []);
+  const lam2StepA = buildRollLineage(lam2ThreeRollsA).steps.find((s) => s.stage === 'lamination2');
+  assert.equal(lam2StepA.addedAdhesiveKg, 20.84);
+  assert.equal(lam2StepA.lossKg, 16.24);
+  assert.equal(lam2StepA.gainKg, null);
+
+  // 1b) Parent 297 + substrate3Rolls totaling 251.60 + adhesive 11.81 = 560.41 -> output 558 (scrap 2.41) must NOT block
+  const lam2ThreeRollsB = {
+    orderId: 'ORD-PASS2-3ROLLS-B',
+    sfgConsumptions: [{
+      orderId: 'ORD-PASS2-3ROLLS-B',
+      targetProcess: 'Lamination (Pass 2)',
+      sfgBatchCode: 'SFG-LAM1-B',
+      consumedKg: 297,
+      availableKg: 297,
+      substrate3Rolls: [
+        { barcode: 'RM-3B-1', consumedKg: 100.5 },
+        { barcode: 'RM-3B-2', consumedKg: 90.1 },
+        { barcode: 'RM-3B-3', consumedKg: 61 }
+      ],
+      adhesiveConsumedL2Kg: 11.81,
+      outputRoll: { barcode: 'SFG-LAM2-B', netWeightKg: 558, outputType: 'SFG' }
+    }]
+  };
+  assert.deepEqual(lineageProblems(lam2ThreeRollsB).blocks, []);
+  const lam2StepB = buildRollLineage(lam2ThreeRollsB).steps.find((s) => s.stage === 'lamination2');
+  assert.equal(lam2StepB.lossKg, 2.41);
+
+  // 1c) Real over-output (> ceiling + 0.05 slack) with substrate3Rolls still blocks
+  const lam2Over = {
+    ...lam2ThreeRollsA,
+    sfgConsumptions: [{
+      ...lam2ThreeRollsA.sfgConsumptions[0],
+      outputRoll: { barcode: 'SFG-LAM2-A-OVER', netWeightKg: 1042.30, outputType: 'SFG' }
+    }]
+  };
+  assert.ok(lineageProblems(lam2Over).blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
+
+  // 1d) Single substrate3 without substrate3Rolls array still counts
+  const lam2SingleSub3 = {
+    orderId: 'ORD-PASS2-SINGLE-SUB3',
+    sfgConsumptions: [{
+      orderId: 'ORD-PASS2-SINGLE-SUB3',
+      targetProcess: 'Lamination (Pass 2)',
+      sfgBatchCode: 'SFG-LAM1-S',
+      consumedKg: 500,
+      availableKg: 500,
+      substrate3: { barcode: 'RM-3S-1', consumedKg: 400 },
+      adhesiveConsumedL2Kg: 25,
+      outputRoll: { barcode: 'SFG-LAM2-S', netWeightKg: 920, outputType: 'SFG' }
+    }]
+  };
+  assert.deepEqual(lineageProblems(lam2SingleSub3).blocks, []);
+  const lam2StepS = buildRollLineage(lam2SingleSub3).steps.find((s) => s.stage === 'lamination2');
+  assert.equal(lam2StepS.addedSubstrateKg, 400);
+  assert.equal(lam2StepS.lossKg, 5);
+
+  // 2) deferLamToGroup preserves existing findings (e.g. duplicate barcode "consumed more than once")
+  const dupMultiLotOk = {
+    orderId: 'ORD-DUP-DEFER',
+    adhesiveConsumedL1Kg: 20,
+    sfgConsumptions: [
+      {
+        orderId: 'ORD-DUP-DEFER',
+        targetProcess: 'Lamination (Pass 1)',
+        sfgBatchCode: 'SFG-DUP-1',
+        consumedKg: 60,
+        availableKg: 100,
+        substrate2: { barcode: 'RM-DUP-SUB', consumedKg: 40 },
+        outputRoll: { barcode: 'SFG-OUT-1', netWeightKg: 65, outputType: 'SFG' }
+      },
+      {
+        orderId: 'ORD-DUP-DEFER',
+        targetProcess: 'Lamination (Pass 1)',
+        sfgBatchCode: 'SFG-DUP-1',
+        consumedKg: 50,
+        availableKg: 100,
+        substrate2: { barcode: 'RM-DUP-SUB', consumedKg: 30 },
+        outputRoll: { barcode: 'SFG-OUT-2', netWeightKg: 135, outputType: 'SFG' }
+      }
+    ]
+  };
+  const dupProblemsOk = lineageProblems(dupMultiLotOk);
+  assert.ok(dupProblemsOk.blocks.some((b) => b.includes('consumed more than once')));
+  assert.ok(!dupProblemsOk.blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
+
+  const dupMultiLotOver = {
+    ...dupMultiLotOk,
+    sfgConsumptions: [
+      dupMultiLotOk.sfgConsumptions[0],
+      { ...dupMultiLotOk.sfgConsumptions[1], outputRoll: { barcode: 'SFG-OUT-2', netWeightKg: 135.10, outputType: 'SFG' } }
+    ]
+  };
+  const dupProblemsOver = lineageProblems(dupMultiLotOver);
+  assert.ok(dupProblemsOver.blocks.some((b) => b.includes('consumed more than once')));
+  assert.ok(dupProblemsOver.blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
+
+  // 3) Explicit 0 or blank '' adhesive on a log suppresses record-level fallback
+  for (const explicitBlank of [0, '']) {
+    const noFallbackRecord = {
+      orderId: 'ORD-NO-FALLBACK',
+      adhesiveConsumedL1Kg: 75.88,
+      sfgConsumptions: [{
+        orderId: 'ORD-NO-FALLBACK',
+        targetProcess: 'Lamination (Pass 1)',
+        sfgBatchCode: 'SFG-NF-1',
+        consumedKg: 50,
+        availableKg: 50,
+        substrate2: { barcode: 'RM-NF-SUB', consumedKg: 30 },
+        adhesiveConsumedL1Kg: explicitBlank,
+        outputRoll: { barcode: 'SFG-NF-OUT', netWeightKg: 100, outputType: 'SFG' }
+      }]
+    };
+    const probs = lineageProblems(noFallbackRecord);
+    assert.ok(probs.blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
+  }
+
+  // 4) Fixed adhesive field priority: log adhesiveConsumedL1Kg > scrapBreakdown > log.adhesiveKg (NOT max)
+  const priorityRecord = {
+    orderId: 'ORD-ADH-PRIO',
+    sfgConsumptions: [{
+      orderId: 'ORD-ADH-PRIO',
+      targetProcess: 'Lamination (Pass 1)',
+      sfgBatchCode: 'SFG-PRIO-1',
+      consumedKg: 100,
+      availableKg: 100,
+      substrate2: { barcode: 'RM-PRIO-SUB', consumedKg: 80 },
+      adhesiveConsumedL1Kg: 20,
+      scrapBreakdown: { adhesiveConsumedL1Kg: 90 },
+      adhesiveKg: 150,
+      outputRoll: { barcode: 'SFG-PRIO-OUT', netWeightKg: 210, outputType: 'SFG' }
+    }]
+  };
+  const prioLineage = buildRollLineage(priorityRecord);
+  assert.equal(prioLineage.steps[0].addedAdhesiveKg, 20);
+  // Output 210 > 100 + 80 + 20 = 200 -> must block instead of taking 150
+  assert.ok(lineageProblems(priorityRecord).blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
 });
