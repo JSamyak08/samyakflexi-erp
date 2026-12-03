@@ -69,9 +69,9 @@ function laminationAdhesiveFromLog(log, stage) {
   if (stage !== 'lamination1' && stage !== 'lamination2') return { kg: 0, hasField: false };
   const sb = log?.scrapBreakdown && typeof log.scrapBreakdown === 'object' ? log.scrapBreakdown : {};
   const candidates = stage === 'lamination2'
-    ? [log?.adhesiveConsumedL2Kg, sb.adhesiveConsumedL2Kg, log?.adhesiveKg]
-    : [log?.adhesiveConsumedL1Kg, sb.adhesiveConsumedL1Kg, log?.adhesiveKg];
-  const hasField = candidates.some((val) => val !== undefined && val !== null);
+    ? [log?.adhesiveConsumedL2Kg, sb.adhesiveConsumedL2Kg, log?.adhesiveKg, sb.adhesiveKg]
+    : [log?.adhesiveConsumedL1Kg, sb.adhesiveConsumedL1Kg, log?.adhesiveKg, sb.adhesiveKg];
+  const hasField = candidates.some((val) => val !== undefined && val !== null && !(typeof val === 'string' && val.trim() === ''));
   for (const val of candidates) {
     const parsed = kgOrNull(val);
     if (parsed !== null) {

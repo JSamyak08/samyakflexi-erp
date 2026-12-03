@@ -440,27 +440,44 @@ test('substrate3Rolls, deferred multi-lot findings preservation, explicit 0/blan
   assert.ok(dupProblemsOver.blocks.some((b) => b.includes('consumed more than once')));
   assert.ok(dupProblemsOver.blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
 
-  // 3) Explicit 0 or blank '' adhesive on a log suppresses record-level fallback
-  for (const explicitBlank of [0, '']) {
-    const noFallbackRecord = {
-      orderId: 'ORD-NO-FALLBACK',
+  // 3) Explicit 0 on a log suppresses record-level fallback; blank '' / whitespace '   ' counts as no field and allows fallback
+  const explicitZeroRecord = {
+    orderId: 'ORD-EXPLICIT-ZERO',
+    adhesiveConsumedL1Kg: 75.88,
+    sfgConsumptions: [{
+      orderId: 'ORD-EXPLICIT-ZERO',
+      targetProcess: 'Lamination (Pass 1)',
+      sfgBatchCode: 'SFG-EZ-1',
+      consumedKg: 50,
+      availableKg: 50,
+      substrate2: { barcode: 'RM-EZ-SUB', consumedKg: 30 },
+      adhesiveConsumedL1Kg: 0,
+      outputRoll: { barcode: 'SFG-EZ-OUT', netWeightKg: 100, outputType: 'SFG' }
+    }]
+  };
+  assert.ok(lineageProblems(explicitZeroRecord).blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
+
+  for (const emptyText of ['', '   ']) {
+    const fallbackAllowedRecord = {
+      orderId: 'ORD-ALLOW-FALLBACK',
       adhesiveConsumedL1Kg: 75.88,
       sfgConsumptions: [{
-        orderId: 'ORD-NO-FALLBACK',
+        orderId: 'ORD-ALLOW-FALLBACK',
         targetProcess: 'Lamination (Pass 1)',
-        sfgBatchCode: 'SFG-NF-1',
+        sfgBatchCode: 'SFG-AF-1',
         consumedKg: 50,
         availableKg: 50,
-        substrate2: { barcode: 'RM-NF-SUB', consumedKg: 30 },
-        adhesiveConsumedL1Kg: explicitBlank,
-        outputRoll: { barcode: 'SFG-NF-OUT', netWeightKg: 100, outputType: 'SFG' }
+        substrate2: { barcode: 'RM-AF-SUB', consumedKg: 30 },
+        adhesiveConsumedL1Kg: emptyText,
+        outputRoll: { barcode: 'SFG-AF-OUT', netWeightKg: 100, outputType: 'SFG' }
       }]
     };
-    const probs = lineageProblems(noFallbackRecord);
-    assert.ok(probs.blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
+    assert.deepEqual(lineageProblems(fallbackAllowedRecord).blocks, []);
+    const fallbackLineage = buildRollLineage(fallbackAllowedRecord);
+    assert.equal(fallbackLineage.steps[0].addedAdhesiveKg, 75.88);
   }
 
-  // 4) Fixed adhesive field priority: log adhesiveConsumedL1Kg > scrapBreakdown > log.adhesiveKg (NOT max)
+  // 4) Fixed adhesive field priority: log adhesiveConsumedL1Kg > scrapBreakdown > log.adhesiveKg > sb.adhesiveKg (NOT max)
   const priorityRecord = {
     orderId: 'ORD-ADH-PRIO',
     sfgConsumptions: [{
@@ -471,13 +488,52 @@ test('substrate3Rolls, deferred multi-lot findings preservation, explicit 0/blan
       availableKg: 100,
       substrate2: { barcode: 'RM-PRIO-SUB', consumedKg: 80 },
       adhesiveConsumedL1Kg: 20,
-      scrapBreakdown: { adhesiveConsumedL1Kg: 90 },
+      scrapBreakdown: { adhesiveConsumedL1Kg: 90, adhesiveKg: 180 },
       adhesiveKg: 150,
       outputRoll: { barcode: 'SFG-PRIO-OUT', netWeightKg: 210, outputType: 'SFG' }
     }]
   };
   const prioLineage = buildRollLineage(priorityRecord);
   assert.equal(prioLineage.steps[0].addedAdhesiveKg, 20);
-  // Output 210 > 100 + 80 + 20 = 200 -> must block instead of taking 150
+  // Output 210 > 100 + 80 + 20 = 200 -> must block instead of taking 150 or 180
   assert.ok(lineageProblems(priorityRecord).blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
+
+  // 4b) Only scrapBreakdown.adhesiveKg present -> used cleanly (also when higher-priority field is '   ')
+  for (const higherField of [undefined, '   ']) {
+    const sbAdhesiveOnlyRecord = {
+      orderId: 'ORD-SB-ADHESIVE',
+      sfgConsumptions: [{
+        orderId: 'ORD-SB-ADHESIVE',
+        targetProcess: 'Lamination (Pass 2)',
+        sfgBatchCode: 'SFG-SBA-1',
+        consumedKg: 100,
+        availableKg: 100,
+        substrate3: { barcode: 'RM-SBA-SUB', consumedKg: 80 },
+        adhesiveConsumedL2Kg: higherField,
+        scrapBreakdown: { adhesiveKg: 25 },
+        outputRoll: { barcode: 'SFG-SBA-OUT', netWeightKg: 205, outputType: 'SFG' }
+      }]
+    };
+    assert.deepEqual(lineageProblems(sbAdhesiveOnlyRecord).blocks, []);
+    const sbLineage = buildRollLineage(sbAdhesiveOnlyRecord);
+    assert.equal(sbLineage.steps[0].addedAdhesiveKg, 25);
+  }
+
+  // 4c) Explicit 0 still wins over sb.adhesiveKg (first numeric value wins, not max)
+  const zeroBeatsSbRecord = {
+    orderId: 'ORD-ZERO-VS-SB',
+    sfgConsumptions: [{
+      orderId: 'ORD-ZERO-VS-SB',
+      targetProcess: 'Lamination (Pass 1)',
+      sfgBatchCode: 'SFG-ZSB-1',
+      consumedKg: 100,
+      availableKg: 100,
+      substrate2: { barcode: 'RM-ZSB-SUB', consumedKg: 80 },
+      adhesiveConsumedL1Kg: 0,
+      scrapBreakdown: { adhesiveKg: 25 },
+      outputRoll: { barcode: 'SFG-ZSB-OUT', netWeightKg: 200, outputType: 'SFG' }
+    }]
+  };
+  assert.equal(buildRollLineage(zeroBeatsSbRecord).steps[0].addedAdhesiveKg, 0);
+  assert.ok(lineageProblems(zeroBeatsSbRecord).blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
 });

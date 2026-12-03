@@ -127,7 +127,12 @@ export function isPlaceholderText(value) {
 
 export function finiteNumber(value) {
   if (value === null || value === undefined || value === '') return null;
-  if (typeof value === 'string' && isPlaceholderText(value)) return null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed || isPlaceholderText(trimmed)) return null;
+    const number = Number(trimmed);
+    return Number.isFinite(number) ? number : null;
+  }
   const number = typeof value === 'number' ? value : Number(String(value).trim());
   return Number.isFinite(number) ? number : null;
 }
