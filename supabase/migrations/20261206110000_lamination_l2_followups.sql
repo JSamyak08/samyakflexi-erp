@@ -681,7 +681,29 @@ SELECT
     WHEN spec.resolved_passes = 1
       THEN ROUND(GREATEST(COALESCE(runs_agg.l1_kg, 0), COALESCE(rec_agg.l1_kg, 0), COALESCE(sfg_agg.l1_kg, 0)), 2)
     ELSE 0::numeric
-  END AS last_pass_output_kg
+  END AS last_pass_output_kg,
+  ROUND(COALESCE(o.order_qty_kg, 0), 2) AS target_kg,
+  CASE
+    WHEN COALESCE(o.order_qty_kg, 0) > 0 THEN ROUND(
+      ((CASE
+        WHEN spec.resolved_passes >= 2
+          THEN GREATEST(COALESCE(runs_agg.l2_kg, 0), COALESCE(rec_agg.l2_kg, 0), COALESCE(sfg_agg.l2_kg, 0))
+        WHEN spec.resolved_passes = 1
+          THEN GREATEST(COALESCE(runs_agg.l1_kg, 0), COALESCE(rec_agg.l1_kg, 0), COALESCE(sfg_agg.l1_kg, 0))
+        ELSE 0::numeric
+      END) / o.order_qty_kg) * 100.0,
+      2
+    )
+    WHEN (CASE
+      WHEN spec.resolved_passes >= 2
+        THEN GREATEST(COALESCE(runs_agg.l2_kg, 0), COALESCE(rec_agg.l2_kg, 0), COALESCE(sfg_agg.l2_kg, 0))
+      WHEN spec.resolved_passes = 1
+        THEN GREATEST(COALESCE(runs_agg.l1_kg, 0), COALESCE(rec_agg.l1_kg, 0), COALESCE(sfg_agg.l1_kg, 0))
+      ELSE 0::numeric
+    END) > 0 THEN 100::numeric
+    ELSE 0::numeric
+  END AS progress_pct,
+  COALESCE(runs_agg.posted_runs, '[]'::jsonb) AS posted_runs
 FROM public.orders o
 LEFT JOIN LATERAL (
   SELECT to_jsonb(jm) AS jm_json
@@ -714,7 +736,19 @@ LEFT JOIN (
   SELECT
     lr.order_id,
     SUM(CASE WHEN lr.pass = 2 THEN COALESCE(lr.output_net_kg, 0) ELSE 0 END) AS l2_kg,
-    SUM(CASE WHEN lr.pass IS DISTINCT FROM 2 THEN COALESCE(lr.output_net_kg, 0) ELSE 0 END) AS l1_kg
+    SUM(CASE WHEN lr.pass IS DISTINCT FROM 2 THEN COALESCE(lr.output_net_kg, 0) ELSE 0 END) AS l1_kg,
+    COALESCE(
+      jsonb_agg(
+        jsonb_build_object(
+          'id', lr.id,
+          'pass', lr.pass,
+          'outputKg', ROUND(COALESCE(lr.output_net_kg, 0), 2),
+          'postedAt', lr.posted_at
+        )
+        ORDER BY lr.posted_at DESC, lr.id ASC
+      ),
+      '[]'::jsonb
+    ) AS posted_runs
   FROM public.lamination_runs lr
   WHERE COALESCE(lr.status, 'posted') <> 'voided'
     AND lr.order_id IS NOT NULL

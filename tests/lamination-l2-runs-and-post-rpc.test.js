@@ -1038,7 +1038,27 @@ test('GSM variance tolerance and Meters Run warning tolerance default to 5% and 
 test('Lamination Operator reads lamination_order_progress without direct SELECT on production_records and with no wastage fields', async () => {
   const db = await setupL2PgliteDb();
 
-  // Seed historical production record progress with wastage columns populated (e.g. from slitting/printing/legacy entry)
+  // Post a lamination run as Lamination Operator so posted_runs is populated on ORD-3L
+  await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);`);
+  const postedRun = await db.query('SELECT public.post_lamination_run($1::jsonb) AS payload', [JSON.stringify({
+    clientRequestId: 'req-op-progress-3l',
+    orderId: 'ORD-3L',
+    pass: 1,
+    inputRolls: [{ barcode: 'SFG-PRT-3L', consumedKg: 50, metersRun: 2500 }],
+    substrateRolls: [{ barcode: 'RM-SUB-100', consumedKg: 40 }],
+    outputRolls: [{ barcode: 'SFG-3L-OP-L1', grossWeightKg: 52, tareWeightKg: 2, netWeightKg: 50, lengthMeters: 2500, widthMm: 800 }],
+    stageMeters: 2500,
+    wasteMeters: 4,
+    wastePlainSubstrateKg: 1.5,
+    wasteLaminateKg: 0.9,
+    adhesiveGsmEntered: 1.8,
+    ncoKg: 3,
+    ohKg: 2.13,
+  })]);
+  await db.exec('COMMIT;');
+  const expectedRunId = postedRun.rows[0].payload.run.id;
+
+  // Also seed higher legacy production record progress with wastage columns populated
   await db.exec(`
     INSERT INTO public.production_records (
       id, order_id, job_name, job_code, status,
@@ -1069,12 +1089,21 @@ test('Lamination Operator reads lamination_order_progress without direct SELECT 
     /permission denied/i
   );
 
-  // 3) Lamination Operator reads public.lamination_order_progress cleanly with zero wastage columns
+  // 3) Lamination Operator reads public.lamination_order_progress cleanly with zero wastage, adhesive, or flag columns
   const lamOpProgress = await asUser(db, '11111111-1111-1111-1111-111111111111', () =>
     db.query(`SELECT * FROM public.lamination_order_progress ORDER BY order_id`)
   );
   const colNames = lamOpProgress.fields.map((f) => f.name);
-  assert.deepEqual(colNames, ['order_id', 'lamination_passes', 'l1_output_kg', 'l2_output_kg', 'last_pass_output_kg']);
+  assert.deepEqual(colNames, [
+    'order_id',
+    'lamination_passes',
+    'l1_output_kg',
+    'l2_output_kg',
+    'last_pass_output_kg',
+    'target_kg',
+    'progress_pct',
+    'posted_runs',
+  ]);
   for (const col of colNames) {
     assert.doesNotMatch(col, /wastage|waste|adhesive|gsm|nco|oh|flag|allowance/i);
   }
@@ -1082,9 +1111,18 @@ test('Lamination Operator reads lamination_order_progress without direct SELECT 
   const ord3l = lamOpProgress.rows.find((r) => r.order_id === 'ORD-3L');
   assert.ok(ord3l);
   assert.equal(Number(ord3l.lamination_passes), 2);
-  assert.equal(Number(ord3l.l1_output_kg), 72.5);
+  assert.equal(Number(ord3l.l1_output_kg), 122.5);
   assert.equal(Number(ord3l.l2_output_kg), 118.25);
   assert.equal(Number(ord3l.last_pass_output_kg), 118.25);
+  assert.equal(Number(ord3l.target_kg), 200);
+  assert.equal(Number(ord3l.progress_pct), 59.13);
+  assert.equal(Array.isArray(ord3l.posted_runs), true);
+  assert.equal(ord3l.posted_runs.length, 1);
+  assert.deepEqual(Object.keys(ord3l.posted_runs[0]).sort(), ['id', 'outputKg', 'pass', 'postedAt']);
+  assert.equal(ord3l.posted_runs[0].id, expectedRunId);
+  assert.equal(ord3l.posted_runs[0].pass, 1);
+  assert.equal(ord3l.posted_runs[0].outputKg, 50);
+  assert.ok(ord3l.posted_runs[0].postedAt);
 
   // 4) Printing Operator cannot read lamination_order_progress (0 rows)
   const printOpProgress = await asUser(db, '44444444-4444-4444-4444-444444444444', () =>

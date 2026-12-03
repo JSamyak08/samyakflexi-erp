@@ -532,7 +532,7 @@ export async function fetchLaminationOrderProgress() {
     const rows = await paginateQuery(
       () => supabase
         .from('lamination_order_progress')
-        .select('order_id, lamination_passes, l1_output_kg, l2_output_kg, last_pass_output_kg')
+        .select('order_id, lamination_passes, l1_output_kg, l2_output_kg, last_pass_output_kg, target_kg, progress_pct, posted_runs')
         .order('order_id', { ascending: true }),
       { onError: () => [] }
     );
@@ -542,6 +542,9 @@ export async function fetchLaminationOrderProgress() {
       l1OutputKg: Number(row.l1_output_kg) || 0,
       l2OutputKg: Number(row.l2_output_kg) || 0,
       lastPassOutputKg: Number(row.last_pass_output_kg) || 0,
+      targetKg: Number(row.target_kg) || 0,
+      progressPct: Number(row.progress_pct) || 0,
+      postedRuns: Array.isArray(row.posted_runs) ? row.posted_runs : [],
     }));
   } catch {
     return [];
