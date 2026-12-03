@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 import {
   buildPackingListPrintModel,
+  finiteNumber,
   formatPackingKg,
   printableScale,
   printableText,
@@ -255,4 +256,13 @@ test('the customer block prints directory values and Not Available, and filler s
   assert.match(html, /class="pl-center">1</);
   assert.match(html, /class="pl-center">2</);
   assert.doesNotMatch(html, /class="pl-center">23</);
+});
+
+test('packingListPrint finiteNumber returns null for whitespace-only strings and keeps trimmed 0 as 0', () => {
+  assert.equal(finiteNumber(''), null);
+  assert.equal(finiteNumber('   '), null);
+  assert.equal(finiteNumber('   ', 4.5), 4.5);
+  assert.equal(finiteNumber('  0  '), 0);
+  assert.equal(finiteNumber(0), 0);
+  assert.equal(finiteNumber(' 15.75 '), 15.75);
 });

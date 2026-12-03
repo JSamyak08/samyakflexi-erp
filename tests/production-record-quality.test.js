@@ -10,7 +10,8 @@ import {
   resolveJobSpec,
   assessFormMeasures,
   assertPersistableMeasures,
-  filmTypeToken
+  filmTypeToken,
+  finiteNumber
 } from '../src/utils/productionRecordQuality.js';
 
 test('placeholder tokens are rejected and PET is a real film', () => {
@@ -136,4 +137,13 @@ test('width within 5 mm matches and a wider film warns', () => {
   const wide = compareSubstrate({ spec, actual: { filmType: 'PET', widthMm: 730, micron: 12 } });
   assert.equal(wide.sizeMatch, false);
   assert.ok(wide.warnings.length > 0);
+});
+
+test('finiteNumber returns null for whitespace-only strings and keeps trimmed 0 as 0', () => {
+  assert.equal(finiteNumber(''), null);
+  assert.equal(finiteNumber('   '), null);
+  assert.equal(finiteNumber('\t\n '), null);
+  assert.equal(finiteNumber('  0  '), 0);
+  assert.equal(finiteNumber(0), 0);
+  assert.equal(finiteNumber(' 12.5 '), 12.5);
 });

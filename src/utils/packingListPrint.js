@@ -47,8 +47,15 @@ export function printableText(value, fillers = []) {
 
 export function finiteNumber(...values) {
   for (const value of values) {
-    if (value === undefined || value === null || value === '') continue;
-    const number = Number(value);
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) continue;
+      const number = Number(trimmed);
+      if (Number.isFinite(number)) return number;
+      continue;
+    }
+    const number = typeof value === 'number' ? value : Number(String(value).trim());
     if (Number.isFinite(number)) return number;
   }
   return null;

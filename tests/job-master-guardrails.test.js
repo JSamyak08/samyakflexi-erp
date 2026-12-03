@@ -23,7 +23,8 @@ import {
   substrateMatchSummary,
   mergeGuardrailLimits,
   resolveFilmFacts,
-  mergeDensityTable
+  mergeDensityTable,
+  finiteNumber
 } from '../src/utils/jobMasterGuardrails.js';
 
 const petJob = {
@@ -727,3 +728,16 @@ test('end-press guardrail blocks missing barcodes, unlisted barcodes and invalid
 function roundAway(expected, percent) {
   return Math.round((expected * (1 + (percent + 0.2) / 100)) * 100) / 100;
 }
+
+test('finiteNumber in guardrails returns null for whitespace-only strings and keeps trimmed 0 as 0', () => {
+  assert.equal(finiteNumber(''), null);
+  assert.equal(finiteNumber('   '), null);
+  assert.equal(finiteNumber('\t\n '), null);
+  assert.equal(finiteNumber('  0  '), 0);
+  assert.equal(finiteNumber(0), 0);
+  assert.equal(finiteNumber(' 42.25 '), 42.25);
+
+  const saved = measureColumnsForSave({ actualMetersPrinted: '   ', qtySlitting: '  0  ' });
+  assert.equal(saved.actual_meters_printed, null);
+  assert.equal(saved.qty_slitting, 0);
+});
