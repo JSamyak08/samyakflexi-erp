@@ -197,6 +197,7 @@ export default function LaminationWorkspace({
   machines = [],
   productionRecords = [],
   laminationRuns = [],
+  orderProgress = null,
   cylinders = [],
   inks = [],
   grns = [],
@@ -232,8 +233,9 @@ export default function LaminationWorkspace({
       matchedSfg,
       matchedRecords,
       laminationRuns,
+      orderProgress,
     }),
-    [order, spec.laminationPasses, matchedSfg, matchedRecords, laminationRuns]
+    [order, spec.laminationPasses, matchedSfg, matchedRecords, laminationRuns, orderProgress]
   );
 
   const readyL1Lots = useMemo(

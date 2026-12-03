@@ -413,6 +413,7 @@ export function computeOrderLaminationProgress({
   matchedSfg = [],
   matchedRecords = [],
   laminationRuns = [],
+  orderProgress = null,
 } = {}) {
   const targetKg = Number(order?.orderQtyKg ?? order?.quantityKg ?? 0) || 0;
   const requiredPass = laminationPasses >= 2 ? 2 : (laminationPasses === 1 ? 1 : 0);
@@ -430,6 +431,8 @@ export function computeOrderLaminationProgress({
       if (Number(run.pass) === 2) l2OutputKg += kg;
       else l1OutputKg += kg;
     }
+    l1OutputKg = Math.max(l1OutputKg, Number(orderProgress?.l1OutputKg) || 0);
+    l2OutputKg = Math.max(l2OutputKg, Number(orderProgress?.l2OutputKg) || 0);
   } else {
     const sfgL1 = matchedSfg
       .filter((lot) => classifySfgLotForLamination(lot) === 'lam_l1')
@@ -441,14 +444,15 @@ export function computeOrderLaminationProgress({
     const recL1 = (matchedRecords || []).reduce((sum, r) => sum + (Number(r.qtyLaminationL1) || 0), 0);
     const recL2 = (matchedRecords || []).reduce((sum, r) => sum + (Number(r.qtySecondPassL2) || 0), 0);
 
-    l1OutputKg = Math.max(sfgL1, recL1);
-    l2OutputKg = Math.max(sfgL2, recL2);
+    l1OutputKg = Math.max(sfgL1, recL1, Number(orderProgress?.l1OutputKg) || 0);
+    l2OutputKg = Math.max(sfgL2, recL2, Number(orderProgress?.l2OutputKg) || 0);
   }
 
   l1OutputKg = round2(l1OutputKg);
   l2OutputKg = round2(l2OutputKg);
 
-  const lastPassOutputKg = requiredPass === 2 ? l2OutputKg : (requiredPass === 1 ? l1OutputKg : 0);
+  const passFromTotals = requiredPass === 2 ? l2OutputKg : (requiredPass === 1 ? l1OutputKg : 0);
+  const lastPassOutputKg = round2(Math.max(passFromTotals, Number(orderProgress?.lastPassOutputKg) || 0));
   const remainingKg = targetKg > 0 ? round2(Math.max(0, targetKg - lastPassOutputKg)) : 0;
   const progressPct = targetKg > 0
     ? round2((lastPassOutputKg / targetKg) * 100)
@@ -476,7 +480,14 @@ export function buildLaminationQueue({
   jobMasters = [],
   productionRecords = [],
   laminationRuns = [],
+  laminationOrderProgress = [],
 } = {}) {
+  const progressByOrderId = new Map();
+  for (const row of laminationOrderProgress || []) {
+    if (row?.orderId) {
+      progressByOrderId.set(cleanOrderIdToken(row.orderId), row);
+    }
+  }
   const items = [];
 
   for (const order of orders || []) {
@@ -508,12 +519,14 @@ export function buildLaminationQueue({
     const readyL1Kg = round2(readyL1Lots.reduce((sum, lot) => sum + lot.availableKg, 0));
     const readyL2Kg = round2(readyL2Lots.reduce((sum, lot) => sum + lot.availableKg, 0));
 
+    const orderProgress = progressByOrderId.get(cleanOrderIdToken(order.id)) || null;
     const progress = computeOrderLaminationProgress({
       order,
       laminationPasses: spec.laminationPasses,
       matchedSfg,
       matchedRecords,
       laminationRuns,
+      orderProgress,
     });
 
     const isExplicitClosed = Boolean(

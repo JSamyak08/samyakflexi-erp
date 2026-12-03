@@ -204,6 +204,29 @@ test('buildLaminationQueue groups by order, excludes single-layer jobs, tracks l
   assert.equal(ord101.lastPassOutputKg, 150);
   assert.equal(ord101.progressPct, 30);
 
+  // When productionRecords is empty (Lamination Operator cannot SELECT production_records)
+  // and SFG lots have already been consumed, laminationOrderProgress drives progress & completion
+  const operatorQueue = buildLaminationQueue({
+    orders: [
+      {
+        id: 'ORD-2026-106',
+        jobName: 'Operator Read Progress Duplex',
+        clientName: 'Alpha',
+        orderQtyKg: 200,
+        layers: [{ id: 1, filmType: 'PET', micron: 12 }, { id: 2, filmType: 'LDPE', micron: 40 }],
+      },
+    ],
+    sfgGoods: [],
+    productionRecords: [],
+    laminationOrderProgress: [
+      { orderId: 'ORD-2026-106', l1OutputKg: 210, l2OutputKg: 0, lastPassOutputKg: 210 },
+    ],
+  });
+  assert.equal(operatorQueue.length, 1);
+  assert.equal(operatorQueue[0].lastPassOutputKg, 210);
+  assert.equal(operatorQueue[0].progressPct, 105);
+  assert.equal(operatorQueue[0].isCompleted, true);
+
   const readyL2 = filterLaminationQueue(queue, { tab: 'queue', statusFilter: 'ready_l2' });
   assert.deepEqual(readyL2.map((q) => q.orderId), ['ORD-2026-101']);
 

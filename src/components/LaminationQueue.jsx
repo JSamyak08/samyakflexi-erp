@@ -110,6 +110,7 @@ export default function LaminationQueue({
   machines = [],
   productionRecords = [],
   laminationRuns = [],
+  laminationOrderProgress = [],
   cylinders = [],
   inks = [],
   grns = [],
@@ -129,8 +130,8 @@ export default function LaminationQueue({
   const activeView = section === 'completed' ? 'completed' : (section === 'job' && focusOrderId ? 'job' : 'queue');
 
   const queueItems = useMemo(
-    () => buildLaminationQueue({ orders, sfgGoods, jobMasters, productionRecords, laminationRuns }),
-    [orders, sfgGoods, jobMasters, productionRecords, laminationRuns]
+    () => buildLaminationQueue({ orders, sfgGoods, jobMasters, productionRecords, laminationRuns, laminationOrderProgress }),
+    [orders, sfgGoods, jobMasters, productionRecords, laminationRuns, laminationOrderProgress]
   );
 
   const clientOptions = useMemo(
@@ -344,6 +345,7 @@ export default function LaminationQueue({
           machines={machines}
           productionRecords={productionRecords}
           laminationRuns={laminationRuns}
+          orderProgress={(laminationOrderProgress || []).find((p) => p?.orderId === focusOrderId) || null}
           cylinders={cylinders}
           inks={inks}
           grns={grns}
