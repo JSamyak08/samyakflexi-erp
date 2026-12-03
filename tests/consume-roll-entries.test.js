@@ -240,9 +240,16 @@ test('several child rolls require a quantity each and do not hard-cap output abo
 
   const reference = outputReferenceKg(1000, 80);
   assert.equal(reference, 1080);
+  assert.equal(outputReferenceKg(869.40, 785.22, 75.88), 1730.5);
   const warning = outputOverReferenceWarning({ outputNetKg: 1100, consumedKg: 1000, substrateConsumedKg: 80 });
-  assert.match(warning, /still allowed/);
+  assert.match(warning, /1080\.00 kg/);
+  assert.equal(/still allowed/i.test(warning), false);
   assert.equal(outputOverReferenceWarning({ outputNetKg: 1080, consumedKg: 1000, substrateConsumedKg: 80 }), '');
+  assert.equal(outputOverReferenceWarning({ outputNetKg: 1714, consumedKg: 869.40, substrateConsumedKg: 785.22, adhesiveConsumedKg: 75.88 }), '');
+  const overAdhWarning = outputOverReferenceWarning({ outputNetKg: 1730.56, consumedKg: 869.40, substrateConsumedKg: 785.22, adhesiveConsumedKg: 75.88 });
+  assert.match(overAdhWarning, /1730\.50 kg/);
+  assert.match(overAdhWarning, /parent roll \+ substrate \+ adhesive/);
+  assert.equal(/still allowed/i.test(overAdhWarning), false);
 
   const child = buildChildOutputRoll({
     barcode: 'SFG-BC-1-R02',

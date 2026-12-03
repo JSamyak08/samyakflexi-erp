@@ -69,21 +69,32 @@ export function sumOutputNet(firstGross, firstTare, extras) {
   return round2(first + extra);
 }
 
+export const CONSUME_MASS_SLACK_KG = 0.05;
+
 /**
- * Reference mass the single popup already had available: parent kg consumed
- * plus substrate 2 kg consumed. Adhesive and scrap are separate fields and
- * were never subtracted from or added to an output cap. There is no existing
- * hard cap, so going over this reference is a warning, not an error.
+ * Reference mass available for consume output: parent kg consumed
+ * plus substrate kg consumed plus lamination adhesive kg consumed.
  */
-export function outputReferenceKg(consumedKg, substrateConsumedKg) {
-  return round2((Number(consumedKg) || 0) + (Number(substrateConsumedKg) || 0));
+export function outputReferenceKg(consumedKg, substrateConsumedKg, adhesiveConsumedKg = 0) {
+  return round2((Number(consumedKg) || 0) + (Number(substrateConsumedKg) || 0) + (Number(adhesiveConsumedKg) || 0));
 }
 
-export function outputOverReferenceWarning({ outputNetKg, consumedKg, substrateConsumedKg }) {
+export function outputOverReferenceWarning({
+  outputNetKg,
+  consumedKg,
+  substrateConsumedKg,
+  adhesiveConsumedKg = 0,
+}) {
   const output = round2(outputNetKg);
-  const reference = outputReferenceKg(consumedKg, substrateConsumedKg);
+  const adhesive = round2(adhesiveConsumedKg);
+  const reference = outputReferenceKg(consumedKg, substrateConsumedKg, adhesive);
   if (!(output > reference)) return '';
-  return `Output total ${output.toFixed(2)} kg is above the consumed roll plus substrate 2 (${reference.toFixed(2)} kg). Saving is still allowed: this popup has never blocked output weight against input weight.`;
+  const over = round2(output - reference);
+  const refParts = adhesive > 0 ? 'parent roll + substrate + adhesive' : 'consumed roll + substrate';
+  if (over > CONSUME_MASS_SLACK_KG) {
+    return `Output total ${output.toFixed(2)} kg exceeds ${refParts} (${reference.toFixed(2)} kg) by ${over.toFixed(2)} kg (max ${CONSUME_MASS_SLACK_KG.toFixed(2)} kg slack).`;
+  }
+  return `Output total ${output.toFixed(2)} kg is ${over.toFixed(2)} kg above ${refParts} (${reference.toFixed(2)} kg), within ${CONSUME_MASS_SLACK_KG.toFixed(2)} kg rounding slack.`;
 }
 
 function codeKey(value) {

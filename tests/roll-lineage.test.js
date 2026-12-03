@@ -1,7 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { NOT_RECORDED } from '../src/utils/productionRecordQuality.js';
-import { buildRollLineage } from '../src/utils/rollLineage.js';
+import {
+  CONSUME_MASS_SLACK_KG,
+  assessConsumeStep,
+  buildRollLineage,
+  lineageProblems
+} from '../src/utils/rollLineage.js';
+
+const root = path.resolve(import.meta.dirname, '..');
 
 const chain = {
   orderId: 'ORD-1',
@@ -202,4 +211,111 @@ test('summarizes steps per manufacturing stage, fixes reverse logging order, and
   // No dispatch missing weight warnings
   const dispatchWeightWarnings = lineage.findings.filter(f => f.message.includes('Dispatch Packing: weight is Not recorded'));
   assert.equal(dispatchWeightWarnings.length, 0);
+});
+
+test('ORD-2026-237 lamination Pass 1 and Pass 2 include adhesive in mass ceiling and slack checks', () => {
+  assert.equal(CONSUME_MASS_SLACK_KG, 0.05);
+
+  // Exact screenshot mass balance: printed 869.40 + substrate 785.22 + adhesive 75.88 = 1730.50; output 1714.00 (+ 16.50 scrap)
+  const pass1Step = assessConsumeStep({
+    stage: 'Lamination (Pass 1)',
+    inputKg: 869.40,
+    substrateKg: 785.22,
+    adhesiveKg: 75.88,
+    outputKg: 1714.00,
+    barcode: 'SFG-PRT-237',
+    availableKg: 869.40
+  });
+  assert.deepEqual(pass1Step.blocks, []);
+
+  // Pass 2 with adhesiveConsumedL2Kg gives zero blocks
+  const pass2Step = assessConsumeStep({
+    stage: 'Lamination (Pass 2)',
+    inputKg: 869.40,
+    substrateKg: 785.22,
+    adhesiveKg: 75.88,
+    outputKg: 1714.00,
+    barcode: 'SFG-LAM1-237',
+    availableKg: 869.40
+  });
+  assert.deepEqual(pass2Step.blocks, []);
+
+  // Ceiling boundary: 1730.50 + 0.06 blocks; 1730.50 - 0.01 does not block; exact 0.05 slack does not block
+  const overSlack = assessConsumeStep({
+    stage: 'Lamination (Pass 1)',
+    inputKg: 869.40,
+    substrateKg: 785.22,
+    adhesiveKg: 75.88,
+    outputKg: 1730.56,
+    barcode: 'SFG-PRT-237',
+    availableKg: 869.40
+  });
+  assert.equal(overSlack.blocks.length, 1);
+
+  const underCeiling = assessConsumeStep({
+    stage: 'Lamination (Pass 1)',
+    inputKg: 869.40,
+    substrateKg: 785.22,
+    adhesiveKg: 75.88,
+    outputKg: 1730.49,
+    barcode: 'SFG-PRT-237',
+    availableKg: 869.40
+  });
+  assert.deepEqual(underCeiling.blocks, []);
+
+  const atSlack = assessConsumeStep({
+    stage: 'Lamination (Pass 1)',
+    inputKg: 869.40,
+    substrateKg: 785.22,
+    adhesiveKg: 75.88,
+    outputKg: 1730.55,
+    barcode: 'SFG-PRT-237',
+    availableKg: 869.40
+  });
+  assert.deepEqual(atSlack.blocks, []);
+
+  // Log carrying ONLY scrapBreakdown.adhesiveConsumedL1Kg does not block 1714 / 75.88 and does not report adhesive as gain
+  const scrapOnlyRecord = {
+    orderId: 'ORD-2026-237',
+    sfgConsumptions: [{
+      orderId: 'ORD-2026-237',
+      targetProcess: 'Lamination (Pass 1)',
+      sfgBatchCode: 'SFG-PRT-237',
+      consumedKg: 869.40,
+      availableKg: 869.40,
+      substrate2: { barcode: 'RM-SUB-237', consumedKg: 785.22 },
+      scrapBreakdown: { adhesiveConsumedL1Kg: 75.88, laminateWastageKg: 16.50 },
+      outputRoll: { barcode: 'SFG-LAM1-237', netWeightKg: 1714.00, outputType: 'SFG' }
+    }]
+  };
+  assert.deepEqual(lineageProblems(scrapOnlyRecord).blocks, []);
+  const scrapOnlyLineage = buildRollLineage(scrapOnlyRecord);
+  const lam1 = scrapOnlyLineage.steps.find((s) => s.stage === 'lamination1');
+  assert.equal(lam1.addedAdhesiveKg, 75.88);
+  assert.equal(lam1.gainKg, null);
+  assert.equal(lam1.lossKg, 16.5);
+
+  // Pass 2 log with top-level adhesiveConsumedL2Kg only
+  const pass2LineageCheck = lineageProblems({
+    orderId: 'ORD-2026-237-L2',
+    sfgConsumptions: [{
+      orderId: 'ORD-2026-237-L2',
+      targetProcess: 'Lamination (Pass 2)',
+      sfgBatchCode: 'SFG-LAM1-237',
+      consumedKg: 869.40,
+      availableKg: 869.40,
+      substrate3: { barcode: 'RM-SUB3-237', consumedKg: 785.22 },
+      adhesiveConsumedL2Kg: 75.88,
+      outputRoll: { barcode: 'SFG-LAM2-237', netWeightKg: 1714.00, outputType: 'SFG' }
+    }]
+  });
+  assert.deepEqual(pass2LineageCheck.blocks, []);
+
+  // Verify SFGStoreManagement and ProductionRecordManagement wire adhesive into assessConsumeStep / outputOverReferenceWarning / lineageProblems
+  const sfgSrc = fs.readFileSync(path.join(root, 'src/components/SFGStoreManagement.jsx'), 'utf8');
+  assert.match(sfgSrc, /assessConsumeStep\(\{[\s\S]*?adhesiveKg,/);
+  assert.match(sfgSrc, /outputOverReferenceWarning\(\{[\s\S]*?adhesiveConsumedKg:/);
+  const prodSrc = fs.readFileSync(path.join(root, 'src/components/ProductionRecordManagement.jsx'), 'utf8');
+  assert.match(prodSrc, /lineageProblems\(\{[\s\S]*?adhesiveConsumedL1Kg:/);
+  assert.match(prodSrc, /lineageProblems\(\{[\s\S]*?adhesiveConsumedL2Kg:/);
 });

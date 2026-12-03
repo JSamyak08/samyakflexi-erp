@@ -3,9 +3,12 @@
  * Missing weights stay "Not recorded". A parent input is not split across child rolls.
  */
 
+import { CONSUME_MASS_SLACK_KG } from './consumeRollEntries.js';
 import { NOT_RECORDED, computeDryInkSolids, finiteNumber } from './productionRecordQuality.js';
 import { isRevertedConsumption } from './revertConsumption.js';
 import { collectRecordBarcodeRefs } from './inventoryRollStatuses.js';
+
+export { CONSUME_MASS_SLACK_KG };
 
 const STAGE_ORDER = {
   printing: 10,
@@ -64,6 +67,24 @@ function isFgOutput(roll, stage) {
   return stage === 'slitting' || stage === 'pouching' || type === 'FG' || code.startsWith('FG-');
 }
 
+function laminationAdhesiveFromLog(log, stage) {
+  if (stage !== 'lamination1' && stage !== 'lamination2') return { kg: 0, hasField: false };
+  const sb = log?.scrapBreakdown && typeof log.scrapBreakdown === 'object' ? log.scrapBreakdown : {};
+  const candidates = stage === 'lamination2'
+    ? [log?.adhesiveConsumedL2Kg, sb.adhesiveConsumedL2Kg, log?.adhesiveKg, sb.adhesiveKg]
+    : [log?.adhesiveConsumedL1Kg, sb.adhesiveConsumedL1Kg, log?.adhesiveKg, sb.adhesiveKg];
+  let hasField = false;
+  let maxPositive = 0;
+  for (const val of candidates) {
+    const parsed = kgOrNull(val);
+    if (parsed !== null) {
+      hasField = true;
+      if (parsed > maxPositive) maxPositive = parsed;
+    }
+  }
+  return { kg: round2(maxPositive), hasField };
+}
+
 function emptyStep(stage, label) {
   return {
     stage,
@@ -71,6 +92,7 @@ function emptyStep(stage, label) {
     inputKg: null,
     outputKg: null,
     addedSubstrateKg: null,
+    addedAdhesiveKg: null,
     gainKg: null,
     lossKg: null,
     gainPct: null,
@@ -82,14 +104,15 @@ function emptyStep(stage, label) {
   };
 }
 
-function applyDelta(step) {
+function applyDelta(step, { deferLaminationBlock = false } = {}) {
   if (step.inputKg === null || step.outputKg === null) {
     step.findings.push({ level: 'warn', message: `${step.label}: weight is ${NOT_RECORDED}.` });
     return;
   }
-  const reference = round2(step.inputKg + (step.addedSubstrateKg || 0));
-  const delta = round2(step.outputKg - (step.stage.startsWith('lamination') ? reference : step.inputKg));
-  const base = step.stage.startsWith('lamination') ? reference : step.inputKg;
+  const isLam = step.stage.startsWith('lamination');
+  const reference = round2(step.inputKg + (step.addedSubstrateKg || 0) + (isLam ? (step.addedAdhesiveKg || 0) : 0));
+  const base = isLam ? reference : step.inputKg;
+  const delta = round2(step.outputKg - base);
   const pct = base > 0 ? (Math.abs(delta) / base) * 100 : null;
   if (delta > 0) {
     step.gainKg = delta;
@@ -101,11 +124,13 @@ function applyDelta(step) {
     step.gainKg = 0;
     step.lossKg = 0;
   }
-  if (step.stage.startsWith('lamination')) {
-    const over = step.outputKg - reference;
-    const overPct = reference > 0 ? (over / reference) * 100 : 0;
-    if (over > 40 || overPct > 15) {
-      step.findings.push({ level: 'block', message: `${step.label}: output exceeds parent plus substrate by more than the physical range.` });
+  if (isLam && !deferLaminationBlock) {
+    const over = round2(step.outputKg - reference);
+    if (over > CONSUME_MASS_SLACK_KG) {
+      step.findings.push({
+        level: 'block',
+        message: `${step.label}: output (${step.outputKg.toFixed(2)} kg) exceeds parent + substrate + adhesive (${reference.toFixed(2)} kg) by ${over.toFixed(2)} kg (limit ${CONSUME_MASS_SLACK_KG.toFixed(2)} kg slack).`
+      });
     }
   }
   // Entry-time process-loss and wastage threshold blocks/warnings were removed in PR-2.
@@ -216,9 +241,22 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
     return a.originalIdx - b.originalIdx;
   });
 
+  const activeLogs = sortedConsumptions.filter(({ log }) => !isRevertedConsumption(log));
+  const recordLamAdhesive = {
+    lamination1: Math.max(0, kgOrNull(record?.adhesiveConsumedL1Kg) || 0),
+    lamination2: Math.max(0, kgOrNull(record?.adhesiveConsumedL2Kg) || 0),
+  };
+  const lamStageMeta = { lamination1: { count: 0, anyLogAdhesive: false }, lamination2: { count: 0, anyLogAdhesive: false } };
+  activeLogs.forEach(({ log }) => {
+    const st = stageKeyFromName(log?.targetProcess);
+    if (lamStageMeta[st]) {
+      lamStageMeta[st].count += 1;
+      if (laminationAdhesiveFromLog(log, st).kg > 0) lamStageMeta[st].anyLogAdhesive = true;
+    }
+  });
+
   const seenBarcodes = new Map();
-  sortedConsumptions.forEach(({ log, originalIdx: index }) => {
-    if (isRevertedConsumption(log)) return;
+  activeLogs.forEach(({ log, originalIdx: index }) => {
     const stage = stageKeyFromName(log?.targetProcess);
     const label = log?.targetProcess || stage;
     const step = emptyStep(stage, label);
@@ -226,9 +264,15 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
     const substrates = substrateEntries(log);
     const substrateKg = substrates.reduce((sum, row) => sum + (kgOrNull(row.consumedKg) || 0), 0);
     const substrateKnown = substrates.some((row) => kgOrNull(row.consumedKg) !== null);
+    const logAdhesive = laminationAdhesiveFromLog(log, stage);
+    const meta = lamStageMeta[stage];
+    const singleLogRecordAdhesive = meta && meta.count === 1 && !meta.anyLogAdhesive ? (recordLamAdhesive[stage] || 0) : 0;
+    const deferLamToGroup = Boolean(meta && meta.count > 1 && !meta.anyLogAdhesive && (recordLamAdhesive[stage] || 0) > 0);
+    const stepAdhesiveKg = round2(logAdhesive.kg > 0 ? logAdhesive.kg : singleLogRecordAdhesive);
     if (parent !== null || substrateKnown) {
       step.inputKg = round2((parent || 0));
       step.addedSubstrateKg = substrateKnown ? round2(substrateKg) : 0;
+      step.addedAdhesiveKg = stage.startsWith('lamination') ? stepAdhesiveKg : 0;
       step.inputStatus = 'recorded';
     }
     const outputs = outputEntries(log);
@@ -269,13 +313,13 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
       if (prior > 0) step.findings.push({ level: 'block', message: `Roll ${code} is consumed more than once.` });
       const initial = kgOrNull(row.initialKg);
       const consumed = kgOrNull(row.consumedKg);
-      if (initial !== null && consumed !== null && consumed > initial + 0.05) {
+      if (initial !== null && consumed !== null && consumed > initial + CONSUME_MASS_SLACK_KG) {
         step.findings.push({ level: 'block', message: `Roll ${code} consumes more than its available weight.` });
       }
     });
     if (parent !== null) {
       const available = kgOrNull(log?.availableKg ?? log?.initialKg);
-      if (available !== null && parent > available + 0.05) {
+      if (available !== null && parent > available + CONSUME_MASS_SLACK_KG) {
         step.findings.push({ level: 'block', message: `${label}: consumed ${parent} kg is above the available ${available} kg.` });
       }
     }
@@ -291,7 +335,7 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
         applyDelta(step);
       }
     } else {
-      applyDelta(step);
+      applyDelta(step, { deferLaminationBlock: deferLamToGroup });
     }
 
     outputs.forEach((roll) => {
@@ -316,6 +360,8 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
         hasInput: false,
         addedSubstrateKg: 0,
         hasSubstrate: false,
+        addedAdhesiveKg: 0,
+        hasAdhesive: false,
         outputKg: 0,
         hasOutput: false,
         gainKg: 0,
@@ -337,6 +383,10 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
     if (step.addedSubstrateKg !== null && step.addedSubstrateKg > 0) {
       grp.addedSubstrateKg = round2(grp.addedSubstrateKg + step.addedSubstrateKg);
       grp.hasSubstrate = true;
+    }
+    if (step.addedAdhesiveKg !== null && step.addedAdhesiveKg > 0) {
+      grp.addedAdhesiveKg = round2(grp.addedAdhesiveKg + step.addedAdhesiveKg);
+      grp.hasAdhesive = true;
     }
     if (step.outputKg !== null) {
       grp.outputKg = round2(grp.outputKg + step.outputKg);
@@ -364,6 +414,17 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
     dispatch: 'Dispatch Packing'
   };
 
+  // Apply record-level lamination adhesive when multi-lot logs omitted per-log adhesive
+  for (const grp of stageGroups.values()) {
+    const meta = lamStageMeta[grp.stage];
+    if (meta && meta.count > 1 && !meta.anyLogAdhesive && (recordLamAdhesive[grp.stage] || 0) > 0 && grp.hasInput && grp.hasOutput) {
+      grp.addedAdhesiveKg = round2(recordLamAdhesive[grp.stage]);
+      grp.hasAdhesive = true;
+      grp.findings = [];
+      applyDelta(grp);
+    }
+  }
+
   const summarizedSteps = Array.from(stageGroups.values())
     .sort((a, b) => (STAGE_ORDER[a.stage] || 99) - (STAGE_ORDER[b.stage] || 99))
     .map((grp) => ({
@@ -372,6 +433,7 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
       inputKg: grp.hasInput ? grp.inputKg : null,
       inputStatus: grp.hasInput ? 'recorded' : NOT_RECORDED,
       addedSubstrateKg: grp.hasSubstrate ? grp.addedSubstrateKg : 0,
+      addedAdhesiveKg: grp.hasAdhesive ? grp.addedAdhesiveKg : 0,
       outputKg: grp.hasOutput ? grp.outputKg : null,
       outputStatus: grp.hasOutput ? 'recorded' : NOT_RECORDED,
       gainKg: grp.hasGain && grp.gainKg > 0 ? grp.gainKg : (grp.hasGain ? 0 : null),
@@ -394,7 +456,7 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
   const denominator = (rawInputKg || 0) + addedSubstrateKg;
   const netYieldPct = fgOutputKg !== null && denominator > 0 ? round2((fgOutputKg / denominator) * 100) : null;
 
-  rawSteps.forEach((step) => step.findings.forEach((finding) => findings.push(finding)));
+  steps.forEach((step) => step.findings.forEach((finding) => findings.push(finding)));
   const uniqueFindings = Array.from(
     new Map(findings.map((f) => [`${f.level}:${f.message}`, f])).values()
   );
@@ -406,7 +468,7 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
     }
     const bucket = perStage[step.stage];
     if (step.inputKg !== null) {
-      bucket.inputKg = round2(bucket.inputKg + step.inputKg + (step.addedSubstrateKg || 0));
+      bucket.inputKg = round2(bucket.inputKg + step.inputKg + (step.addedSubstrateKg || 0) + (step.addedAdhesiveKg || 0));
       bucket.inputKnown = true;
     }
     if (step.outputKg !== null) {
@@ -464,13 +526,21 @@ export function lineageProblems(record) {
   };
 }
 
-export function assessConsumeStep({ stage, inputKg, substrateKg = 0, outputKg, barcode, availableKg } = {}) {
+export function assessConsumeStep({ stage, inputKg, substrateKg = 0, adhesiveKg = 0, outputKg, barcode, availableKg } = {}) {
+  const isLam2 = stageKeyFromName(stage) === 'lamination2';
+  const cleanAdhesive = kgOrNull(adhesiveKg) || 0;
   const log = {
     targetProcess: stage,
     consumedKg: inputKg,
     availableKg,
     sfgBatchCode: barcode,
     substrate2: substrateKg ? { barcode: 'substrate', consumedKg: substrateKg } : null,
+    ...(isLam2
+      ? { adhesiveConsumedL2Kg: cleanAdhesive }
+      : { adhesiveConsumedL1Kg: cleanAdhesive }),
+    scrapBreakdown: isLam2
+      ? { adhesiveConsumedL2Kg: cleanAdhesive }
+      : { adhesiveConsumedL1Kg: cleanAdhesive },
     outputRoll: outputKg === null || outputKg === undefined || outputKg === ''
       ? null
       : { barcode: 'output', netWeightKg: outputKg, outputType: stageKeyFromName(stage) === 'slitting' || stageKeyFromName(stage) === 'pouching' ? 'FG' : 'SFG' }

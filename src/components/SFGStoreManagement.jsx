@@ -1435,6 +1435,9 @@ export default function SFGStoreManagement({
 
       const substrateExtras = isLaminationPass2 ? extraSubstrate3 : extraSubstrate2;
       const substrateKg = (parseFloat(subConsumedKg) || 0) + substrateExtras.reduce((sum, row) => sum + (parseFloat(row.consumedKg) || 0), 0);
+      const adhesiveKg = isLaminationPass1
+        ? (parseFloat(adhesiveConsumedL1Kg) || 0)
+        : (isLaminationPass2 ? (parseFloat(adhesiveConsumedL2Kg) || 0) : 0);
       const outputKg = multiOutputRolls && multiOutputRolls.length > 1
         ? multiOutputRolls.reduce((sum, roll) => sum + (parseFloat(roll.netWeightKg) || 0), 0)
         : (outputRollInfo ? parseFloat(outputRollInfo.netWeightKg) : null);
@@ -1443,6 +1446,7 @@ export default function SFGStoreManagement({
           stage: targetProcess,
           inputKg: qtyVal,
           substrateKg,
+          adhesiveKg,
           outputKg,
           barcode: selectedItemForConsume.sfgBatchCode,
           availableKg: currentAvailable
@@ -4604,7 +4608,8 @@ export default function SFGStoreManagement({
                           warning={extraOutputs.length > 0 ? outputOverReferenceWarning({
                             outputNetKg: sumOutputNet(outputGrossKg, outputTareKg, extraOutputs),
                             consumedKg: parseFloat(consumedWeightKg) || 0,
-                            substrateConsumedKg: isLaminationPass1 ? sumSubstrateConsumed(subConsumedKg, extraSubstrate2) : (isLaminationPass2 ? sumSubstrateConsumed(subConsumedKg, extraSubstrate3) : 0)
+                            substrateConsumedKg: isLaminationPass1 ? sumSubstrateConsumed(subConsumedKg, extraSubstrate2) : (isLaminationPass2 ? sumSubstrateConsumed(subConsumedKg, extraSubstrate3) : 0),
+                            adhesiveConsumedKg: isLaminationPass1 ? (parseFloat(adhesiveConsumedL1Kg) || 0) : (isLaminationPass2 ? (parseFloat(adhesiveConsumedL2Kg) || 0) : 0)
                           }) : ''}
                           onAdd={addExtraOutput}
                           onRemove={(key) => setExtraOutputs((prev) => prev.filter((row) => row.key !== key))}

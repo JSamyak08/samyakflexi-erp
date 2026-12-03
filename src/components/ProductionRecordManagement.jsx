@@ -1993,6 +1993,8 @@ export default function ProductionRecordManagement({
       printWidthMm: selectedOrder?.printWidthMm,
       printingPlainSettingWastageKg,
       printingWastageKg,
+      adhesiveConsumedL1Kg: parseFloat(adhesiveConsumedL1Kg) || 0,
+      adhesiveConsumedL2Kg: parseFloat(adhesiveConsumedL2Kg) || 0,
       sfgConsumptions: selectedRecord?.sfgConsumptions || [],
       orderId: selectedOrder?.id
     });
