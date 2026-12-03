@@ -1468,6 +1468,15 @@ export const getOrderStageInfo = (order, sfgGoods = [], productionRecords = [], 
     pouching_fg: hasPouchWork,
   });
 
+  // When Pouching / FG (stepNum 4) is omitted from routing (e.g. roll-to-roll orders),
+  // Ready for Dispatch marks the last actual production step as current instead of missing step 4.
+  if (currentStage === 'Ready for Dispatch' && !pipelineSteps.some((step) => step.stepNum === 4)) {
+    const lastActualStep = pipelineSteps.filter((step) => step.stepNum < 5).slice(-1)[0];
+    if (lastActualStep) {
+      stageIndex = lastActualStep.stepNum;
+    }
+  }
+
   // Assign Badge Styles & Icons
   let stageLabel = currentStage;
   let badgeStyle = { background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1' };

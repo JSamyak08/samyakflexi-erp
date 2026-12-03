@@ -342,3 +342,68 @@ test('Part 1 keep dispatch-document matching as-is', () => {
   assert.equal(info.stageIndex, 5);
   assert.equal(info.totalDispatchedKg, 98);
 });
+
+test('Ready for Dispatch highlights last actual stage when pouching is omitted (roll orders)', () => {
+  // 1) Printing + Lamination + Slitting -> Dispatch (pouching omitted, Slitted Rolls FG ready for dispatch)
+  const reelOrder = baseOrder({
+    id: 'ORD-2026-209',
+    jobName: '3-Ply Roll Form Ready',
+    jobCode: 'SKU-209',
+    orderType: 'Roll',
+    layers: [
+      { id: 1, filmType: 'PET', micron: 12 },
+      { id: 2, filmType: 'METPET', micron: 12 },
+      { id: 3, filmType: 'LDPE', micron: 40 },
+    ],
+  });
+  const reelSfg = [
+    { id: 'FG-SLIT-209', orderId: 'ORD-2026-209', sfgType: 'Slitted Rolls (FG)', stage: 'Slitting', availableKg: 120, totalNetKg: 120 },
+  ];
+  const reelInfo = getOrderStageInfo(reelOrder, reelSfg, []);
+  assert.equal(reelInfo.stage, 'Ready for Dispatch');
+  assert.equal(reelInfo.stageIndex, 3);
+  assert.deepEqual(reelInfo.pipeline.map((s) => s.id), ['planning', 'printing', 'lamination', 'slitting', 'dispatch']);
+  assert.equal(reelInfo.pipeline.find((s) => s.id === 'slitting').isCurrent, true);
+  assert.equal(reelInfo.pipeline.find((s) => s.id === 'lamination').isCompleted, true);
+  assert.equal(reelInfo.pipeline.find((s) => s.id === 'dispatch').isUpcoming, true);
+
+  // 2) Single-layer Roll Form (Planning -> Printing -> Dispatch only) Ready for Dispatch
+  const monoRollOrder = baseOrder({
+    id: 'ORD-2026-262',
+    jobName: 'Mono Roll Ready',
+    jobCode: 'SKU-262',
+    orderType: 'Roll',
+    layers: [{ id: 1, filmType: 'BOPP', micron: 25 }],
+    processRouting: [
+      { operation: 'Rotogravure Printing' },
+      { operation: 'Final Inspection & Dispatch' },
+    ],
+  });
+  const monoFg = [
+    { id: 'FG-PRT-262', orderId: 'ORD-2026-262', sfgType: 'Finished Goods (FG)', rollType: 'FG', availableKg: 80, totalNetKg: 80 },
+  ];
+  const monoInfo = getOrderStageInfo(monoRollOrder, monoFg, []);
+  assert.equal(monoInfo.stage, 'Ready for Dispatch');
+  assert.equal(monoInfo.stageIndex, 1);
+  assert.deepEqual(monoInfo.pipeline.map((s) => s.id), ['planning', 'printing', 'dispatch']);
+  assert.equal(monoInfo.pipeline.find((s) => s.id === 'printing').isCurrent, true);
+
+  // 3) Pouch order with Pouching step included still keeps stageIndex = 4 (Pouching / FG current)
+  const pouchOrder = baseOrder({
+    id: 'ORD-2026-263',
+    jobName: '3-Ply Pouch Ready',
+    orderType: 'Pouch',
+    layers: [
+      { id: 1, filmType: 'PET', micron: 12 },
+      { id: 2, filmType: 'METPET', micron: 12 },
+      { id: 3, filmType: 'LDPE', micron: 40 },
+    ],
+  });
+  const pouchFg = [
+    { id: 'FG-PCH-263', orderId: 'ORD-2026-263', sfgType: 'Pouching (FG)', stage: 'Pouching', availableKg: 100, totalNetKg: 100 },
+  ];
+  const pouchInfo = getOrderStageInfo(pouchOrder, pouchFg, []);
+  assert.equal(pouchInfo.stage, 'Ready for Dispatch');
+  assert.equal(pouchInfo.stageIndex, 4);
+  assert.equal(pouchInfo.pipeline.find((s) => s.id === 'pouching_fg').isCurrent, true);
+});
