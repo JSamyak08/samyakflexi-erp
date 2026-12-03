@@ -1998,7 +1998,7 @@ export async function fetchProductionRecordFlags(recordIds = null) {
     const data = await paginateQuery(
       () => {
         let query = supabase
-          .from('production_record_flags')
+          .from('production_record_flags_masked')
           .select('*')
           .order('record_id', { ascending: true });
         if (Array.isArray(recordIds) && recordIds.length > 0) {

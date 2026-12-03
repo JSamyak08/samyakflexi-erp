@@ -529,14 +529,16 @@ async function setupL2PgliteDb(options = {}) {
       ('22222222-2222-2222-2222-222222222222', 'store@test.local'),
       ('33333333-3333-3333-3333-333333333333', 'prodmgr@test.local'),
       ('44444444-4444-4444-4444-444444444444', 'printop@test.local'),
-      ('55555555-5555-5555-5555-555555555555', 'admin@test.local');
+      ('55555555-5555-5555-5555-555555555555', 'admin@test.local'),
+      ('66666666-6666-6666-6666-666666666666', 'plant@test.local');
 
     INSERT INTO public.users (id, auth_user_id, full_name, role, assigned_roles) VALUES
       ('U-LAM', '11111111-1111-1111-1111-111111111111', 'Lam Operator', 'Lamination Operator', ARRAY['Lamination Operator']),
       ('U-STR', '22222222-2222-2222-2222-222222222222', 'Store Mgr', 'Store Manager', ARRAY['Store Manager']),
       ('U-PRD', '33333333-3333-3333-3333-333333333333', 'Prod Mgr', 'Production Manager', ARRAY['Production Manager']),
       ('U-PRT', '44444444-4444-4444-4444-444444444444', 'Print Op', 'Printing Operator', ARRAY['Printing Operator']),
-      ('U-ADM', '55555555-5555-5555-5555-555555555555', 'Admin User', 'Admin', ARRAY['Admin']);
+      ('U-ADM', '55555555-5555-5555-5555-555555555555', 'Admin User', 'Admin', ARRAY['Admin']),
+      ('U-PLT', '66666666-6666-6666-6666-666666666666', 'Plant Mgr', 'Plant Manager', ARRAY['Plant Manager']);
 
     INSERT INTO public.inventory (id, item_code, item_name, category, stock_qty_kg, reorder_level_kg, is_active) VALUES
       ('INVT-TEST-NCO', 'INVT-TEST-NCO', '[NCO] Test Adhesive', 'Adhesives & Hardener', 15, 20, true),
@@ -686,18 +688,45 @@ test('PGlite post_lamination_run + close_lamination_stage enforce roles, idempot
   assert.equal(negAlert.rows[0].payload.negative, true);
   assert.equal(Number(negAlert.rows[0].payload.stockAfterKg), -15);
 
-  // Verify flags RLS: Production Manager & Admin see LAM_MIX_L1 & LAM_GSM_L1 failed; Lamination Operator & Store Manager get 0 rows
-  const prodFlags = await asUser(db, '33333333-3333-3333-3333-333333333333', () =>
+  // Seed a PR-3 R01 Wastage Allowance flag alongside R07 + LAM_* flags to verify Production Manager masking
+  await db.exec(`
+    UPDATE public.production_record_flags
+    SET flags = jsonb_build_array(
+      jsonb_build_object('code', 'R01', 'stage', 'Printing', 'category', 'Wastage Allowance', 'title', 'Printing waste % within allowance', 'status', 'fail', 'message', 'Printing waste 4.5% (meters) exceeds 3% allowance (default).'),
+      jsonb_build_object('code', 'R02', 'stage', 'Lamination L1', 'category', 'Wastage Allowance', 'title', 'Lamination Pass 1 waste % within allowance', 'status', 'pass', 'message', 'Lamination L1 waste 1.2% (meters) is within 2% allowance (default).'),
+      jsonb_build_object('code', 'R07', 'stage', 'Printing', 'category', 'Stage Meters', 'title', 'Printing run meters & waste meters recorded', 'status', 'pass', 'message', 'Printing meters (2000 m) recorded.')
+    ) || flags
+    WHERE order_id = 'ORD-3L';
+  `);
+
+  // Raw production_record_flags table is restricted to Admin & Plant Manager (0 rows to Production Manager)
+  const prodRawFlags = await asUser(db, '33333333-3333-3333-3333-333333333333', () =>
     db.query(`SELECT flags FROM public.production_record_flags WHERE order_id = 'ORD-3L'`)
   );
+  assert.equal(prodRawFlags.rows.length, 0);
+
+  // Filtered view hides PR-3 R01-R06 Wastage Allowance flags from Production Manager while preserving R07 & LAM_*
+  const prodFlags = await asUser(db, '33333333-3333-3333-3333-333333333333', () =>
+    db.query(`SELECT flags, failed_count FROM public.production_record_flags_masked WHERE order_id = 'ORD-3L'`)
+  );
   assert.equal(prodFlags.rows.length, 1);
-  const codes = Object.fromEntries(prodFlags.rows[0].flags.map((f) => [f.checkCode, f.status]));
+  assert.equal(prodFlags.rows[0].flags.some((f) => ['R01', 'R02', 'R03', 'R04', 'R05', 'R06'].includes(f.code) || /allowance/i.test(`${f.category} ${f.message}`)), false);
+  const codes = Object.fromEntries(prodFlags.rows[0].flags.map((f) => [f.checkCode || f.code, f.status]));
   assert.equal(codes.adhesive_mix_ratio_l1, 'fail');
   assert.equal(codes.adhesive_gsm_variance_l1, 'fail');
+  assert.equal(codes.R07, 'pass');
 
-  const opFlags = await asUser(db, '11111111-1111-1111-1111-111111111111', () => db.query(`SELECT * FROM public.production_record_flags`));
+  // Admin and Plant Manager keep full access (including R01 & R02 Wastage Allowance)
+  for (const uid of ['55555555-5555-5555-5555-555555555555', '66666666-6666-6666-6666-666666666666']) {
+    const rawMgr = await asUser(db, uid, () => db.query(`SELECT flags FROM public.production_record_flags WHERE order_id = 'ORD-3L'`));
+    const maskedMgr = await asUser(db, uid, () => db.query(`SELECT flags FROM public.production_record_flags_masked WHERE order_id = 'ORD-3L'`));
+    assert.equal(rawMgr.rows.length, 1);
+    assert.equal(maskedMgr.rows[0].flags.some((f) => f.code === 'R01' && /allowance/i.test(f.message)), true);
+  }
+
+  const opFlags = await asUser(db, '11111111-1111-1111-1111-111111111111', () => db.query(`SELECT * FROM public.production_record_flags_masked`));
   assert.equal(opFlags.rows.length, 0);
-  const storeFlags = await asUser(db, '22222222-2222-2222-2222-222222222222', () => db.query(`SELECT * FROM public.production_record_flags`));
+  const storeFlags = await asUser(db, '22222222-2222-2222-2222-222222222222', () => db.query(`SELECT * FROM public.production_record_flags_masked`));
   assert.equal(storeFlags.rows.length, 0);
 
   // 7. Double-consume of exhausted input roll rejected

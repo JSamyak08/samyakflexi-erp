@@ -1634,3 +1634,104 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION private.sync_job_roll_issues(text, text, text, jsonb) FROM PUBLIC, anon, authenticated;
+
+-- =========================================================================
+-- 3. Hide PR-3 R01-R06 'Wastage Allowance' flags from Production Manager
+--    via raw-table RLS restriction + role-filtered view
+-- =========================================================================
+
+DROP POLICY IF EXISTS production_record_flags_select_authorized ON public.production_record_flags;
+DROP POLICY IF EXISTS production_record_flags_select_admin_plant_mgr ON public.production_record_flags;
+CREATE POLICY production_record_flags_select_admin_plant_mgr
+  ON public.production_record_flags
+  FOR SELECT
+  TO authenticated
+  USING (private.has_role(ARRAY['Admin', 'Plant Manager']));
+
+CREATE OR REPLACE FUNCTION private.visible_production_record_flags(p_flags jsonb)
+RETURNS jsonb
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT CASE
+    WHEN COALESCE(jsonb_typeof(p_flags), '') <> 'array' THEN '[]'::jsonb
+    WHEN private.has_role(ARRAY['Admin', 'Plant Manager']) THEN p_flags
+    ELSE COALESCE(
+      (
+        SELECT jsonb_agg(el.val ORDER BY el.ord)
+        FROM jsonb_array_elements(p_flags) WITH ORDINALITY AS el(val, ord)
+        WHERE UPPER(COALESCE(el.val ->> 'code', '')) NOT IN ('R01', 'R02', 'R03', 'R04', 'R05', 'R06')
+          AND COALESCE(el.val ->> 'category', '') NOT ILIKE '%wastage allowance%'
+          AND COALESCE(el.val ->> 'title', '') NOT ILIKE '%allowance%'
+          AND COALESCE(el.val ->> 'message', '') NOT ILIKE '%allowance%'
+      ),
+      '[]'::jsonb
+    )
+  END;
+$$;
+
+REVOKE ALL ON FUNCTION private.visible_production_record_flags(jsonb) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION private.visible_production_record_flags(jsonb) TO authenticated;
+
+CREATE OR REPLACE VIEW public.production_record_flags_masked AS
+SELECT
+  f.record_id,
+  f.order_id,
+  f.job_code,
+  f.job_name,
+  CASE
+    WHEN private.has_role(ARRAY['Admin', 'Plant Manager']) THEN f.total_rules
+    ELSE pg_catalog.jsonb_array_length(v.filtered_flags)
+  END AS total_rules,
+  CASE
+    WHEN private.has_role(ARRAY['Admin', 'Plant Manager']) THEN f.evaluated_count
+    ELSE (
+      SELECT COUNT(*)::integer
+      FROM jsonb_array_elements(v.filtered_flags) AS item(val)
+      WHERE COALESCE(item.val ->> 'status', '') <> 'na'
+    )
+  END AS evaluated_count,
+  CASE
+    WHEN private.has_role(ARRAY['Admin', 'Plant Manager']) THEN f.passed_count
+    ELSE (
+      SELECT COUNT(*)::integer
+      FROM jsonb_array_elements(v.filtered_flags) AS item(val)
+      WHERE COALESCE(item.val ->> 'status', '') = 'pass'
+    )
+  END AS passed_count,
+  CASE
+    WHEN private.has_role(ARRAY['Admin', 'Plant Manager']) THEN f.failed_count
+    ELSE (
+      SELECT COUNT(*)::integer
+      FROM jsonb_array_elements(v.filtered_flags) AS item(val)
+      WHERE COALESCE(item.val ->> 'status', '') = 'fail'
+    )
+  END AS failed_count,
+  CASE
+    WHEN private.has_role(ARRAY['Admin', 'Plant Manager']) THEN f.na_count
+    ELSE (
+      SELECT COUNT(*)::integer
+      FROM jsonb_array_elements(v.filtered_flags) AS item(val)
+      WHERE COALESCE(item.val ->> 'status', '') = 'na'
+    )
+  END AS na_count,
+  CASE
+    WHEN private.has_role(ARRAY['Admin', 'Plant Manager']) THEN f.is_flagged
+    ELSE EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(v.filtered_flags) AS item(val)
+      WHERE COALESCE(item.val ->> 'status', '') = 'fail'
+    )
+  END AS is_flagged,
+  v.filtered_flags AS flags,
+  f.evaluated_at
+FROM public.production_record_flags f
+CROSS JOIN LATERAL (
+  SELECT private.visible_production_record_flags(f.flags) AS filtered_flags
+) v
+WHERE private.has_role(ARRAY['Admin', 'Plant Manager', 'Production Manager']);
+
+REVOKE ALL ON public.production_record_flags_masked FROM PUBLIC, anon;
+GRANT SELECT ON public.production_record_flags_masked TO authenticated;
