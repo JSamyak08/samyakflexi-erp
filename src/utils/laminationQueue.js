@@ -69,6 +69,155 @@ export function pairedNcoOhKg({ ncoKg = '', ohKg = '', edited = 'nco' } = {}) {
   return { ncoKg: rawNco, ohKg: rawOh };
 }
 
+/**
+ * Tracks which adhesive field(s) have been manually entered so auto-fill only
+ * updates the opposite side when the user has not typed in it yet.
+ */
+export function applyNcoOhEdit({
+  ncoKg = '',
+  ohKg = '',
+  edited = 'nco',
+  ncoManual = false,
+  ohManual = false,
+  lastManual = null,
+} = {}) {
+  const rawNco = ncoKg === null || ncoKg === undefined ? '' : String(ncoKg);
+  const rawOh = ohKg === null || ohKg === undefined ? '' : String(ohKg);
+
+  if (edited === 'nco') {
+    if (rawNco.trim() === '') {
+      return {
+        ncoKg: rawNco,
+        ohKg: ohManual ? rawOh : '',
+        ncoManual: false,
+        ohManual: Boolean(ohManual),
+        lastManual: ohManual ? 'oh' : null,
+      };
+    }
+    const parsed = finiteNumber(rawNco);
+    if (parsed === null || parsed < 0) {
+      return {
+        ncoKg: rawNco,
+        ohKg: rawOh,
+        ncoManual: Boolean(ncoManual),
+        ohManual: Boolean(ohManual),
+        lastManual,
+      };
+    }
+    if (ohManual) {
+      return {
+        ncoKg: rawNco,
+        ohKg: rawOh,
+        ncoManual: true,
+        ohManual: true,
+        lastManual: 'nco',
+      };
+    }
+    const paired = pairedNcoOhKg({ ncoKg: rawNco, ohKg: rawOh, edited: 'nco' });
+    return {
+      ncoKg: paired.ncoKg,
+      ohKg: paired.ohKg,
+      ncoManual: true,
+      ohManual: false,
+      lastManual: 'nco',
+    };
+  }
+
+  if (edited === 'oh') {
+    if (rawOh.trim() === '') {
+      return {
+        ncoKg: ncoManual ? rawNco : '',
+        ohKg: rawOh,
+        ncoManual: Boolean(ncoManual),
+        ohManual: false,
+        lastManual: ncoManual ? 'nco' : null,
+      };
+    }
+    const parsed = finiteNumber(rawOh);
+    if (parsed === null || parsed < 0) {
+      return {
+        ncoKg: rawNco,
+        ohKg: rawOh,
+        ncoManual: Boolean(ncoManual),
+        ohManual: Boolean(ohManual),
+        lastManual,
+      };
+    }
+    if (ncoManual) {
+      return {
+        ncoKg: rawNco,
+        ohKg: rawOh,
+        ncoManual: true,
+        ohManual: true,
+        lastManual: 'oh',
+      };
+    }
+    const paired = pairedNcoOhKg({ ncoKg: rawNco, ohKg: rawOh, edited: 'oh' });
+    return {
+      ncoKg: paired.ncoKg,
+      ohKg: paired.ohKg,
+      ncoManual: false,
+      ohManual: true,
+      lastManual: 'oh',
+    };
+  }
+
+  return {
+    ncoKg: rawNco,
+    ohKg: rawOh,
+    ncoManual: Boolean(ncoManual),
+    ohManual: Boolean(ohManual),
+    lastManual,
+  };
+}
+
+/**
+ * Re-applies the 100:71 NCO:OH ratio anchored on the last manually edited side
+ * and releases any manual lock on the computed side.
+ */
+export function resetNcoOhToRatio({ ncoKg = '', ohKg = '', lastManual = null } = {}) {
+  const ncoNum = finiteNumber(ncoKg);
+  const ohNum = finiteNumber(ohKg);
+
+  if (lastManual === 'oh' && ohNum !== null && ohNum >= 0) {
+    const paired = pairedNcoOhKg({ ncoKg: '', ohKg, edited: 'oh' });
+    return {
+      ncoKg: paired.ncoKg,
+      ohKg: paired.ohKg,
+      ncoManual: false,
+      ohManual: true,
+      lastManual: 'oh',
+    };
+  }
+  if (ncoNum !== null && ncoNum >= 0) {
+    const paired = pairedNcoOhKg({ ncoKg, ohKg: '', edited: 'nco' });
+    return {
+      ncoKg: paired.ncoKg,
+      ohKg: paired.ohKg,
+      ncoManual: true,
+      ohManual: false,
+      lastManual: 'nco',
+    };
+  }
+  if (ohNum !== null && ohNum >= 0) {
+    const paired = pairedNcoOhKg({ ncoKg: '', ohKg, edited: 'oh' });
+    return {
+      ncoKg: paired.ncoKg,
+      ohKg: paired.ohKg,
+      ncoManual: false,
+      ohManual: true,
+      lastManual: 'oh',
+    };
+  }
+  return {
+    ncoKg: '',
+    ohKg: '',
+    ncoManual: false,
+    ohManual: false,
+    lastManual: null,
+  };
+}
+
 function finitePositive(value) {
   const n = finiteNumber(value);
   return n !== null && n > 0 ? n : null;

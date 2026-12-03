@@ -7,6 +7,7 @@ import { register } from 'node:module';
 await register(new URL('../scripts/resolve-js-hook.mjs', import.meta.url));
 
 const {
+  applyNcoOhEdit,
   resolveOrderLaminationSpec,
   classifySfgLotForLamination,
   buildLaminationQueue,
@@ -16,6 +17,7 @@ const {
   displayBalanceMetersForInput,
   NCO_OH_RATIO,
   pairedNcoOhKg,
+  resetNcoOhToRatio,
   validateLaminationWorkspaceDraft,
 } = await import('../src/utils/laminationQueue.js');
 
@@ -347,7 +349,8 @@ test('Lamination UI preserves L-0 test hooks, disables L-2 commits, and never ex
   assert.match(workspaceSrc, /data-testid="lamination-post-disabled-l1"/);
   assert.match(workspaceSrc, /data-testid="lamination-close-commit-disabled"/);
   assert.match(workspaceSrc, /Default NCO:OH = 100:71 by weight \(editable\)\./);
-  assert.match(workspaceSrc, /pairedNcoOhKg\(/);
+  assert.match(workspaceSrc, /applyNcoOhEdit\(/);
+  assert.match(workspaceSrc, /resetNcoOhToRatio\(/);
   assert.match(appSrc, /orders=\{orders\}[\s\S]*sfgGoods=\{sfgGoods\}[\s\S]*jobMasters=\{jobMasters\}/);
 });
 
@@ -384,6 +387,37 @@ test('pairedNcoOhKg applies default 100:71 ratio, rounds to 3 decimals, and keep
 
   const blankNco = pairedNcoOhKg({ ncoKg: '  ', ohKg: '7.1', edited: 'nco' });
   assert.deepEqual(blankNco, { ncoKg: '  ', ohKg: '7.1' });
+
+  // Item 5: typing NCO -> OH -> NCO preserves manual OH, and "reset to 100:71" re-syncs from lastManual
+  let state = { ncoKg: '', ohKg: '', ncoManual: false, ohManual: false, lastManual: null };
+  state = applyNcoOhEdit({ ...state, ncoKg: '10', edited: 'nco' });
+  assert.equal(state.ohKg, '7.1');
+  assert.equal(state.ncoManual, true);
+  assert.equal(state.ohManual, false);
+
+  state = applyNcoOhEdit({ ...state, ohKg: '8', edited: 'oh' });
+  assert.equal(state.ncoKg, '10'); // NCO stayed untouched since ncoManual was already true
+  assert.equal(state.ohKg, '8');
+  assert.equal(state.ohManual, true);
+  assert.equal(state.lastManual, 'oh');
+
+  state = applyNcoOhEdit({ ...state, ncoKg: '12', edited: 'nco' });
+  assert.equal(state.ncoKg, '12');
+  assert.equal(state.ohKg, '8'); // manually entered OH is NOT overwritten
+  assert.equal(state.lastManual, 'nco');
+
+  const resetFromNco = resetNcoOhToRatio(state);
+  assert.equal(resetFromNco.ncoKg, '12');
+  assert.equal(resetFromNco.ohKg, '8.52');
+  assert.equal(resetFromNco.ohManual, false);
+
+  const resetFromOh = resetNcoOhToRatio({ ncoKg: '12', ohKg: '7.1', lastManual: 'oh' });
+  assert.equal(resetFromOh.ncoKg, '10');
+  assert.equal(resetFromOh.ohKg, '7.1');
+  assert.equal(resetFromOh.ncoManual, false);
+
+  const workspaceSrc = fs.readFileSync(path.join(root, 'src/components/LaminationWorkspace.jsx'), 'utf8');
+  assert.match(workspaceSrc, /reset to 100:71/);
 });
 
 test('1-layer Reverse job with explicit Solventless Lamination routing still resolves laminationPasses = 0 and stays out of queue', () => {

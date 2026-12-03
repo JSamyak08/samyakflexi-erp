@@ -18,13 +18,14 @@ import UniversalBarcodeScannerModal from './UniversalBarcodeScannerModal';
 import { legacyOutputBarcode, outputEntryNet, round2 } from '../utils/consumeRollEntries';
 import { stockAvailableKg } from '../utils/finishedGoods';
 import {
+  applyNcoOhEdit,
   classifySfgLotForLamination,
   computeOrderLaminationProgress,
   displayBalanceMetersForInput,
   evaluateLaminationCloseRule,
   inputRollMetersWarning,
   laminationOrderDraftKey,
-  pairedNcoOhKg,
+  resetNcoOhToRatio,
   resolveOrderLaminationSpec,
   validateLaminationWorkspaceDraft,
 } from '../utils/laminationQueue';
@@ -277,6 +278,9 @@ export default function LaminationWorkspace({
       adhesiveGsmEntered: shiftDefaults.adhesiveGsmEntered ?? (order?.adhesiveGsm || spec.jobMaster?.adhesiveGsm || '2.0'),
       ncoKg: '',
       ohKg: '',
+      ncoManual: false,
+      ohManual: false,
+      lastManual: null,
       wastePlainSubstrateKg: '0',
       wasteLaminateKg: '0',
       wasteMeters: '0',
@@ -951,7 +955,14 @@ export default function LaminationWorkspace({
                 value={draft.ncoKg}
                 onChange={(e) => setDraft((p) => ({
                   ...p,
-                  ...pairedNcoOhKg({ ncoKg: e.target.value, ohKg: p.ohKg, edited: 'nco' }),
+                  ...applyNcoOhEdit({
+                    ncoKg: e.target.value,
+                    ohKg: p.ohKg,
+                    edited: 'nco',
+                    ncoManual: Boolean(p.ncoManual),
+                    ohManual: Boolean(p.ohManual),
+                    lastManual: p.lastManual || null,
+                  }),
                 }))}
                 style={{ width: '100%', minHeight: '48px', padding: '8px 12px', borderRadius: '8px', border: '1.5px solid #5eead4', fontSize: '1rem', fontWeight: '800' }}
               />
@@ -967,7 +978,14 @@ export default function LaminationWorkspace({
                 value={draft.ohKg}
                 onChange={(e) => setDraft((p) => ({
                   ...p,
-                  ...pairedNcoOhKg({ ncoKg: p.ncoKg, ohKg: e.target.value, edited: 'oh' }),
+                  ...applyNcoOhEdit({
+                    ncoKg: p.ncoKg,
+                    ohKg: e.target.value,
+                    edited: 'oh',
+                    ncoManual: Boolean(p.ncoManual),
+                    ohManual: Boolean(p.ohManual),
+                    lastManual: p.lastManual || null,
+                  }),
                 }))}
                 style={{ width: '100%', minHeight: '48px', padding: '8px 12px', borderRadius: '8px', border: '1.5px solid #5eead4', fontSize: '1rem', fontWeight: '800' }}
               />
@@ -978,8 +996,21 @@ export default function LaminationWorkspace({
                 {totalAdhesiveKg.toFixed(2)} kg
               </div>
             </div>
-            <div style={{ gridColumn: '1 / -1', fontSize: '0.78rem', fontWeight: '700', color: '#0f766e' }}>
-              {t.adhRatioHint}
+            <div style={{ gridColumn: '1 / -1', fontSize: '0.78rem', fontWeight: '700', color: '#0f766e', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+              <span>{t.adhRatioHint}</span>
+              {canEdit && (
+                <button
+                  type="button"
+                  data-testid="reset-nco-oh-ratio"
+                  onClick={() => setDraft((p) => ({
+                    ...p,
+                    ...resetNcoOhToRatio({ ncoKg: p.ncoKg, ohKg: p.ohKg, lastManual: p.lastManual || null }),
+                  }))}
+                  style={{ background: 'none', border: 'none', padding: 0, color: '#0d9488', textDecoration: 'underline', fontWeight: '800', fontSize: '0.78rem', cursor: 'pointer' }}
+                >
+                  reset to 100:71
+                </button>
+              )}
             </div>
           </div>
         </div>
