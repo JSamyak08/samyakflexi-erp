@@ -21,6 +21,10 @@ const lamL2Sql = fs.readFileSync(
   path.join(root, 'supabase/migrations/20261206100000_lamination_runs_and_post_rpc.sql'),
   'utf8'
 );
+const lamL2FollowupSql = fs.readFileSync(
+  path.join(root, 'supabase/migrations/20261206110000_lamination_l2_followups.sql'),
+  'utf8'
+);
 
 test('computeLaminationEnteredAndComputedGsm and shared SFG consume builder follow PRD §7.4–7.5', () => {
   const runs = [
@@ -503,10 +507,12 @@ async function setupL2PgliteDb(options = {}) {
     await db.exec(mExactPost);
   }
 
-  // Execute L-2 migration
+  // Execute L-2 migrations
   await db.exec(lamL2Sql);
+  await db.exec(lamL2FollowupSql);
   // Re-run cleanly to assert idempotency
   await db.exec(lamL2Sql);
+  await db.exec(lamL2FollowupSql);
 
   // Seed users & permissions
   await db.exec(`
@@ -863,4 +869,63 @@ test('PGlite production_record_roll_ledger + sync_job_roll_issues allows Laminat
   assert.equal(out.run.pass, 1);
   assert.equal(Number(out.run.output_net_kg), 90);
   assert.ok(out.productionRecord?.id, 'Expected production_records row to be written with trigger active');
+  assert.equal(out.productionRecord.status, 'Lamination In Progress');
+});
+
+test('post_lamination_run transitions reused Printed record status to Lamination In Progress then closed without overwriting downstream stages', async () => {
+  const db = await setupL2PgliteDb({ installRollLedgerTrigger: true });
+
+  // Order ORD-2L already has a 'Printed' production record before entering lamination
+  await db.exec(`
+    INSERT INTO public.production_records (id, order_id, job_name, status, qty_printing)
+    VALUES ('PR-PRINTED-2L', 'ORD-2L', 'Duplex Biscuit', 'Printed', 60);
+  `);
+
+  await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);`);
+  const posted = await db.query('SELECT public.post_lamination_run($1::jsonb) AS payload', [JSON.stringify({
+    clientRequestId: 'req-reused-printed-2l',
+    orderId: 'ORD-2L',
+    pass: 1,
+    inputRolls: [{ barcode: 'SFG-PRT-2L', consumedKg: 55, metersRun: 5500 }],
+    substrateRolls: [{ barcode: 'RM-SUB-100', consumedKg: 40, itemId: 'INVT-FILM-SUB' }],
+    outputRolls: [{ barcode: 'SFG-2L-PRN-OUT', grossWeightKg: 98, tareWeightKg: 3, netWeightKg: 95, lengthMeters: 5500, widthMm: 800 }],
+    stageMeters: 5500,
+    wasteMeters: 0,
+    adhesiveGsmEntered: 1.5,
+    ncoKg: 5,
+    ohKg: 3.55,
+  })]);
+  await db.exec('COMMIT;');
+
+  assert.equal(posted.rows[0].payload.productionRecord.id, 'PR-PRINTED-2L');
+  assert.equal(posted.rows[0].payload.productionRecord.status, 'Lamination In Progress');
+
+  await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);`);
+  await db.query(`SELECT public.close_lamination_stage('{"orderId":"ORD-2L"}'::jsonb)`);
+  await db.exec('COMMIT;');
+
+  const closedRec = await db.query(`SELECT status FROM public.production_records WHERE id = 'PR-PRINTED-2L'`);
+  assert.equal(closedRec.rows[0].status, 'Lamination Completed');
+
+  // Reused record in a downstream stage ('Slitting In Progress') must NOT have its status overwritten silently
+  await db.exec(`
+    INSERT INTO public.production_records (id, order_id, job_name, status)
+    VALUES ('PR-SLIT-3L', 'ORD-3L', 'Triplex Chips', 'Slitting In Progress');
+  `);
+  await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);`);
+  const slitPosted = await db.query('SELECT public.post_lamination_run($1::jsonb) AS payload', [JSON.stringify({
+    clientRequestId: 'req-reused-slit-3l',
+    orderId: 'ORD-3L',
+    pass: 1,
+    inputRolls: [{ barcode: 'SFG-PRT-3L', consumedKg: 50, metersRun: 2000 }],
+    substrateRolls: [],
+    outputRolls: [{ barcode: 'SFG-3L-SLIT-OUT', grossWeightKg: 52, tareWeightKg: 2, netWeightKg: 50, lengthMeters: 2000, widthMm: 800 }],
+    stageMeters: 2000,
+    wasteMeters: 0,
+    adhesiveGsmEntered: 1.5,
+    ncoKg: 2,
+    ohKg: 1.42,
+  })]);
+  await db.exec('COMMIT;');
+  assert.equal(slitPosted.rows[0].payload.productionRecord.status, 'Slitting In Progress');
 });
