@@ -350,14 +350,14 @@ test('RollToRollVisualFlow SSR render shows meters/kg/balance rolls to all, but 
     assert.match(managerHtml, /ALLOWANCE/);
     assert.match(managerHtml, /Server Flags: 1 \(R05\)/);
 
-    // 2. Printing Operator view: meters/kg/balance rolls present, ZERO flags or allowances
-    for (const role of ['Printing Operator', 'Shop Floor Operator']) {
+    // 2. Printing Operator, Shop Floor Operator, Lamination Operator, Store Manager: meters/kg/balance rolls present, ZERO flags or allowances
+    for (const role of ['Printing Operator', 'Shop Floor Operator', 'Lamination Operator', 'Store Manager']) {
       const opHtml = renderToStaticMarkup(
         React.createElement(RollToRollVisualFlow, {
           record: sampleRollToPouchRecord,
           jobMaster: { jobCode: 'JM-602', printing: 'Reverse' },
           wastageAllowances: DEFAULT_WASTAGE_ALLOWANCES,
-          currentUser: { name: 'Floor Op', role, assigned_roles: [role] }
+          currentUser: { name: 'Restricted Role', role, assigned_roles: [role] }
         })
       );
 
@@ -371,7 +371,7 @@ test('RollToRollVisualFlow SSR render shows meters/kg/balance rolls to all, but 
       assert.equal(/R05/i.test(opHtml), false, `${role} HTML must not expose rule flag code`);
     }
 
-    // 3. Production Manager view: sees server flags (R01-R20) and meters/kg/balance rolls, ZERO wastage allowances
+    // 3. Production Manager view: sees full server flags (R01-R20) and wastage allowances
     const prodManager = { name: 'Prod Mgr', role: 'Production Manager', assigned_roles: ['Production Manager'] };
     const prodMgrReport = buildJobFlowReport({
       record: sampleRollToPouchRecord,
@@ -379,20 +379,16 @@ test('RollToRollVisualFlow SSR render shows meters/kg/balance rolls to all, but 
       wastageAllowances: DEFAULT_WASTAGE_ALLOWANCES,
       currentUser: prodManager
     });
-    assert.equal(prodMgrReport.allowancesVisible, false);
+    assert.equal(prodMgrReport.allowancesVisible, true);
     assert.equal(prodMgrReport.flagsVisible, true);
-    assert.equal(prodMgrReport.overallAllowance, null);
+    assert.equal(prodMgrReport.overallAllowance?.pct, 5);
     assert.equal(prodMgrReport.serverFlags.failedCount, 1);
     assert.equal(
       prodMgrReport.serverFlags.failedRules[0].message,
-      'Pouching waste 5.3% exceeds configured waste target.'
+      'Pouching waste 5.3% exceeds 3% allowance'
     );
-    assert.equal(/allowance|exceeds\s+3%/i.test(prodMgrReport.serverFlags.failedRules[0].message), false);
-    for (const st of prodMgrReport.stages) {
-      assert.equal(st.allowance, null, `Stage ${st.id} must hide allowance from Production Manager`);
-    }
     const prodMgrCsv = buildJobFlowReportCsv(prodMgrReport);
-    assert.equal(/allowance/i.test(prodMgrCsv), false, 'CSV for Production Manager must omit allowance columns');
+    assert.match(prodMgrCsv, /Allowance %/);
 
     const prodMgrHtml = renderToStaticMarkup(
       React.createElement(RollToRollVisualFlow, {
@@ -403,9 +399,9 @@ test('RollToRollVisualFlow SSR render shows meters/kg/balance rolls to all, but 
       })
     );
     assert.match(prodMgrHtml, /Roll-to-Pouch Process Report/);
+    assert.match(prodMgrHtml, /Waste vs Allowance/);
+    assert.match(prodMgrHtml, /ALLOWANCE/);
     assert.match(prodMgrHtml, /Server Flags: 1 \(R05\)/);
-    assert.equal(/allowance/i.test(prodMgrHtml), false, 'Production Manager HTML must not contain allowance');
-    assert.equal(/exceeds\s+3%/i.test(prodMgrHtml), false, 'Production Manager HTML must not leak allowance % figure');
   } finally {
     await vite.close();
   }
