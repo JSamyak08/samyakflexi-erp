@@ -252,6 +252,7 @@ import { createDirectoryUser, updateDirectoryUser, deleteDirectoryUser } from '.
 import { saveConsumeChildRolls } from './services/consumeChildRolls';
 import { persistConsumeOutputsBeforeStock } from './services/consumeOutputFirst';
 import { isFinishedGoodsStock } from './utils/finishedGoods';
+import { DEFAULT_METERS_WARNING_TOLERANCE_PCT } from './utils/laminationQueue.js';
 import { planJobWastage } from './utils/jobWastage';
 import {
   PRINTING_FILM_SOURCE,
@@ -603,7 +604,7 @@ export default function App() {
   const [extraPrintPercent, setExtraPrintPercent] = useState(DEFAULT_EXTRA_PRINT_PERCENT);
   const [stockReservationEnabled, setStockReservationEnabled] = useState(DEFAULT_STOCK_RESERVATION_ENABLED);
   const [wastageAllowances, setWastageAllowances] = useState(DEFAULT_WASTAGE_ALLOWANCES);
-  const [metersVarianceTolerancePct, setMetersVarianceTolerancePct] = useState(8);
+  const [metersVarianceTolerancePct, setMetersVarianceTolerancePct] = useState(DEFAULT_METERS_WARNING_TOLERANCE_PCT);
   const [deadlineSummary, setDeadlineSummary] = useState(null);
   const [deadlineDigestReady, setDeadlineDigestReady] = useState(false);
   const deadlineDigestKeyRef = useRef('');
