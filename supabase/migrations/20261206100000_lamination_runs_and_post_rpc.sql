@@ -734,6 +734,634 @@ CREATE TRIGGER production_records_z_lamination_flags
   EXECUTE FUNCTION private.trg_evaluate_lamination_flags();
 
 -- =========================================================================
+-- 5b. Allow Lamination Operators through private.sync_job_roll_issues
+--     and share job-spec pass resolution across lamination RPCs
+-- =========================================================================
+
+CREATE OR REPLACE FUNCTION private.sync_job_roll_issues(
+  p_order_id text,
+  p_record_id text,
+  p_origin text,
+  p_prior_lines jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+#variable_conflict use_variable
+DECLARE
+  desired jsonb := '[]'::jsonb;
+  elem jsonb;
+  roll jsonb;
+  logs jsonb;
+  order_row public.orders%ROWTYPE;
+  record_row public.production_records%ROWTYPE;
+  has_record boolean := false;
+  active_run boolean := false;
+  scope_key text;
+  stage text;
+  barcode text;
+  consumed numeric;
+  initial_kg numeric;
+  returned numeric;
+  issued numeric;
+  payload jsonb;
+  key text;
+  existing_id text;
+  affected text[] := ARRAY[]::text[];
+  idx integer;
+  balance_rows jsonb;
+  postable jsonb := '[]'::jsonb;
+  roll_line text;
+  hint_item text;
+  resolved_item text;
+  job_name text;
+  job_code text;
+  occurred timestamptz;
+BEGIN
+  IF to_regprocedure('private.can_any(text[])') IS NOT NULL AND auth.uid() IS NOT NULL THEN
+    IF NOT (
+      private.can_any(ARRAY['printing_scheduler', 'production_records', 'inventory']::text[])
+      OR (to_regprocedure('private.can_edit_lamination()') IS NOT NULL AND private.can_edit_lamination())
+    ) THEN
+      RAISE EXCEPTION 'Not allowed to post roll consumption'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  IF p_origin = 'production_record_delete' THEN
+    FOR existing_id IN
+      SELECT id FROM public.inventory_ledger_entries
+      WHERE entry_kind = 'issue' AND production_record_id = p_record_id
+    LOOP
+      UPDATE public.inventory_ledger_entries
+      SET record_consumed = NULL,
+          record_initial = NULL,
+          record_payload = NULL,
+          qty_source = CASE WHEN print_consumed IS NOT NULL THEN 'print_run' ELSE qty_source END
+      WHERE id = existing_id;
+      affected := array_append(affected, existing_id);
+    END LOOP;
+    UPDATE public.roll_consumption_exceptions
+    SET status = 'resolved',
+        resolved_at = pg_catalog.now(),
+        updated_at = pg_catalog.now()
+    WHERE production_record_id = p_record_id
+      AND status = 'open';
+  ELSE
+    IF p_order_id IS NOT NULL THEN
+      SELECT * INTO order_row FROM public.orders WHERE id = p_order_id;
+      IF FOUND AND to_regprocedure('public.order_print_run_is_active(text, timestamptz, timestamptz)') IS NOT NULL THEN
+        active_run := public.order_print_run_is_active(order_row.printing_status, order_row.printing_start_time, order_row.printing_end_time);
+      ELSIF FOUND THEN
+        active_run := order_row.printing_end_time IS NULL AND order_row.printing_start_time IS NOT NULL
+          AND lower(btrim(coalesce(order_row.printing_status, ''))) NOT IN ('completed', 'cancelled', 'canceled');
+      END IF;
+    END IF;
+
+    IF p_record_id IS NOT NULL AND p_origin = 'production_record' THEN
+      SELECT * INTO record_row FROM public.production_records WHERE id = p_record_id;
+      has_record := FOUND;
+    END IF;
+
+    job_name := private.job_label_text(COALESCE(record_row.job_name, order_row.job_name));
+    job_code := NULLIF(btrim(COALESCE(record_row.job_code, order_row.job_details ->> 'jobCode', '')), '');
+    occurred := COALESCE(order_row.printing_end_time, record_row.recorded_at, pg_catalog.now());
+    scope_key := CASE
+      WHEN NULLIF(btrim(COALESCE(p_order_id, record_row.order_id, '')), '') IS NOT NULL
+        THEN 'ord:' || COALESCE(NULLIF(btrim(p_order_id), ''), record_row.order_id)
+      ELSE 'rec:' || p_record_id
+    END;
+
+    IF p_origin = 'print_run' AND order_row.id IS NOT NULL THEN
+      IF order_row.printing_end_time IS NULL
+         OR lower(btrim(COALESCE(order_row.printing_status, ''))) IS DISTINCT FROM 'completed'
+      THEN
+        RETURN '[]'::jsonb;
+      END IF;
+      FOR elem IN
+        SELECT value FROM jsonb_array_elements(COALESCE(order_row.job_details -> 'inputRollsList', '[]'::jsonb))
+      LOOP
+        barcode := NULLIF(btrim(COALESCE(elem ->> 'barcodeId', elem ->> 'barcode', '')), '');
+        consumed := COALESCE(private.json_number(elem, 'consumedWeightKg'), private.json_number(elem, 'consumedKg'));
+        initial_kg := COALESCE(private.json_number(elem, 'initialWeightKg'), private.json_number(elem, 'initialKg'), private.json_number(elem, 'netWeightKg'));
+        IF barcode IS NULL OR COALESCE(consumed, 0) <= 0 THEN
+          CONTINUE;
+        END IF;
+        IF private.roll_barcode_blocked(barcode) THEN
+          CONTINUE;
+        END IF;
+        IF lower(barcode) LIKE 'sfg-%' OR lower(barcode) LIKE 'fg-%' THEN
+          CONTINUE;
+        END IF;
+        payload := elem || jsonb_build_object('stage', 'Printing', 'barcode', barcode);
+        desired := (
+          SELECT COALESCE(jsonb_agg(item), '[]'::jsonb)
+          FROM jsonb_array_elements(desired) AS item
+          WHERE lower(item ->> 'barcode') IS DISTINCT FROM lower(barcode)
+        ) || jsonb_build_array(jsonb_build_object(
+          'barcode', barcode,
+          'stage', 'Printing',
+          'consumed', private.round_kg(consumed),
+          'initial', private.round_kg(COALESCE(initial_kg, consumed)),
+          'payload', payload
+        ));
+      END LOOP;
+    END IF;
+
+    IF has_record THEN
+      logs := COALESCE(record_row.sfg_consumptions, record_row.process_logs -> 'sfgConsumptions', '[]'::jsonb);
+      IF jsonb_typeof(logs) IS DISTINCT FROM 'array' THEN
+        logs := '[]'::jsonb;
+      END IF;
+
+      FOR elem IN
+        SELECT value FROM jsonb_array_elements(COALESCE(record_row.input_rolls_list, '[]'::jsonb))
+      LOOP
+        barcode := NULLIF(btrim(COALESCE(elem ->> 'barcodeId', elem ->> 'barcode', '')), '');
+        consumed := COALESCE(private.json_number(elem, 'consumedWeightKg'), private.json_number(elem, 'consumedKg'));
+        initial_kg := COALESCE(private.json_number(elem, 'initialWeightKg'), private.json_number(elem, 'initialKg'), private.json_number(elem, 'netWeightKg'));
+        IF barcode IS NULL OR COALESCE(consumed, 0) <= 0 THEN
+          CONTINUE;
+        END IF;
+        IF active_run AND p_origin IS DISTINCT FROM 'print_run' THEN
+          CONTINUE;
+        END IF;
+        IF private.roll_barcode_blocked(barcode) OR lower(barcode) LIKE 'sfg-%' OR lower(barcode) LIKE 'fg-%' THEN
+          CONTINUE;
+        END IF;
+        payload := elem || jsonb_build_object('stage', 'Printing', 'barcode', barcode);
+        desired := (
+          SELECT COALESCE(jsonb_agg(item), '[]'::jsonb)
+          FROM jsonb_array_elements(desired) AS item
+          WHERE lower(item ->> 'barcode') IS DISTINCT FROM lower(barcode)
+        ) || jsonb_build_array(jsonb_build_object(
+          'barcode', barcode,
+          'stage', 'Printing',
+          'consumed', private.round_kg(consumed),
+          'initial', private.round_kg(COALESCE(initial_kg, consumed)),
+          'payload', payload
+        ));
+      END LOOP;
+
+      FOR elem IN
+        SELECT value FROM jsonb_array_elements(COALESCE(record_row.materials_list, '[]'::jsonb))
+      LOOP
+        barcode := NULLIF(btrim(COALESCE(elem ->> 'barcode', elem ->> 'barcodeId', '')), '');
+        returned := COALESCE(private.json_number(elem, 'returnQtyKg'), 0);
+        issued := COALESCE(private.json_number(elem, 'issueQtyKg'), private.json_number(elem, 'netConsumedQtyKg'));
+        consumed := COALESCE(private.json_number(elem, 'netConsumedQtyKg'), private.json_number(elem, 'consumedWeightKg'));
+        IF consumed IS NULL AND issued IS NOT NULL THEN
+          consumed := GREATEST(issued - returned, 0);
+        END IF;
+        initial_kg := COALESCE(private.json_number(elem, 'initialWeightKg'), private.json_number(elem, 'initialKg'));
+        IF initial_kg IS NULL AND consumed IS NOT NULL THEN
+          initial_kg := consumed + GREATEST(returned, 0);
+        END IF;
+        stage := COALESCE(NULLIF(btrim(elem ->> 'stage'), ''), NULLIF(btrim(elem ->> 'targetProcess'), ''));
+        IF stage IS NULL THEN
+          IF COALESCE(elem ->> 'ledgerSource', '') = 'printing-input-roll' OR COALESCE(elem ->> 'itemName', '') ILIKE '%input substrate%' THEN
+            stage := 'Printing';
+          ELSIF COALESCE(elem ->> 'itemName', '') ILIKE '%substrate 3%' THEN
+            stage := 'Lamination (Pass 2)';
+          ELSIF COALESCE(elem ->> 'itemName', '') ILIKE '%substrate 2%' OR COALESCE(elem ->> 'ledgerSource', '') = 'lamination-substrate' THEN
+            stage := COALESCE(NULLIF(btrim(elem ->> 'stage'), ''), 'Lamination (Pass 1)');
+          ELSE
+            stage := 'Production';
+          END IF;
+        END IF;
+        IF barcode IS NULL OR COALESCE(consumed, 0) <= 0 THEN
+          CONTINUE;
+        END IF;
+        IF lower(barcode) LIKE 'sfg-%' OR lower(barcode) LIKE 'fg-%' OR lower(barcode) LIKE 'mat-%' THEN
+          CONTINUE;
+        END IF;
+        IF private.roll_barcode_blocked(barcode) THEN
+          CONTINUE;
+        END IF;
+        IF active_run AND (
+          stage = 'Printing'
+          OR EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(COALESCE(order_row.job_details -> 'inputRollsList', '[]'::jsonb)) AS active_roll
+            WHERE lower(btrim(COALESCE(active_roll ->> 'barcodeId', active_roll ->> 'barcode', ''))) = lower(barcode)
+          )
+        ) THEN
+          CONTINUE;
+        END IF;
+        IF EXISTS (
+          SELECT 1 FROM jsonb_array_elements(desired) AS item
+          WHERE lower(item ->> 'barcode') = lower(barcode)
+        ) THEN
+          CONTINUE;
+        END IF;
+        payload := elem || jsonb_build_object('stage', stage, 'barcode', barcode);
+        desired := desired || jsonb_build_array(jsonb_build_object(
+          'barcode', barcode,
+          'stage', stage,
+          'consumed', private.round_kg(consumed),
+          'initial', private.round_kg(COALESCE(initial_kg, consumed)),
+          'payload', payload
+        ));
+      END LOOP;
+
+      FOR elem IN SELECT value FROM jsonb_array_elements(logs)
+      LOOP
+        FOR roll IN
+          SELECT value
+          FROM jsonb_array_elements(
+            CASE
+              WHEN jsonb_typeof(elem -> 'substrate2Rolls') = 'array' AND jsonb_array_length(elem -> 'substrate2Rolls') > 0
+                THEN elem -> 'substrate2Rolls'
+              WHEN jsonb_typeof(elem -> 'substrate2') = 'object' THEN jsonb_build_array(elem -> 'substrate2')
+              ELSE '[]'::jsonb
+            END
+          )
+        LOOP
+          stage := COALESCE(NULLIF(btrim(elem ->> 'targetProcess'), ''), 'Lamination (Pass 1)');
+          barcode := NULLIF(btrim(COALESCE(roll ->> 'barcode', roll ->> 'barcodeId', '')), '');
+          consumed := COALESCE(private.json_number(roll, 'consumedKg'), private.json_number(roll, 'consumedWeightKg'));
+          initial_kg := COALESCE(private.json_number(roll, 'initialKg'), private.json_number(roll, 'initialWeightKg'));
+          IF barcode IS NULL OR COALESCE(consumed, 0) <= 0 OR private.roll_barcode_blocked(barcode) THEN
+            CONTINUE;
+          END IF;
+          IF EXISTS (
+            SELECT 1 FROM jsonb_array_elements(desired) AS item
+            WHERE lower(item ->> 'barcode') = lower(barcode)
+          ) THEN
+            CONTINUE;
+          END IF;
+          payload := roll || jsonb_build_object('stage', stage, 'barcode', barcode);
+          desired := desired || jsonb_build_array(jsonb_build_object(
+            'barcode', barcode,
+            'stage', stage,
+            'consumed', private.round_kg(consumed),
+            'initial', private.round_kg(COALESCE(initial_kg, consumed)),
+            'payload', payload
+          ));
+        END LOOP;
+        FOR roll IN
+          SELECT value
+          FROM jsonb_array_elements(
+            CASE
+              WHEN jsonb_typeof(elem -> 'substrate3Rolls') = 'array' AND jsonb_array_length(elem -> 'substrate3Rolls') > 0
+                THEN elem -> 'substrate3Rolls'
+              WHEN jsonb_typeof(elem -> 'substrate3') = 'object' THEN jsonb_build_array(elem -> 'substrate3')
+              ELSE '[]'::jsonb
+            END
+          )
+        LOOP
+          stage := COALESCE(NULLIF(btrim(elem ->> 'targetProcess'), ''), 'Lamination (Pass 2)');
+          barcode := NULLIF(btrim(COALESCE(roll ->> 'barcode', roll ->> 'barcodeId', '')), '');
+          consumed := COALESCE(private.json_number(roll, 'consumedKg'), private.json_number(roll, 'consumedWeightKg'));
+          initial_kg := COALESCE(private.json_number(roll, 'initialKg'), private.json_number(roll, 'initialWeightKg'));
+          IF barcode IS NULL OR COALESCE(consumed, 0) <= 0 OR private.roll_barcode_blocked(barcode) THEN
+            CONTINUE;
+          END IF;
+          IF EXISTS (
+            SELECT 1 FROM jsonb_array_elements(desired) AS item
+            WHERE lower(item ->> 'barcode') = lower(barcode)
+          ) THEN
+            CONTINUE;
+          END IF;
+          payload := roll || jsonb_build_object('stage', stage, 'barcode', barcode);
+          desired := desired || jsonb_build_array(jsonb_build_object(
+            'barcode', barcode,
+            'stage', stage,
+            'consumed', private.round_kg(consumed),
+            'initial', private.round_kg(COALESCE(initial_kg, consumed)),
+            'payload', payload
+          ));
+        END LOOP;
+      END LOOP;
+    END IF;
+
+
+    -- An update may only post lines this trigger already posted for the record,
+    -- lines it already warned about, or lines that were not on the record before
+    -- this save. Lines that were already on the record and were never posted stay
+    -- unposted, so editing a historical job does not deduct them again.
+    IF p_origin = 'production_record' AND p_prior_lines IS NOT NULL AND jsonb_typeof(p_prior_lines) = 'array' THEN
+      FOR elem IN SELECT value FROM jsonb_array_elements(desired)
+      LOOP
+        roll_line := lower(btrim(COALESCE(elem ->> 'barcode', '')));
+        IF roll_line = '' THEN
+          CONTINUE;
+        END IF;
+        IF EXISTS (
+          SELECT 1
+          FROM public.inventory_ledger_entries AS issue
+          WHERE issue.entry_kind = 'issue'
+            AND issue.production_record_id = p_record_id
+            AND COALESCE(issue.line_key, lower(btrim(issue.barcode))) = roll_line
+            AND issue.record_consumed IS NOT NULL
+        ) OR EXISTS (
+          SELECT 1
+          FROM public.roll_consumption_exceptions AS ex
+          WHERE ex.production_record_id = p_record_id
+            AND ex.line_key = roll_line
+            AND ex.status = 'open'
+        ) OR NOT EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements_text(p_prior_lines) AS prior(prior_key)
+          WHERE prior.prior_key = roll_line
+        ) THEN
+          postable := postable || jsonb_build_array(elem);
+        END IF;
+      END LOOP;
+    ELSE
+      postable := desired;
+    END IF;
+
+    FOR elem IN SELECT value FROM jsonb_array_elements(postable)
+    LOOP
+      barcode := elem ->> 'barcode';
+      stage := elem ->> 'stage';
+      roll_line := lower(btrim(barcode));
+      key := 'roll-issue:' || scope_key || ':' || roll_line;
+      hint_item := COALESCE(
+        NULLIF(btrim(elem #>> '{payload,itemId}'), ''),
+        NULLIF(btrim(elem #>> '{payload,stockItemId}'), ''),
+        NULLIF(btrim(elem #>> '{payload,item_id}'), '')
+      );
+      resolved_item := NULL;
+      SELECT issue.stock_item_id
+        INTO resolved_item
+      FROM public.inventory_ledger_entries AS issue
+      WHERE issue.id = key
+        AND COALESCE(issue.applied_stock_kg, 0) <> 0;
+      resolved_item := private.resolve_roll_stock_item(barcode, hint_item, NULL, NULL, NULL, resolved_item);
+      IF resolved_item IS NULL THEN
+        PERFORM private.note_roll_consumption_exception(
+          CASE WHEN p_origin = 'production_record' THEN p_record_id ELSE NULL END,
+          NULLIF(btrim(COALESCE(p_order_id, record_row.order_id, '')), ''),
+          barcode,
+          hint_item,
+          'Barcode ' || barcode || ' did not match exactly one inventory item, so nothing was posted. Link that barcode to one inventory item, or set an item id that matches one item, then save again.',
+          jsonb_strip_nulls(jsonb_build_object(
+            'barcode', barcode,
+            'itemId', hint_item,
+            'filmType', elem #>> '{payload,filmType}',
+            'micron', elem #>> '{payload,micron}',
+            'widthMm', elem #>> '{payload,widthMm}'
+          ))
+        );
+        DELETE FROM public.inventory_ledger_entries
+        WHERE id IN (key, 'roll-return:' || scope_key || ':' || roll_line)
+          AND COALESCE(applied_stock_kg, 0) = 0;
+        CONTINUE;
+      END IF;
+      PERFORM private.clear_roll_consumption_exception(
+        CASE WHEN p_origin = 'production_record' THEN p_record_id ELSE NULL END,
+        NULLIF(btrim(COALESCE(p_order_id, record_row.order_id, '')), ''),
+        barcode
+      );
+      INSERT INTO public.inventory_ledger_entries (
+        id, entry_kind, scope_key, stage, barcode, line_key, order_id, production_record_id,
+        job_name, job_code, qty_kg, consumed_kg, applied_stock_kg, occurred_at,
+        print_consumed, print_initial, print_payload, record_consumed, record_initial, record_payload, qty_source
+      )
+      VALUES (
+        key, 'issue', scope_key, stage, barcode, roll_line,
+        NULLIF(btrim(COALESCE(p_order_id, record_row.order_id, '')), ''),
+        CASE WHEN p_origin = 'production_record' THEN p_record_id ELSE NULL END,
+        job_name, job_code, 0, 0, 0, occurred,
+        CASE WHEN p_origin = 'print_run' THEN (elem ->> 'consumed')::numeric ELSE NULL END,
+        CASE WHEN p_origin = 'print_run' THEN (elem ->> 'initial')::numeric ELSE NULL END,
+        CASE WHEN p_origin = 'print_run' THEN elem -> 'payload' ELSE NULL END,
+        CASE WHEN p_origin = 'production_record' THEN (elem ->> 'consumed')::numeric ELSE NULL END,
+        CASE WHEN p_origin = 'production_record' THEN (elem ->> 'initial')::numeric ELSE NULL END,
+        CASE WHEN p_origin = 'production_record' THEN elem -> 'payload' ELSE NULL END,
+        p_origin
+      )
+      ON CONFLICT (id) DO UPDATE
+      SET stage = EXCLUDED.stage,
+          line_key = EXCLUDED.line_key,
+          order_id = COALESCE(EXCLUDED.order_id, public.inventory_ledger_entries.order_id),
+          production_record_id = CASE
+            WHEN p_origin = 'production_record' THEN EXCLUDED.production_record_id
+            ELSE public.inventory_ledger_entries.production_record_id
+          END,
+          job_name = COALESCE(NULLIF(EXCLUDED.job_name, ''), public.inventory_ledger_entries.job_name),
+          job_code = COALESCE(EXCLUDED.job_code, public.inventory_ledger_entries.job_code),
+          occurred_at = COALESCE(EXCLUDED.occurred_at, public.inventory_ledger_entries.occurred_at),
+          print_consumed = CASE WHEN p_origin = 'print_run' THEN EXCLUDED.print_consumed ELSE public.inventory_ledger_entries.print_consumed END,
+          print_initial = CASE WHEN p_origin = 'print_run' THEN EXCLUDED.print_initial ELSE public.inventory_ledger_entries.print_initial END,
+          print_payload = CASE WHEN p_origin = 'print_run' THEN EXCLUDED.print_payload ELSE public.inventory_ledger_entries.print_payload END,
+          record_consumed = CASE WHEN p_origin = 'production_record' THEN EXCLUDED.record_consumed ELSE public.inventory_ledger_entries.record_consumed END,
+          record_initial = CASE WHEN p_origin = 'production_record' THEN EXCLUDED.record_initial ELSE public.inventory_ledger_entries.record_initial END,
+          record_payload = CASE WHEN p_origin = 'production_record' THEN EXCLUDED.record_payload ELSE public.inventory_ledger_entries.record_payload END,
+          qty_source = p_origin,
+          updated_at = pg_catalog.now();
+      affected := array_append(affected, key);
+    END LOOP;
+
+    IF p_origin = 'print_run' THEN
+      FOR existing_id IN
+        SELECT issue.id
+        FROM public.inventory_ledger_entries AS issue
+        WHERE issue.entry_kind = 'issue'
+          AND issue.order_id = p_order_id
+          AND issue.print_consumed IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM jsonb_array_elements(desired) AS item
+            WHERE lower(item ->> 'barcode') = lower(issue.barcode)
+              AND item ->> 'stage' = 'Printing'
+          )
+          AND NOT private.roll_barcode_blocked(issue.barcode)
+      LOOP
+        UPDATE public.inventory_ledger_entries
+        SET print_consumed = NULL,
+            print_initial = NULL,
+            print_payload = NULL,
+            qty_source = CASE WHEN record_consumed IS NOT NULL THEN 'production_record' ELSE qty_source END
+        WHERE id = existing_id;
+        affected := array_append(affected, existing_id);
+      END LOOP;
+    ELSIF p_origin = 'production_record' THEN
+      FOR existing_id IN
+        SELECT issue.id
+        FROM public.inventory_ledger_entries AS issue
+        WHERE issue.entry_kind = 'issue'
+          AND issue.production_record_id = p_record_id
+          AND issue.record_consumed IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM jsonb_array_elements(desired) AS item
+            WHERE lower(item ->> 'barcode') = lower(issue.barcode)
+          )
+          AND NOT private.roll_barcode_blocked(issue.barcode)
+      LOOP
+        UPDATE public.inventory_ledger_entries
+        SET record_consumed = NULL,
+            record_initial = NULL,
+            record_payload = NULL,
+            qty_source = CASE WHEN print_consumed IS NOT NULL THEN 'print_run' ELSE qty_source END
+        WHERE id = existing_id;
+        affected := array_append(affected, existing_id);
+      END LOOP;
+      UPDATE public.roll_consumption_exceptions AS ex
+      SET status = 'resolved',
+          resolved_at = pg_catalog.now(),
+          updated_at = pg_catalog.now()
+      WHERE ex.production_record_id = p_record_id
+        AND ex.status = 'open'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(desired) AS item
+          WHERE lower(btrim(COALESCE(item ->> 'barcode', ''))) = ex.line_key
+        );
+    END IF;
+  END IF;
+
+  IF affected IS NOT NULL THEN
+    FOREACH existing_id IN ARRAY affected LOOP
+      PERFORM private.realize_roll_issue(existing_id);
+    END LOOP;
+  END IF;
+
+  SELECT COALESCE(jsonb_agg(jsonb_build_object(
+    'id', receipt.barcode,
+    'barcodeId', receipt.barcode,
+    'parentBarcodeId', receipt.parent_barcode,
+    'netWeightKg', receipt.qty_kg,
+    'availableWeightKg', receipt.qty_kg,
+    'grossWeightKg', receipt.qty_kg,
+    'filmType', receipt.film_type,
+    'micron', receipt.micron,
+    'widthMm', receipt.width_mm,
+    'itemName', receipt.item_name,
+    'itemId', receipt.stock_item_id,
+    'orderId', receipt.order_id,
+    'jobName', receipt.job_name,
+    'stage', receipt.stage,
+    'status', 'In Stock (RM)',
+    'rollType', 'RAW_MATERIAL',
+    'category', 'Raw Material (RM)',
+    'unit', 'Kg'
+  ) ORDER BY receipt.barcode), '[]'::jsonb)
+  INTO balance_rows
+  FROM public.inventory_ledger_entries AS receipt
+  WHERE receipt.entry_kind = 'balance_receipt'
+    AND (
+      (p_origin = 'print_run' AND receipt.order_id = p_order_id AND receipt.stage = 'Printing')
+      OR (p_origin IN ('production_record', 'production_record_delete') AND receipt.production_record_id = p_record_id)
+    );
+
+  RETURN COALESCE(balance_rows, '[]'::jsonb);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION private.sync_job_roll_issues(text, text, text, jsonb) FROM PUBLIC, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION private.resolve_lamination_job_spec(
+  p_order public.orders,
+  p_job_master_id text DEFAULT NULL,
+  p_job_code text DEFAULT ''
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_jm public.job_masters%ROWTYPE;
+  v_jm_json jsonb := '{}'::jsonb;
+  v_has_jm boolean := false;
+  v_job_master_id text;
+  v_job_code text;
+  v_printing_mode text := '';
+  v_routing_json jsonb;
+  v_lam_step_cnt integer := 0;
+  v_layer_cnt integer := 0;
+  v_passes integer := NULL;
+BEGIN
+  v_job_master_id := NULLIF(pg_catalog.btrim(COALESCE(
+    NULLIF(pg_catalog.btrim(COALESCE(p_job_master_id, '')), ''),
+    p_order.job_details ->> 'jobMasterId',
+    ''
+  )), '');
+  v_job_code := COALESCE(
+    NULLIF(pg_catalog.btrim(COALESCE(
+      NULLIF(pg_catalog.btrim(COALESCE(p_job_code, '')), ''),
+      p_order.job_details ->> 'jobCode',
+      p_order.job_details ->> 'skuCode',
+      ''
+    )), ''),
+    ''
+  );
+
+  IF v_job_master_id IS NOT NULL THEN
+    SELECT * INTO v_jm FROM public.job_masters WHERE id = v_job_master_id LIMIT 1;
+    v_has_jm := FOUND;
+  END IF;
+  IF NOT v_has_jm AND v_job_code <> '' THEN
+    SELECT * INTO v_jm FROM public.job_masters
+    WHERE pg_catalog.upper(pg_catalog.btrim(sku_code)) = pg_catalog.upper(v_job_code)
+       OR id = v_job_code
+    LIMIT 1;
+    v_has_jm := FOUND;
+  END IF;
+  IF NOT v_has_jm AND COALESCE(pg_catalog.btrim(p_order.job_name), '') <> '' THEN
+    SELECT * INTO v_jm FROM public.job_masters
+    WHERE pg_catalog.lower(pg_catalog.btrim(job_name)) = pg_catalog.lower(pg_catalog.btrim(p_order.job_name))
+    LIMIT 1;
+    v_has_jm := FOUND;
+  END IF;
+  IF v_has_jm THEN
+    v_jm_json := to_jsonb(v_jm);
+  END IF;
+
+  v_printing_mode := pg_catalog.lower(COALESCE(
+    NULLIF(pg_catalog.btrim(v_jm_json ->> 'printing'), ''),
+    NULLIF(pg_catalog.btrim(v_jm_json ->> 'printing_process'), ''),
+    NULLIF(pg_catalog.btrim(p_order.job_details ->> 'printing'), ''),
+    ''
+  ));
+  v_routing_json := COALESCE(
+    CASE WHEN pg_catalog.jsonb_typeof(p_order.job_details -> 'processRouting') = 'array' AND pg_catalog.jsonb_array_length(p_order.job_details -> 'processRouting') > 0 THEN p_order.job_details -> 'processRouting' ELSE NULL END,
+    CASE WHEN v_has_jm AND pg_catalog.jsonb_typeof(v_jm_json -> 'process_routing') = 'array' AND pg_catalog.jsonb_array_length(v_jm_json -> 'process_routing') > 0 THEN v_jm_json -> 'process_routing' ELSE NULL END
+  );
+  IF v_routing_json IS NOT NULL THEN
+    SELECT COUNT(*) INTO v_lam_step_cnt
+    FROM jsonb_array_elements(v_routing_json) AS s(val)
+    WHERE COALESCE(s.val ->> 'operation', '') || ' ' || COALESCE(s.val ->> 'machineType', '') || ' ' || COALESCE(s.val ->> 'stageDescription', '') ~* 'laminat'
+      AND COALESCE(s.val ->> 'operation', '') !~* 'pre-?laminat';
+  END IF;
+  IF pg_catalog.jsonb_typeof(p_order.job_details -> 'layers') = 'array' AND pg_catalog.jsonb_array_length(p_order.job_details -> 'layers') > 0 THEN
+    v_layer_cnt := pg_catalog.jsonb_array_length(p_order.job_details -> 'layers');
+  ELSIF v_has_jm AND pg_catalog.jsonb_typeof(v_jm_json -> 'layers') = 'array' AND pg_catalog.jsonb_array_length(v_jm_json -> 'layers') > 0 THEN
+    v_layer_cnt := pg_catalog.jsonb_array_length(v_jm_json -> 'layers');
+  END IF;
+
+  IF v_layer_cnt = 1 OR (v_printing_mode LIKE '%surface%' AND v_layer_cnt <= 1) THEN
+    v_passes := 0;
+  ELSIF v_routing_json IS NOT NULL THEN
+    v_passes := LEAST(2, v_lam_step_cnt);
+  ELSIF v_layer_cnt >= 3 THEN
+    v_passes := 2;
+  ELSIF v_layer_cnt = 2 THEN
+    v_passes := 1;
+  ELSE
+    v_passes := NULL;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'hasJm', v_has_jm,
+    'jmJson', v_jm_json,
+    'printingMode', v_printing_mode,
+    'layerCount', v_layer_cnt,
+    'lamStepCount', v_lam_step_cnt,
+    'hasRouting', v_routing_json IS NOT NULL,
+    'laminationPasses', v_passes
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION private.resolve_lamination_job_spec(public.orders, text, text) FROM PUBLIC, anon, authenticated;
+
+-- =========================================================================
 -- 6. RPC: public.post_lamination_run(p_payload jsonb) (PRD §10.2)
 -- =========================================================================
 
@@ -749,9 +1377,9 @@ DECLARE
   v_existing_run public.lamination_runs%ROWTYPE;
   v_rec public.production_records%ROWTYPE;
   v_order public.orders%ROWTYPE;
-  v_jm public.job_masters%ROWTYPE;
+  v_spec jsonb := '{}'::jsonb;
   v_jm_json jsonb := '{}'::jsonb;
-  v_has_jm boolean := false;
+  v_resolved_passes integer := NULL;
   v_order_id text;
   v_pass integer;
   v_stage text;
@@ -772,9 +1400,7 @@ DECLARE
   v_out_arr jsonb;
   v_settings jsonb;
   v_layer_cnt integer := 0;
-  v_lam_step_cnt integer := 0;
   v_printing_mode text := '';
-  v_routing_json jsonb;
   v_elem jsonb;
 
   v_in_code text;
@@ -914,60 +1540,24 @@ BEGIN
     ''
   );
 
-  IF v_job_master_id IS NOT NULL THEN
-    SELECT * INTO v_jm FROM public.job_masters WHERE id = v_job_master_id LIMIT 1;
-    v_has_jm := FOUND;
-  END IF;
-  IF NOT v_has_jm AND v_job_code <> '' THEN
-    SELECT * INTO v_jm FROM public.job_masters
-    WHERE pg_catalog.upper(pg_catalog.btrim(sku_code)) = pg_catalog.upper(v_job_code)
-       OR id = v_job_code
-    LIMIT 1;
-    v_has_jm := FOUND;
-  END IF;
-  IF NOT v_has_jm AND COALESCE(pg_catalog.btrim(v_order.job_name), '') <> '' THEN
-    SELECT * INTO v_jm FROM public.job_masters
-    WHERE pg_catalog.lower(pg_catalog.btrim(job_name)) = pg_catalog.lower(pg_catalog.btrim(v_order.job_name))
-    LIMIT 1;
-    v_has_jm := FOUND;
-  END IF;
-  IF v_has_jm THEN
-    v_jm_json := to_jsonb(v_jm);
-  END IF;
+  v_spec := private.resolve_lamination_job_spec(v_order, v_job_master_id, v_job_code);
+  v_jm_json := COALESCE(v_spec -> 'jmJson', '{}'::jsonb);
+  v_printing_mode := COALESCE(v_spec ->> 'printingMode', '');
+  v_layer_cnt := COALESCE((v_spec ->> 'layerCount')::integer, 0);
+  v_resolved_passes := (v_spec ->> 'laminationPasses')::integer;
 
   -- Check lamination pass eligibility (1-layer Surface/Reverse rejected; 2-layer L2 rejected)
-  v_printing_mode := pg_catalog.lower(COALESCE(
-    NULLIF(pg_catalog.btrim(v_jm_json ->> 'printing'), ''),
-    NULLIF(pg_catalog.btrim(v_jm_json ->> 'printing_process'), ''),
-    NULLIF(pg_catalog.btrim(v_order.job_details ->> 'printing'), ''),
-    ''
-  ));
-  v_routing_json := COALESCE(
-    CASE WHEN pg_catalog.jsonb_typeof(v_order.job_details -> 'processRouting') = 'array' AND pg_catalog.jsonb_array_length(v_order.job_details -> 'processRouting') > 0 THEN v_order.job_details -> 'processRouting' ELSE NULL END,
-    CASE WHEN v_has_jm AND pg_catalog.jsonb_typeof(v_jm_json -> 'process_routing') = 'array' AND pg_catalog.jsonb_array_length(v_jm_json -> 'process_routing') > 0 THEN v_jm_json -> 'process_routing' ELSE NULL END
-  );
-  IF v_routing_json IS NOT NULL THEN
-    SELECT COUNT(*) INTO v_lam_step_cnt
-    FROM jsonb_array_elements(v_routing_json) AS s(val)
-    WHERE COALESCE(s.val ->> 'operation', '') || ' ' || COALESCE(s.val ->> 'machineType', '') || ' ' || COALESCE(s.val ->> 'stageDescription', '') ~* 'laminat'
-      AND COALESCE(s.val ->> 'operation', '') !~* 'pre-?laminat';
-  END IF;
-  IF pg_catalog.jsonb_typeof(v_order.job_details -> 'layers') = 'array' AND pg_catalog.jsonb_array_length(v_order.job_details -> 'layers') > 0 THEN
-    v_layer_cnt := pg_catalog.jsonb_array_length(v_order.job_details -> 'layers');
-  ELSIF v_has_jm AND pg_catalog.jsonb_typeof(v_jm_json -> 'layers') = 'array' AND pg_catalog.jsonb_array_length(v_jm_json -> 'layers') > 0 THEN
-    v_layer_cnt := pg_catalog.jsonb_array_length(v_jm_json -> 'layers');
-  END IF;
-
   IF v_layer_cnt = 1 OR (v_printing_mode LIKE '%surface%' AND v_layer_cnt <= 1) THEN
     RAISE EXCEPTION 'Single-layer Reverse and Surface jobs do not enter lamination.'
       USING ERRCODE = '22023';
   END IF;
-  IF v_pass = 2 THEN
-    IF (v_routing_json IS NOT NULL AND v_lam_step_cnt < 2)
-       OR (v_routing_json IS NULL AND v_layer_cnt > 0 AND v_layer_cnt < 3) THEN
-      RAISE EXCEPTION 'Pass 2 (L2) is not allowed on a 2-layer / single-pass lamination job.'
-        USING ERRCODE = '22023';
-    END IF;
+  IF v_resolved_passes = 0 THEN
+    RAISE EXCEPTION 'This job''s process routing does not include lamination.'
+      USING ERRCODE = '22023';
+  END IF;
+  IF v_pass = 2 AND v_resolved_passes IS NOT NULL AND v_resolved_passes < 2 THEN
+    RAISE EXCEPTION 'Pass 2 (L2) is not allowed on a 2-layer / single-pass lamination job.'
+      USING ERRCODE = '22023';
   END IF;
 
   v_gsm_entered := COALESCE(
@@ -1688,6 +2278,7 @@ DECLARE
   v_uid uuid := auth.uid();
   v_order_id text;
   v_order public.orders%ROWTYPE;
+  v_spec jsonb := '{}'::jsonb;
   v_reason text;
   v_passes integer;
   v_target_kg numeric;
@@ -1716,7 +2307,14 @@ BEGIN
     RAISE EXCEPTION 'Order % was not found.', v_order_id USING ERRCODE = '22023';
   END IF;
 
-  v_passes := GREATEST(1, COALESCE((private.json_finite_number(p_payload, 'laminationPasses'))::integer, 1));
+  -- Server derives pass count strictly from order/job-master layers & routing (never trust client laminationPasses)
+  v_spec := private.resolve_lamination_job_spec(v_order, NULL, '');
+  v_passes := (v_spec ->> 'laminationPasses')::integer;
+  IF v_passes = 0 THEN
+    RAISE EXCEPTION 'Single-layer or non-lamination jobs cannot be closed in lamination.'
+      USING ERRCODE = '22023';
+  END IF;
+
   v_reason := NULLIF(pg_catalog.btrim(COALESCE(p_payload ->> 'shortCloseReason', p_payload ->> 'reason', '')), '');
   v_target_kg := COALESCE(v_order.order_qty_kg, private.json_finite_number(p_payload, 'targetQtyKg'), 0);
 
@@ -1737,6 +2335,8 @@ BEGIN
     FROM public.sfg_goods s
     WHERE s.order_id = v_order_id;
   END IF;
+
+  v_passes := COALESCE(v_passes, CASE WHEN v_l2_kg > 0 THEN 2 ELSE 1 END);
 
   IF v_passes >= 2 AND v_l2_kg <= 0 THEN
     RAISE EXCEPTION 'Complete Pass 2 (L2) output before closing this lamination job.'

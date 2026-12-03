@@ -122,7 +122,8 @@ test('StoreAdhesiveNotices visibility excludes Lamination Operator and allows St
   assert.equal(canSeeStoreAdhesiveNotices({ role: 'Admin' }), true);
 });
 
-async function setupL2PgliteDb() {
+async function setupL2PgliteDb(options = {}) {
+  const { installRollLedgerTrigger = false } = options;
   const db = new PGlite();
   await db.exec(`
     CREATE SCHEMA IF NOT EXISTS auth;
@@ -182,6 +183,9 @@ async function setupL2PgliteDb() {
       client_name text,
       order_qty_kg numeric,
       adhesive_gsm numeric DEFAULT 2.0,
+      printing_status text,
+      printing_start_time timestamptz,
+      printing_end_time timestamptz,
       job_details jsonb DEFAULT '{}'::jsonb
     );
     CREATE TABLE public.job_masters (
@@ -199,6 +203,9 @@ async function setupL2PgliteDb() {
       item_code text,
       item_name text,
       category text,
+      film_type text,
+      micron numeric,
+      width_mm numeric,
       stock_qty_kg numeric DEFAULT 0,
       allocated_qty_kg numeric DEFAULT 0,
       reorder_level_kg numeric DEFAULT 0,
@@ -481,6 +488,21 @@ async function setupL2PgliteDb() {
   await db.exec(fnBlock1);
   await db.exec(fnBlock2);
 
+  if (installRollLedgerTrigger) {
+    const mLedger = fs.readFileSync(
+      path.join(root, 'supabase/migrations/20261102120000_roll_consumption_ledger.sql'),
+      'utf8'
+    );
+    const ledgerUpToPrintRun = mLedger.slice(0, mLedger.indexOf('CREATE OR REPLACE FUNCTION public.record_print_run'));
+    await db.exec(ledgerUpToPrintRun);
+
+    const mExactPost = fs.readFileSync(
+      path.join(root, 'supabase/migrations/20261102153000_roll_consumption_exact_post.sql'),
+      'utf8'
+    );
+    await db.exec(mExactPost);
+  }
+
   // Execute L-2 migration
   await db.exec(lamL2Sql);
   // Re-run cleanly to assert idempotency
@@ -682,12 +704,22 @@ test('PGlite post_lamination_run + close_lamination_stage enforce roles, idempot
     /already consumed or insufficient available kg/i
   );
 
-  // 8. Close rule RPC: ORD-2L has 90/100 = 90% -> operator can close; ORD-3L has 0 L2 output -> blocked; short-close <90% requires manager + reason
+  // 8. Close rule RPC: server derives pass count from order/job-master & ignores client laminationPasses
+  // Even if client claims laminationPasses=2 on a 2-layer job (ORD-2L), server closes on Pass 1 with last_required_pass=1.
   await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);`);
-  const close2l = await db.query(`SELECT public.close_lamination_stage('{"orderId":"ORD-2L","laminationPasses":1}'::jsonb) AS c`);
+  const close2l = await db.query(`SELECT public.close_lamination_stage('{"orderId":"ORD-2L","laminationPasses":2}'::jsonb) AS c`);
   await db.exec('COMMIT;');
   assert.equal(close2l.rows[0].c.status, 'closed');
+  assert.equal(close2l.rows[0].c.last_required_pass, 1);
   assert.equal(close2l.rows[0].c.is_short_close, false);
+
+  // Even if client claims laminationPasses=1 on a 3-layer job (ORD-3L), server requires Pass 2 (L2) and rejects closing.
+  await assert.rejects(
+    asUser(db, '33333333-3333-3333-3333-333333333333', () =>
+      db.query(`SELECT public.close_lamination_stage('{"orderId":"ORD-3L","laminationPasses":1,"shortCloseReason":"Attempt close with forged pass=1"}'::jsonb)`)
+    ),
+    /Complete Pass 2 \(L2\)/i
+  );
 
   await assert.rejects(
     asUser(db, '33333333-3333-3333-3333-333333333333', () =>
@@ -715,14 +747,92 @@ test('PGlite post_lamination_run + close_lamination_stage enforce roles, idempot
 
   await assert.rejects(
     asUser(db, '11111111-1111-1111-1111-111111111111', () =>
-      db.query(`SELECT public.close_lamination_stage('{"orderId":"ORD-3L","laminationPasses":2}'::jsonb)`)
+      db.query(`SELECT public.close_lamination_stage('{"orderId":"ORD-3L","laminationPasses":1}'::jsonb)`)
     ),
     /requires Admin, Plant Manager, or Production Manager/i
   );
 
   await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '33333333-3333-3333-3333-333333333333', true);`);
-  const shortClose = await db.query(`SELECT public.close_lamination_stage('{"orderId":"ORD-3L","laminationPasses":2,"shortCloseReason":"Client approved short run"}'::jsonb) AS c`);
+  const shortClose = await db.query(`SELECT public.close_lamination_stage('{"orderId":"ORD-3L","laminationPasses":1,"shortCloseReason":"Client approved short run"}'::jsonb) AS c`);
   await db.exec('COMMIT;');
   assert.equal(shortClose.rows[0].c.is_short_close, true);
+  assert.equal(shortClose.rows[0].c.last_required_pass, 2);
   assert.equal(shortClose.rows[0].c.short_close_reason, 'Client approved short run');
+});
+
+test('PGlite production_record_roll_ledger + sync_job_roll_issues allows Lamination Operator (lamination only) and rejects Printing Operator & Store Manager', async () => {
+  const db = await setupL2PgliteDb({ installRollLedgerTrigger: true });
+
+  // Restrict Lamination Operator strictly to {"lamination": true} only (no printing_scheduler, production_records, inventory)
+  await db.exec(`
+    UPDATE public.role_permissions
+    SET permissions = '{"lamination":true}'::jsonb
+    WHERE role = 'Lamination Operator';
+  `);
+
+  const pass1Payload = {
+    clientRequestId: 'req-trigger-3l-l1',
+    orderId: 'ORD-3L',
+    pass: 1,
+    machineName: 'Solventless-1',
+    operatorName: 'Lam Operator',
+    shift: 'Day',
+    inputRolls: [{ barcode: 'SFG-PRT-3L', consumedKg: 50, metersRun: 2000 }],
+    substrateRolls: [{ barcode: 'RM-SUB-100', consumedKg: 40, itemId: 'INVT-FILM-SUB' }],
+    outputRolls: [{ barcode: 'SFG-3L-TRIG-OUT', grossWeightKg: 94, tareWeightKg: 4, netWeightKg: 90, lengthMeters: 2000, widthMm: 800 }],
+    stageMeters: 2000,
+    wasteMeters: 20,
+    wastePlainSubstrateKg: 1,
+    wasteLaminateKg: 1,
+    adhesiveGsmEntered: 1.5,
+    ncoKg: 5,
+    ohKg: 3.55,
+  };
+
+  // Printing Operator and Store Manager must still be rejected
+  await assert.rejects(
+    asUser(db, '44444444-4444-4444-4444-444444444444', () =>
+      db.query('SELECT public.post_lamination_run($1::jsonb)', [JSON.stringify(pass1Payload)])
+    ),
+    /cannot post lamination runs/i
+  );
+  await assert.rejects(
+    asUser(db, '22222222-2222-2222-2222-222222222222', () =>
+      db.query('SELECT public.post_lamination_run($1::jsonb)', [JSON.stringify(pass1Payload)])
+    ),
+    /cannot post lamination runs/i
+  );
+
+  // A Printing Operator or Store Manager without inventory/printing_scheduler/production_records must still be rejected by sync_job_roll_issues
+  await db.exec(`
+    UPDATE public.role_permissions
+    SET permissions = '{"lamination":false,"inventory":false}'::jsonb
+    WHERE role = 'Printing Operator';
+    UPDATE public.role_permissions
+    SET permissions = '{"lamination":"view","inventory":false}'::jsonb
+    WHERE role = 'Store Manager';
+  `);
+  await assert.rejects(
+    asUser(db, '44444444-4444-4444-4444-444444444444', () =>
+      db.query(`SELECT private.sync_job_roll_issues('ORD-3L', 'PR-NONEXIST', 'production_record')`)
+    ),
+    /Not allowed to post roll consumption/i
+  );
+  await assert.rejects(
+    asUser(db, '22222222-2222-2222-2222-222222222222', () =>
+      db.query(`SELECT private.sync_job_roll_issues('ORD-3L', 'PR-NONEXIST', 'production_record')`)
+    ),
+    /Not allowed to post roll consumption/i
+  );
+
+  // Lamination Operator (lamination module ONLY) posts a valid 3-layer Pass 1 run cleanly with production_record_roll_ledger active
+  await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);`);
+  const res = await db.query('SELECT public.post_lamination_run($1::jsonb) AS payload', [JSON.stringify(pass1Payload)]);
+  await db.exec('COMMIT;');
+
+  const out = res.rows[0].payload;
+  assert.equal(out.idempotent, false);
+  assert.equal(out.run.pass, 1);
+  assert.equal(Number(out.run.output_net_kg), 90);
+  assert.ok(out.productionRecord?.id, 'Expected production_records row to be written with trigger active');
 });
