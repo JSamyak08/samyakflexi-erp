@@ -293,6 +293,19 @@ test('Meters Run warning, auto display balance, and non-blocking adhesive valida
   });
   assert.equal(warn?.hasWarning, true);
   assert.equal(warn?.expectedMeters, 3000);
+  assert.match(warn?.messageEn || '', /±8% limit/);
+
+  // Custom Admin tolerance (e.g. 3%) appears verbatim in warning text and overrides default 8%
+  const customWarn = inputRollMetersWarning({
+    metersRun: 3150, // 5% gap over 3000m -> ok under 8%, warns under 3%
+    initialMeters: 6000,
+    consumedKg: 50,
+    initialKg: 100,
+    tolerancePct: 3,
+  });
+  assert.equal(customWarn?.hasWarning, true);
+  assert.equal(customWarn?.tolerancePct, 3);
+  assert.match(customWarn?.messageEn || '', /±3% limit/);
 
   const okMeters = inputRollMetersWarning({
     metersRun: 3050,

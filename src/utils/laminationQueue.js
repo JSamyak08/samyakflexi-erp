@@ -18,6 +18,7 @@ import { normalizePrintingMode, resolveJobMasterPrinting } from './wastageAllowa
 export const LAMINATION_CLOSE_THRESHOLD_PCT = 90;
 export const LAMINATION_SHORT_CLOSE_ROLES = ['Admin', 'Plant Manager', 'Production Manager'];
 export const NCO_OH_RATIO = { nco: 100, oh: 71 };
+export const DEFAULT_METERS_WARNING_TOLERANCE_PCT = 8;
 
 function round2(value) {
   const n = Number(value);
@@ -783,33 +784,35 @@ export function evaluateLaminationCloseRule({
 /**
  * Checks input roll Meters Run against consumed kg using the owner's rule:
  * expected = initialMeters * (consumedKg / initialKg).
- * Returns a plain-language non-blocking amber warning note if gap exceeds 8%.
+ * Returns a plain-language non-blocking amber warning note if gap exceeds configured tolerancePct.
  */
 export function inputRollMetersWarning({
   metersRun,
   initialMeters,
   consumedKg,
   initialKg,
-  tolerancePct = 8,
+  tolerancePct = DEFAULT_METERS_WARNING_TOLERANCE_PCT,
 } = {}) {
   const mRun = finitePositive(metersRun);
   const initM = finitePositive(initialMeters);
   const consKg = finitePositive(consumedKg);
   const initKg = finitePositive(initialKg);
-  if (!mRun || !initM || !consKg || !initKg) return null;
+  const tol = finitePositive(tolerancePct);
+  if (!mRun || !initM || !consKg || !initKg || !tol) return null;
 
   const expectedMeters = Math.round((initM * consKg) / initKg);
   if (!(expectedMeters > 0)) return null;
 
   const pctGap = round2((Math.abs(mRun - expectedMeters) / expectedMeters) * 100);
-  if (pctGap <= tolerancePct) return null;
+  if (pctGap <= tol) return null;
 
   return {
     hasWarning: true,
     expectedMeters,
     pctGap,
-    messageEn: `Check Meters Run: entered ${Math.round(mRun)} m vs ~${expectedMeters} m expected for ${round2(consKg)} kg (entry allowed).`,
-    messageHi: `मीटर जांचें: ${round2(consKg)} kg के लिए अनुमानित ~${expectedMeters} m के मुकाबले ${Math.round(mRun)} m दर्ज किया (एंट्री जारी रहेगी)।`,
+    tolerancePct: tol,
+    messageEn: `Check Meters Run: entered ${Math.round(mRun)} m vs ~${expectedMeters} m expected for ${round2(consKg)} kg (${pctGap}% diff > ±${tol}% limit — entry allowed).`,
+    messageHi: `मीटर जांचें: ${round2(consKg)} kg के लिए अनुमानित ~${expectedMeters} m के मुकाबले ${Math.round(mRun)} m दर्ज किया (${pctGap}% अंतर > ±${tol}% सीमा — एंट्री जारी रहेगी)।`,
   };
 }
 

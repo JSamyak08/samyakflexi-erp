@@ -205,6 +205,7 @@ export default function LaminationWorkspace({
   deliveryChallans = [],
   currentUser = null,
   canEdit = false,
+  metersTolerancePct = null,
   lang = 'en',
   onBack,
 }) {
@@ -771,6 +772,7 @@ export default function LaminationWorkspace({
               initialMeters: roll.lengthMetersBefore,
               consumedKg: roll.consumedKg,
               initialKg: roll.initialKg,
+              tolerancePct: metersTolerancePct,
             });
             return (
               <div key={roll.barcode} style={{ border: '1.5px solid #cbd5e1', borderRadius: '10px', padding: '14px', background: '#f8fafc', display: 'flex', flexDirection: 'column', gap: '10px' }}>

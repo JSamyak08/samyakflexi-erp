@@ -7282,6 +7282,7 @@ export default function App() {
             vendors={vendors}
             dispatchShipments={dispatchShipments}
             deliveryChallans={deliveryChallans}
+            metersTolerancePct={metersVarianceTolerancePct}
           />
         )}
 

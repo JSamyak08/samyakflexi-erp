@@ -116,6 +116,7 @@ export default function LaminationQueue({
   vendors = [],
   dispatchShipments = [],
   deliveryChallans = [],
+  metersTolerancePct = null,
 }) {
   const [lang, setLang] = useState('en');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -351,6 +352,7 @@ export default function LaminationQueue({
           deliveryChallans={deliveryChallans}
           currentUser={currentUser}
           canEdit={canEdit}
+          metersTolerancePct={metersTolerancePct}
           lang={lang}
           onBack={() => switchSection('queue')}
         />
