@@ -1026,6 +1026,30 @@ test('GSM variance tolerance and Meters Run warning tolerance default to 5% and 
   assert.equal(gsmL1.status, 'fail');
   assert.match(gsmL1.message, /limit 2%/);
 
+  // Verify numeric-8 variants ('8', '8.0', ' 8') upgrade to '5', while custom Admin values stay untouched
+  const seedUpgradeStart = lamL2FollowupSql.indexOf("INSERT INTO public.system_settings (setting_key, setting_value)\nVALUES ('meters_variance_tolerance_pct'");
+  const seedUpgradeEnd = lamL2FollowupSql.indexOf('CREATE OR REPLACE FUNCTION public.guard_meters_variance_tolerance()');
+  assert.ok(seedUpgradeStart !== -1 && seedUpgradeEnd !== -1);
+  const seedUpgradeSql = lamL2FollowupSql.slice(seedUpgradeStart, seedUpgradeEnd);
+
+  for (const legacyEight of ['8', '8.0', ' 8 ', ' 8.00 ']) {
+    await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '55555555-5555-5555-5555-555555555555', true);`);
+    await db.query(`UPDATE public.system_settings SET setting_value = $1 WHERE setting_key = 'meters_variance_tolerance_pct'`, [legacyEight]);
+    await db.exec('COMMIT;');
+    await db.exec(seedUpgradeSql);
+    const afterUpgrade = await db.query(`SELECT setting_value FROM public.system_settings WHERE setting_key = 'meters_variance_tolerance_pct'`);
+    assert.equal(afterUpgrade.rows[0].setting_value, '5', `Expected '${legacyEight}' to upgrade to '5'`);
+  }
+
+  for (const customVal of ['6', '8.5', '10']) {
+    await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '55555555-5555-5555-5555-555555555555', true);`);
+    await db.query(`UPDATE public.system_settings SET setting_value = $1 WHERE setting_key = 'meters_variance_tolerance_pct'`, [customVal]);
+    await db.exec('COMMIT;');
+    await db.exec(seedUpgradeSql);
+    const afterCustom = await db.query(`SELECT setting_value FROM public.system_settings WHERE setting_key = 'meters_variance_tolerance_pct'`);
+    assert.equal(afterCustom.rows[0].setting_value, customVal, `Expected Admin value '${customVal}' not to be overwritten`);
+  }
+
   // Verify DocumentSettings and ProductionRecordManagement wire the configured tolerance values without hard-coding
   const docSettingsSrc = fs.readFileSync(path.join(root, 'src/components/DocumentSettings.jsx'), 'utf8');
   assert.match(docSettingsSrc, /data-testid="production-warning-tolerances-setting"/);

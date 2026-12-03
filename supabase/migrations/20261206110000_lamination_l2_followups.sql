@@ -615,7 +615,7 @@ INSERT INTO public.system_settings (setting_key, setting_value)
 VALUES ('meters_variance_tolerance_pct', '5')
 ON CONFLICT (setting_key) DO UPDATE
 SET setting_value = '5'
-WHERE public.system_settings.setting_value = '8';
+WHERE pg_catalog.btrim(COALESCE(public.system_settings.setting_value, '')) ~ '^[+]?0*8(\.0+)?$';
 
 CREATE OR REPLACE FUNCTION public.guard_meters_variance_tolerance()
 RETURNS trigger
