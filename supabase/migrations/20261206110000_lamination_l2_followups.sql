@@ -612,8 +612,10 @@ GRANT EXECUTE ON FUNCTION private.can_read_setting(text) TO authenticated;
 -- =========================================================================
 
 INSERT INTO public.system_settings (setting_key, setting_value)
-VALUES ('meters_variance_tolerance_pct', '8')
-ON CONFLICT (setting_key) DO NOTHING;
+VALUES ('meters_variance_tolerance_pct', '5')
+ON CONFLICT (setting_key) DO UPDATE
+SET setting_value = '5'
+WHERE public.system_settings.setting_value = '8';
 
 CREATE OR REPLACE FUNCTION public.guard_meters_variance_tolerance()
 RETURNS trigger

@@ -42,7 +42,7 @@ export const DEFAULT_LAMINATION_ADHESIVE_SETTINGS = {
 
 export const LAMINATION_ADHESIVE_SETTING_KEY = 'lamination_adhesive_settings';
 export const METERS_VARIANCE_TOLERANCE_SETTING_KEY = 'meters_variance_tolerance_pct';
-export const DEFAULT_METERS_VARIANCE_TOLERANCE_PCT = 8;
+export const DEFAULT_METERS_VARIANCE_TOLERANCE_PCT = 5;
 
 export function normalizeMetersVarianceTolerance(raw) {
   const n = finitePositive(raw);

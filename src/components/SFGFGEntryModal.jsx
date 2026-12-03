@@ -187,7 +187,7 @@ export default function SFGFGEntryModal({
   const [laminationWasteMeters, setLaminationWasteMeters] = useState('');
   const [isOpeningBalance, setIsOpeningBalance] = useState(false);
   const [confirmMetreDrift, setConfirmMetreDrift] = useState(false);
-  const [metersVarianceTolerancePct, setMetersVarianceTolerancePct] = useState(8);
+  const [metersVarianceTolerancePct, setMetersVarianceTolerancePct] = useState(5);
 
   useEffect(() => {
     let active = true;

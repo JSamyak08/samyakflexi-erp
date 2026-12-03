@@ -804,7 +804,7 @@ function buildRecord(entry, batch, outputs, printedLot) {
       varianceCheck = checkMetersVariance({
         enteredMeters: entry.actualMeters,
         expectedMeters: expected,
-        tolerancePct: entry.metersVarianceTolerancePct || 8
+        tolerancePct: entry.metersVarianceTolerancePct || 5
       });
     }
   } else if (batch.process === 'lamination-1' || batch.process === 'lamination-2') {
@@ -822,7 +822,7 @@ function buildRecord(entry, batch, outputs, printedLot) {
       varianceCheck = checkMetersVariance({
         enteredMeters: entry.stageMeters,
         expectedMeters: expected,
-        tolerancePct: entry.metersVarianceTolerancePct || 8
+        tolerancePct: entry.metersVarianceTolerancePct || 5
       });
     }
   }

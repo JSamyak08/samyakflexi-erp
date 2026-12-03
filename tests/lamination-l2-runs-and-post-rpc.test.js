@@ -933,8 +933,16 @@ test('PGlite production_record_roll_ledger + sync_job_roll_issues allows Laminat
   );
 });
 
-test('GSM variance tolerance and Meters Run warning tolerance are Admin-only editable settings shown in warning text', async () => {
+test('GSM variance tolerance and Meters Run warning tolerance default to 5% and are Admin-only editable settings shown in warning text', async () => {
   const db = await setupL2PgliteDb();
+
+  // Default seeds for both GSM and Meters Run warning tolerances are 5%
+  const seededSettings = await db.query(
+    `SELECT setting_key, setting_value FROM public.system_settings WHERE setting_key IN ('meters_variance_tolerance_pct', 'lamination_adhesive_settings') ORDER BY setting_key`
+  );
+  const byKey = Object.fromEntries(seededSettings.rows.map((r) => [r.setting_key, r.setting_value]));
+  assert.equal(byKey.meters_variance_tolerance_pct, '5');
+  assert.equal(JSON.parse(byKey.lamination_adhesive_settings).gsmVarianceTolerancePct, 5);
 
   // Helper warns with exact tolerance value & never blocks
   const warn = computeAdhesiveGsmVarianceWarning({
