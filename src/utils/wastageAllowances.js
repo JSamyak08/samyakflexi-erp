@@ -17,8 +17,8 @@ import { isAdminRole } from './orderAutoClose.js';
 export const WASTAGE_ALLOWANCES_SETTING = 'wastage_allowances';
 export const WASTAGE_ALLOWANCE_MAX_PCT = 100;
 
-export const ALLOWANCE_VIEWER_ROLES = ['Admin', 'Plant Manager'];
-export const ALLOWANCE_HIDDEN_ROLES = ['Printing Operator', 'Shop Floor Operator', 'Lamination Operator'];
+export const ALLOWANCE_VIEWER_ROLES = ['Admin', 'Plant Manager', 'Production Manager'];
+export const ALLOWANCE_HIDDEN_ROLES = ['Printing Operator', 'Shop Floor Operator', 'Lamination Operator', 'Store Manager'];
 
 export const WASTAGE_ALLOWANCE_STAGES = [
   {
@@ -99,8 +99,8 @@ function parseAllowancePct(value) {
 }
 
 /**
- * Only Admin and Plant Manager may view wastage allowances.
- * Production Manager, operators, and other roles cannot read or view allowances
+ * Admin, Plant Manager, and Production Manager may view wastage allowances.
+ * Operators and Store cannot read or view allowances
  * (enforced in UI, reports, and DB RLS via private.can_read_setting).
  */
 export function canSeeWastageAllowances(user) {

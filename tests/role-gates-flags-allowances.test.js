@@ -24,12 +24,13 @@ test('App.jsx imports fetchAuditLogsFromSupabase for handleProductionRecordCorre
   assert.equal(/<Lock[\s/>]/.test(modalSrc), false);
 });
 
-test('Only Admin & Plant Manager see wastage allowances, while Production Manager sees server check flags', () => {
+test('Admin, Plant Manager, and Production Manager see wastage allowances and server check flags; operators and Store do not', () => {
   assert.equal(canSeeWastageAllowances({ role: 'Admin' }), true);
   assert.equal(canSeeWastageAllowances({ role: 'Plant Manager' }), true);
-  assert.equal(canSeeWastageAllowances({ role: 'Production Manager' }), false);
+  assert.equal(canSeeWastageAllowances({ role: 'Production Manager' }), true);
   assert.equal(canSeeWastageAllowances({ role: 'Printing Operator' }), false);
   assert.equal(canSeeWastageAllowances({ role: 'Shop Floor Operator' }), false);
+  assert.equal(canSeeWastageAllowances({ role: 'Lamination Operator' }), false);
   assert.equal(canSeeWastageAllowances({ role: 'Store Manager' }), false);
   assert.equal(canSeeWastageAllowances(null), false);
 
@@ -255,12 +256,25 @@ test('Migration 20261204120000 widens production_record_flags to Production Mana
 
   assert.deepEqual(await readAs('00000000-0000-0000-0000-000000000001'), { flags: 1, allow: 1 }, 'Admin sees both');
   assert.deepEqual(await readAs('00000000-0000-0000-0000-000000000002'), { flags: 1, allow: 1 }, 'Plant Manager sees both');
-  assert.deepEqual(await readAs('00000000-0000-0000-0000-000000000003'), { flags: 1, allow: 0 }, 'Production Manager sees flags ONLY, not allowances');
+  assert.deepEqual(await readAs('00000000-0000-0000-0000-000000000003'), { flags: 1, allow: 0 }, 'Historical 20261204120000 restricted allowances');
   assert.deepEqual(await readAs('00000000-0000-0000-0000-000000000004'), { flags: 0, allow: 0 }, 'Operator sees neither');
+
+  // Applying the L-2 can_read_setting update restores wastage_allowances to Production Manager while keeping operators blocked
+  const mL2Followup = fs.readFileSync(
+    path.join(root, 'supabase/migrations/20261206110000_lamination_l2_followups.sql'),
+    'utf8'
+  );
+  const sec3Start = mL2Followup.indexOf('-- 3. Restore Production Manager');
+  const sec3End = mL2Followup.indexOf('-- 4. Admin-only write guard');
+  assert.ok(sec3Start !== -1 && sec3End !== -1);
+  await db.exec(mL2Followup.slice(sec3Start, sec3End));
+
+  assert.deepEqual(await readAs('00000000-0000-0000-0000-000000000003'), { flags: 1, allow: 1 }, 'Production Manager sees flags and allowances after L-2');
+  assert.deepEqual(await readAs('00000000-0000-0000-0000-000000000004'), { flags: 0, allow: 0 }, 'Operator still sees neither');
 });
 
 test('WastageAllowancesSettings hidden panel does not label non-viewer roles as operator accounts', () => {
   const settingsSrc = fs.readFileSync(path.join(root, 'src/components/WastageAllowancesSettings.jsx'), 'utf8');
   assert.equal(/operator accounts/i.test(settingsSrc), false);
-  assert.match(settingsSrc, /restricted to Admin and Plant Manager/i);
+  assert.match(settingsSrc, /restricted to Admin, Plant Manager, and Production Manager/i);
 });

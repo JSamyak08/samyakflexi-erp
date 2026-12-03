@@ -567,6 +567,21 @@ async function setupL2PgliteDb(options = {}) {
     ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
     ALTER TABLE public.inventory ENABLE ROW LEVEL SECURITY;
     ALTER TABLE public.inventory_rolls ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.system_settings ENABLE ROW LEVEL SECURITY;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.system_settings TO authenticated;
+    DROP POLICY IF EXISTS settings_select_authenticated ON public.system_settings;
+    CREATE POLICY settings_select_authenticated
+      ON public.system_settings FOR SELECT TO authenticated
+      USING (private.can_read_setting(setting_key));
+    DROP POLICY IF EXISTS settings_insert_authenticated ON public.system_settings;
+    CREATE POLICY settings_insert_authenticated
+      ON public.system_settings FOR INSERT TO authenticated WITH CHECK (true);
+    DROP POLICY IF EXISTS settings_update_authenticated ON public.system_settings;
+    CREATE POLICY settings_update_authenticated
+      ON public.system_settings FOR UPDATE TO authenticated USING (true) WITH CHECK (true);
+    DROP POLICY IF EXISTS settings_delete_authenticated ON public.system_settings;
+    CREATE POLICY settings_delete_authenticated
+      ON public.system_settings FOR DELETE TO authenticated USING (true);
   `);
 
   return db;
@@ -689,8 +704,12 @@ test('PGlite post_lamination_run + close_lamination_stage enforce roles, idempot
   assert.equal(negAlert.rows[0].payload.negative, true);
   assert.equal(Number(negAlert.rows[0].payload.stockAfterKg), -15);
 
-  // Seed a PR-3 R01 Wastage Allowance flag alongside R07 + LAM_* flags to verify Production Manager masking
+  // Seed PR-3 R01/R02 Wastage Allowance flags alongside R07 + LAM_* flags + wastage_allowances setting
   await db.exec(`
+    INSERT INTO public.system_settings (setting_key, setting_value)
+    VALUES ('wastage_allowances', '{"overall":{"defaultPct":5}}')
+    ON CONFLICT (setting_key) DO NOTHING;
+
     UPDATE public.production_record_flags
     SET flags = jsonb_build_array(
       jsonb_build_object('code', 'R01', 'stage', 'Printing', 'category', 'Wastage Allowance', 'title', 'Printing waste % within allowance', 'status', 'fail', 'message', 'Printing waste 4.5% (meters) exceeds 3% allowance (default).'),
@@ -700,35 +719,40 @@ test('PGlite post_lamination_run + close_lamination_stage enforce roles, idempot
     WHERE order_id = 'ORD-3L';
   `);
 
-  // Raw production_record_flags table is restricted to Admin & Plant Manager (0 rows to Production Manager)
-  const prodRawFlags = await asUser(db, '33333333-3333-3333-3333-333333333333', () =>
-    db.query(`SELECT flags FROM public.production_record_flags WHERE order_id = 'ORD-3L'`)
-  );
-  assert.equal(prodRawFlags.rows.length, 0);
-
-  // Filtered view hides PR-3 R01-R06 Wastage Allowance flags from Production Manager while preserving R07 & LAM_*
-  const prodFlags = await asUser(db, '33333333-3333-3333-3333-333333333333', () =>
-    db.query(`SELECT flags, failed_count FROM public.production_record_flags_masked WHERE order_id = 'ORD-3L'`)
-  );
-  assert.equal(prodFlags.rows.length, 1);
-  assert.equal(prodFlags.rows[0].flags.some((f) => ['R01', 'R02', 'R03', 'R04', 'R05', 'R06'].includes(f.code) || /allowance/i.test(`${f.category} ${f.message}`)), false);
-  const codes = Object.fromEntries(prodFlags.rows[0].flags.map((f) => [f.checkCode || f.code, f.status]));
-  assert.equal(codes.adhesive_mix_ratio_l1, 'fail');
-  assert.equal(codes.adhesive_gsm_variance_l1, 'fail');
-  assert.equal(codes.R07, 'pass');
-
-  // Admin and Plant Manager keep full access (including R01 & R02 Wastage Allowance)
-  for (const uid of ['55555555-5555-5555-5555-555555555555', '66666666-6666-6666-6666-666666666666']) {
+  // Admin, Plant Manager, and Production Manager ALL read full flags (including R01/R02 Wastage Allowance) + wastage_allowances + adhesive settings
+  for (const uid of [
+    '55555555-5555-5555-5555-555555555555',
+    '66666666-6666-6666-6666-666666666666',
+    '33333333-3333-3333-3333-333333333333',
+  ]) {
     const rawMgr = await asUser(db, uid, () => db.query(`SELECT flags FROM public.production_record_flags WHERE order_id = 'ORD-3L'`));
-    const maskedMgr = await asUser(db, uid, () => db.query(`SELECT flags FROM public.production_record_flags_masked WHERE order_id = 'ORD-3L'`));
     assert.equal(rawMgr.rows.length, 1);
-    assert.equal(maskedMgr.rows[0].flags.some((f) => f.code === 'R01' && /allowance/i.test(f.message)), true);
+    assert.equal(rawMgr.rows[0].flags.some((f) => f.code === 'R01' && /allowance/i.test(f.message)), true);
+    assert.equal(rawMgr.rows[0].flags.some((f) => f.code === 'R02' && /allowance/i.test(f.message)), true);
+    const codes = Object.fromEntries(rawMgr.rows[0].flags.map((f) => [f.checkCode || f.code, f.status]));
+    assert.equal(codes.adhesive_mix_ratio_l1, 'fail');
+    assert.equal(codes.adhesive_gsm_variance_l1, 'fail');
+    assert.equal(codes.R07, 'pass');
+
+    const allowRead = await asUser(db, uid, () =>
+      db.query(`SELECT setting_key FROM public.system_settings WHERE setting_key IN ('wastage_allowances', 'lamination_adhesive_settings') ORDER BY setting_key`)
+    );
+    assert.deepEqual(allowRead.rows.map((r) => r.setting_key), ['lamination_adhesive_settings', 'wastage_allowances']);
   }
 
-  const opFlags = await asUser(db, '11111111-1111-1111-1111-111111111111', () => db.query(`SELECT * FROM public.production_record_flags_masked`));
-  assert.equal(opFlags.rows.length, 0);
-  const storeFlags = await asUser(db, '22222222-2222-2222-2222-222222222222', () => db.query(`SELECT * FROM public.production_record_flags_masked`));
-  assert.equal(storeFlags.rows.length, 0);
+  // Lamination Operator, Store Manager, and Printing Operator STILL get 0 rows for flags, wastage_allowances, and adhesive settings
+  for (const uid of [
+    '11111111-1111-1111-1111-111111111111',
+    '22222222-2222-2222-2222-222222222222',
+    '44444444-4444-4444-4444-444444444444',
+  ]) {
+    const blockedFlags = await asUser(db, uid, () => db.query(`SELECT * FROM public.production_record_flags`));
+    assert.equal(blockedFlags.rows.length, 0);
+    const blockedSettings = await asUser(db, uid, () =>
+      db.query(`SELECT setting_key FROM public.system_settings WHERE setting_key IN ('wastage_allowances', 'lamination_adhesive_settings')`)
+    );
+    assert.equal(blockedSettings.rows.length, 0);
+  }
 
   // 7. Double-consume of exhausted input roll rejected
   await assert.rejects(
@@ -923,7 +947,7 @@ test('GSM variance tolerance and Meters Run warning tolerance are Admin-only edi
   assert.equal(warn.tolerancePct, 3);
   assert.match(warn.message, /±3% tolerance/);
 
-  // Non-Admin roles (Plant Manager, Production Manager, Lamination Operator) cannot modify meters_variance_tolerance_pct or lamination_adhesive_settings
+  // Non-Admin roles cannot modify meters_variance_tolerance_pct or lamination_adhesive_settings
   for (const uid of [
     '66666666-6666-6666-6666-666666666666',
     '33333333-3333-3333-3333-333333333333',
@@ -935,6 +959,11 @@ test('GSM variance tolerance and Meters Run warning tolerance are Admin-only edi
       ),
       /Only an Admin can edit meters variance tolerance settings/i
     );
+  }
+  for (const uid of [
+    '66666666-6666-6666-6666-666666666666',
+    '33333333-3333-3333-3333-333333333333',
+  ]) {
     await assert.rejects(
       asUser(db, uid, () =>
         db.query(`UPDATE public.system_settings SET setting_value = '{"gsmVarianceTolerancePct":12}' WHERE setting_key = 'lamination_adhesive_settings'`)
@@ -942,6 +971,17 @@ test('GSM variance tolerance and Meters Run warning tolerance are Admin-only edi
       /Only an Admin can edit lamination adhesive settings/i
     );
   }
+  // Lamination Operator cannot see lamination_adhesive_settings (0 rows updated) and INSERT is rejected by Admin trigger
+  const lamOpAdhUpd = await asUser(db, '11111111-1111-1111-1111-111111111111', () =>
+    db.query(`UPDATE public.system_settings SET setting_value = '{"gsmVarianceTolerancePct":12}' WHERE setting_key = 'lamination_adhesive_settings'`)
+  );
+  assert.equal(lamOpAdhUpd.affectedRows ?? lamOpAdhUpd.rows.length, 0);
+  await assert.rejects(
+    asUser(db, '11111111-1111-1111-1111-111111111111', () =>
+      db.query(`INSERT INTO public.system_settings (setting_key, setting_value) VALUES ('lamination_adhesive_settings', '{"gsmVarianceTolerancePct":12}') ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value`)
+    ),
+    /Only an Admin can edit lamination adhesive settings/i
+  );
 
   // Admin updates both tolerances and server LAM_GSM_L1 flag uses configured tolerance cleanly without blocking
   await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '55555555-5555-5555-5555-555555555555', true);`);
