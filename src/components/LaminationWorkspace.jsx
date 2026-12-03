@@ -69,6 +69,7 @@ const WORKSPACE_LABELS = {
     ohKg: 'OH (kg)',
     totalAdhKg: 'Total Adhesive (kg)',
     adhRatioHint: 'Default NCO:OH = 100:71 by weight (editable).',
+    resetNcoOhRatio: 'reset to 100:71',
     wasteTitle: 'Stage Wastage (0 allowed)',
     plainWasteKg: 'Plain Substrate Waste (kg)',
     lamWasteKg: 'Laminate Waste (kg)',
@@ -129,6 +130,7 @@ const WORKSPACE_LABELS = {
     ohKg: 'OH (किग्रा)',
     totalAdhKg: 'कुल एडहेसिव (किग्रा)',
     adhRatioHint: 'Default NCO:OH = 100:71 by weight (editable). / डिफ़ॉल्ट अनुपात 100:71 (बदल सकते हैं)।',
+    resetNcoOhRatio: '100:71 पर वापस',
     wasteTitle: 'वेस्टेज (0 मान्य है)',
     plainWasteKg: 'प्लेन सब्सट्रेट वेस्ट (किग्रा)',
     lamWasteKg: 'लैमिनेट वेस्ट (किग्रा)',
@@ -1013,7 +1015,7 @@ export default function LaminationWorkspace({
                   }))}
                   style={{ background: 'none', border: 'none', padding: 0, color: '#0d9488', textDecoration: 'underline', fontWeight: '800', fontSize: '0.78rem', cursor: 'pointer' }}
                 >
-                  reset to 100:71
+                  {t.resetNcoOhRatio}
                 </button>
               )}
             </div>

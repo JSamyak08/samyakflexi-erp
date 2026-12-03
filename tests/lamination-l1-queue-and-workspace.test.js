@@ -464,7 +464,11 @@ test('pairedNcoOhKg applies default 100:71 ratio, rounds to 3 decimals, and keep
   assert.equal(resetFromOh.ncoManual, false);
 
   const workspaceSrc = fs.readFileSync(path.join(root, 'src/components/LaminationWorkspace.jsx'), 'utf8');
-  assert.match(workspaceSrc, /reset to 100:71/);
+  assert.match(workspaceSrc, /resetNcoOhRatio:\s*'reset to 100:71'/);
+  assert.match(workspaceSrc, /resetNcoOhRatio:\s*'100:71 पर वापस'/);
+  assert.match(workspaceSrc, /\{t\.resetNcoOhRatio\}/);
+  const appSrc = fs.readFileSync(path.join(root, 'src/App.jsx'), 'utf8');
+  assert.match(appSrc, /useState\(DEFAULT_METERS_WARNING_TOLERANCE_PCT\)/);
 });
 
 test('1-layer Reverse job with explicit Solventless Lamination routing still resolves laminationPasses = 0 and stays out of queue', () => {
