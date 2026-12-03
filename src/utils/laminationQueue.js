@@ -18,7 +18,7 @@ import { normalizePrintingMode, resolveJobMasterPrinting } from './wastageAllowa
 export const LAMINATION_CLOSE_THRESHOLD_PCT = 90;
 export const LAMINATION_SHORT_CLOSE_ROLES = ['Admin', 'Plant Manager', 'Production Manager'];
 export const NCO_OH_RATIO = { nco: 100, oh: 71 };
-export const DEFAULT_METERS_WARNING_TOLERANCE_PCT = 8;
+export const DEFAULT_METERS_WARNING_TOLERANCE_PCT = 5;
 
 function round2(value) {
   const n = Number(value);
@@ -810,7 +810,7 @@ export function inputRollMetersWarning({
   const initM = finitePositive(initialMeters);
   const consKg = finitePositive(consumedKg);
   const initKg = finitePositive(initialKg);
-  const tol = finitePositive(tolerancePct);
+  const tol = finitePositive(tolerancePct ?? DEFAULT_METERS_WARNING_TOLERANCE_PCT);
   if (!mRun || !initM || !consKg || !initKg || !tol) return null;
 
   const expectedMeters = Math.round((initM * consKg) / initKg);

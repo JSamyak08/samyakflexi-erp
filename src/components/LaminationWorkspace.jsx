@@ -18,6 +18,7 @@ import UniversalBarcodeScannerModal from './UniversalBarcodeScannerModal';
 import { legacyOutputBarcode, outputEntryNet, round2 } from '../utils/consumeRollEntries';
 import { stockAvailableKg } from '../utils/finishedGoods';
 import {
+  DEFAULT_METERS_WARNING_TOLERANCE_PCT,
   applyNcoOhEdit,
   classifySfgLotForLamination,
   computeOrderLaminationProgress,
@@ -206,7 +207,7 @@ export default function LaminationWorkspace({
   deliveryChallans = [],
   currentUser = null,
   canEdit = false,
-  metersTolerancePct = null,
+  metersTolerancePct = DEFAULT_METERS_WARNING_TOLERANCE_PCT,
   lang = 'en',
   onBack,
 }) {

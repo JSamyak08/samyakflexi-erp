@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import LaminationWorkspace from './LaminationWorkspace';
 import {
+  DEFAULT_METERS_WARNING_TOLERANCE_PCT,
   buildLaminationQueue,
   filterLaminationQueue,
 } from '../utils/laminationQueue';
@@ -117,7 +118,7 @@ export default function LaminationQueue({
   vendors = [],
   dispatchShipments = [],
   deliveryChallans = [],
-  metersTolerancePct = null,
+  metersTolerancePct = DEFAULT_METERS_WARNING_TOLERANCE_PCT,
 }) {
   const [lang, setLang] = useState('en');
   const [statusFilter, setStatusFilter] = useState('all');
