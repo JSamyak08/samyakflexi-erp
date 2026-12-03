@@ -1082,7 +1082,8 @@ test('Lamination Operator reads lamination_order_progress without direct SELECT 
   await db.exec('COMMIT;');
   const expectedRunId = postedRun.rows[0].payload.run.id;
 
-  // Also seed higher legacy production record progress with wastage columns populated
+  // Also seed higher legacy production record progress with wastage columns populated,
+  // plus a 1-layer order that happens to have kg in SFG/production_records (must stay excluded when resolved_passes = 0)
   await db.exec(`
     INSERT INTO public.production_records (
       id, order_id, job_name, job_code, status,
@@ -1094,6 +1095,15 @@ test('Lamination Operator reads lamination_order_progress without direct SELECT 
       72.5, 118.25, 4.1, 2.3, 6.4, 5.4
     );
 
+    INSERT INTO public.job_masters (id, job_name, sku_code, printing, layers)
+    VALUES ('JM-1L-KG', 'Mono PET Roll', 'SKU-1L-KG', 'Reverse', '[{"id":1,"filmType":"PET","micron":12}]'::jsonb);
+    INSERT INTO public.orders (id, job_name, client_name, order_qty_kg, job_details)
+    VALUES ('ORD-1L-KG', 'Mono PET Roll', 'Acme', 100, '{"jobMasterId":"JM-1L-KG","jobCode":"SKU-1L-KG"}'::jsonb);
+    INSERT INTO public.sfg_goods (sfg_batch_code, sfg_type, order_id, job_name, total_net_kg, available_kg, status)
+    VALUES ('SFG-1L-ACCIDENT', 'Laminated (Pass 1)', 'ORD-1L-KG', 'Mono PET Roll', 45, 45, 'In Stock (SFG)');
+    INSERT INTO public.production_records (id, order_id, job_name, status, qty_lamination_l1)
+    VALUES ('REC-1L-KG', 'ORD-1L-KG', 'Mono PET Roll', 'Lamination Completed', 45);
+
     -- Simulate strict privilege + RLS lock on production_records for operators
     REVOKE ALL ON public.production_records FROM authenticated;
     ALTER TABLE public.production_records ENABLE ROW LEVEL SECURITY;
@@ -1102,8 +1112,14 @@ test('Lamination Operator reads lamination_order_progress without direct SELECT 
       USING (private.can_any(ARRAY['production_records']));
   `);
 
-  // 1) Migration must NOT grant direct SELECT on production_records
+  // 1) Migration must NOT grant direct SELECT on production_records or set security_invoker on lamination_order_progress, and must document the 8 columns via COMMENT ON VIEW
   assert.doesNotMatch(lamL2FollowupSql, /GRANT\s+SELECT\s+ON\s+(TABLE\s+)?(public\.)?production_records\b/i);
+  assert.doesNotMatch(lamL2FollowupSql, /CREATE\s+(OR\s+REPLACE\s+)?VIEW\s+public\.lamination_order_progress\s+WITH\s*\(/i);
+  const viewOpts = await db.query(`SELECT reloptions FROM pg_class WHERE oid = 'public.lamination_order_progress'::regclass`);
+  assert.equal(viewOpts.rows[0].reloptions, null);
+  assert.match(lamL2FollowupSql, /COMMENT\s+ON\s+VIEW\s+public\.lamination_order_progress\s+IS/i);
+  const viewComment = await db.query(`SELECT pg_catalog.obj_description('public.lamination_order_progress'::regclass, 'pg_class') AS comment`);
+  assert.match(viewComment.rows[0].comment || '', /8 operator-safe columns/i);
 
   // 2) Lamination Operator is denied direct SELECT on public.production_records
   await assert.rejects(
@@ -1134,6 +1150,8 @@ test('Lamination Operator reads lamination_order_progress without direct SELECT 
 
   const ord3l = lamOpProgress.rows.find((r) => r.order_id === 'ORD-3L');
   assert.ok(ord3l);
+  // 1-layer order must NEVER appear even when SFG / production_records kg exist
+  assert.equal(lamOpProgress.rows.some((r) => r.order_id === 'ORD-1L-KG'), false);
   assert.equal(Number(ord3l.lamination_passes), 2);
   assert.equal(Number(ord3l.l1_output_kg), 122.5);
   assert.equal(Number(ord3l.l2_output_kg), 118.25);

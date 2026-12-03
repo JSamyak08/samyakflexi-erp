@@ -828,15 +828,10 @@ CROSS JOIN LATERAL (
   ) layer_info
 ) spec
 WHERE private.can_read_lamination()
-  AND (
-    spec.resolved_passes > 0
-    OR COALESCE(runs_agg.l1_kg, 0) > 0
-    OR COALESCE(runs_agg.l2_kg, 0) > 0
-    OR COALESCE(rec_agg.l1_kg, 0) > 0
-    OR COALESCE(rec_agg.l2_kg, 0) > 0
-    OR COALESCE(sfg_agg.l1_kg, 0) > 0
-    OR COALESCE(sfg_agg.l2_kg, 0) > 0
-  );
+  AND spec.resolved_passes > 0;
+
+COMMENT ON VIEW public.lamination_order_progress IS
+  'Default SECURITY DEFINER view (do NOT set security_invoker=true; operators read this without direct SELECT on production_records). Column list is deliberately limited to the 8 operator-safe columns: order_id, lamination_passes, l1_output_kg, l2_output_kg, last_pass_output_kg, target_kg, progress_pct, posted_runs.';
 
 REVOKE ALL ON public.lamination_order_progress FROM PUBLIC, anon;
 GRANT SELECT ON public.lamination_order_progress TO authenticated;
