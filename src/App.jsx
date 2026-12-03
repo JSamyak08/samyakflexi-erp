@@ -258,6 +258,7 @@ import {
   METERS_VARIANCE_TOLERANCE_SETTING_KEY,
   buildPostLaminationFromConsumeLog,
   closeLaminationStage,
+  fetchLaminationOrderProgress,
   fetchLaminationRuns,
   fetchLaminationStageCloses,
   normalizeLaminationAdhesiveSettings,
@@ -712,6 +713,7 @@ export default function App() {
   const [ocns, setOcns] = useState(() => getCachedOrderConfirmations());
   const [laminationRuns, setLaminationRuns] = useState([]);
   const [laminationStageCloses, setLaminationStageCloses] = useState([]);
+  const [laminationOrderProgress, setLaminationOrderProgress] = useState([]);
 
   const handleSaveOcn = async (ocnRecord) => {
     requireDatabaseConnection('save order confirmation');
@@ -1673,7 +1675,8 @@ export default function App() {
           supaPOs,
           supaOcns,
           supaLamRuns,
-          supaLamCloses
+          supaLamCloses,
+          supaLamProgress
         ] = await Promise.all([
           need(BOOT_NEEDS.grns) ? fetchSafe(fetchGRNs, 'GRNs') : Promise.resolve(null),
           need(BOOT_NEEDS.productionRecords) ? fetchSafe(fetchProductionRecords, 'Production Records') : Promise.resolve(null),
@@ -1690,7 +1693,8 @@ export default function App() {
           need(BOOT_NEEDS.purchaseOrders) ? fetchSafe(fetchPurchaseOrders, 'Purchase Orders') : Promise.resolve(null),
           need(BOOT_NEEDS.ocns) ? fetchSafe(fetchOrderConfirmations, 'Order Confirmations') : Promise.resolve(null),
           need(BOOT_NEEDS.laminationRuns) ? fetchSafe(fetchLaminationRuns, 'Lamination Runs') : Promise.resolve(null),
-          need(BOOT_NEEDS.laminationRuns) ? fetchSafe(fetchLaminationStageCloses, 'Lamination Stage Closes') : Promise.resolve(null)
+          need(BOOT_NEEDS.laminationRuns) ? fetchSafe(fetchLaminationStageCloses, 'Lamination Stage Closes') : Promise.resolve(null),
+          need(BOOT_NEEDS.laminationRuns) ? fetchSafe(fetchLaminationOrderProgress, 'Lamination Order Progress') : Promise.resolve(null)
         ]);
 
         if (!isMounted) return;
@@ -1760,6 +1764,7 @@ export default function App() {
 
         if (Array.isArray(supaLamRuns)) setLaminationRuns(supaLamRuns);
         if (Array.isArray(supaLamCloses)) setLaminationStageCloses(supaLamCloses);
+        if (Array.isArray(supaLamProgress)) setLaminationOrderProgress(supaLamProgress);
 
         const pelletErrors = [supaPelletInwards?.error, supaPelletConsumptions?.error].filter(Boolean);
         if (pelletErrors.length > 0) {
@@ -5023,11 +5028,12 @@ export default function App() {
   const refreshAfterLaminationMutation = async () => {
     const canReadRecords = roleHasModule(rolePermissions, assignedRolesOf(currentUser), 'production_records');
     const canReadInv = roleNeedsAny(rolePermissions, assignedRolesOf(currentUser), BOOT_NEEDS.inventory);
-    const [goods, rolls, runs, closes, items, records] = await Promise.all([
+    const [goods, rolls, runs, closes, progressRows, items, records] = await Promise.all([
       fetchSFGGoodsFromSupabase().catch(() => null),
       fetchInventoryRolls().catch(() => null),
       fetchLaminationRuns().catch(() => null),
       fetchLaminationStageCloses().catch(() => null),
+      fetchLaminationOrderProgress().catch(() => null),
       canReadInv ? fetchInventory().catch(() => null) : Promise.resolve(null),
       canReadRecords ? fetchProductionRecords().catch(() => null) : Promise.resolve(null)
     ]);
@@ -5035,6 +5041,7 @@ export default function App() {
     if (Array.isArray(rolls)) setInventoryRolls(rolls);
     if (Array.isArray(runs)) setLaminationRuns(runs);
     if (Array.isArray(closes)) setLaminationStageCloses(closes);
+    if (Array.isArray(progressRows)) setLaminationOrderProgress(progressRows);
     if (Array.isArray(items)) setInventory(items);
     if (Array.isArray(records)) setProductionRecords(records);
   };
@@ -7400,6 +7407,7 @@ export default function App() {
             productionRecords={productionRecords}
             laminationRuns={laminationRuns}
             laminationStageCloses={laminationStageCloses}
+            laminationOrderProgress={laminationOrderProgress}
             onPostRun={handlePostLaminationRun}
             onCloseStage={handleCloseLaminationStage}
             cylinders={cylinders}

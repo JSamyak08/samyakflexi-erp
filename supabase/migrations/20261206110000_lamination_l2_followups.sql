@@ -1788,3 +1788,148 @@ BEGIN
       EXECUTE FUNCTION public.guard_meters_variance_tolerance();
   END IF;
 END $$;
+
+-- =========================================================================
+-- 5. Read-only lamination progress view for Lamination Operators (no wastage,
+--    no direct SELECT on production_records required)
+-- =========================================================================
+
+DROP VIEW IF EXISTS public.lamination_order_progress;
+
+CREATE VIEW public.lamination_order_progress AS
+SELECT
+  o.id AS order_id,
+  spec.resolved_passes AS lamination_passes,
+  ROUND(GREATEST(COALESCE(runs_agg.l1_kg, 0), COALESCE(rec_agg.l1_kg, 0), COALESCE(sfg_agg.l1_kg, 0)), 2) AS l1_output_kg,
+  ROUND(GREATEST(COALESCE(runs_agg.l2_kg, 0), COALESCE(rec_agg.l2_kg, 0), COALESCE(sfg_agg.l2_kg, 0)), 2) AS l2_output_kg,
+  CASE
+    WHEN spec.resolved_passes >= 2
+      THEN ROUND(GREATEST(COALESCE(runs_agg.l2_kg, 0), COALESCE(rec_agg.l2_kg, 0), COALESCE(sfg_agg.l2_kg, 0)), 2)
+    WHEN spec.resolved_passes = 1
+      THEN ROUND(GREATEST(COALESCE(runs_agg.l1_kg, 0), COALESCE(rec_agg.l1_kg, 0), COALESCE(sfg_agg.l1_kg, 0)), 2)
+    ELSE 0::numeric
+  END AS last_pass_output_kg
+FROM public.orders o
+LEFT JOIN LATERAL (
+  SELECT to_jsonb(jm) AS jm_json
+  FROM public.job_masters jm
+  WHERE jm.id = NULLIF(pg_catalog.btrim(COALESCE(o.job_details ->> 'jobMasterId', '')), '')
+     OR (
+       NULLIF(pg_catalog.btrim(COALESCE(o.job_details ->> 'jobCode', o.job_details ->> 'skuCode', '')), '') IS NOT NULL
+       AND (
+         pg_catalog.upper(pg_catalog.btrim(COALESCE(jm.sku_code, ''))) = pg_catalog.upper(pg_catalog.btrim(COALESCE(o.job_details ->> 'jobCode', o.job_details ->> 'skuCode', '')))
+         OR jm.id = pg_catalog.btrim(COALESCE(o.job_details ->> 'jobCode', o.job_details ->> 'skuCode', ''))
+       )
+     )
+     OR (
+       COALESCE(pg_catalog.btrim(o.job_name), '') <> ''
+       AND pg_catalog.lower(pg_catalog.btrim(COALESCE(jm.job_name, ''))) = pg_catalog.lower(pg_catalog.btrim(o.job_name))
+     )
+  ORDER BY
+    CASE
+      WHEN jm.id = NULLIF(pg_catalog.btrim(COALESCE(o.job_details ->> 'jobMasterId', '')), '') THEN 1
+      WHEN NULLIF(pg_catalog.btrim(COALESCE(o.job_details ->> 'jobCode', o.job_details ->> 'skuCode', '')), '') IS NOT NULL
+       AND (
+         pg_catalog.upper(pg_catalog.btrim(COALESCE(jm.sku_code, ''))) = pg_catalog.upper(pg_catalog.btrim(COALESCE(o.job_details ->> 'jobCode', o.job_details ->> 'skuCode', '')))
+         OR jm.id = pg_catalog.btrim(COALESCE(o.job_details ->> 'jobCode', o.job_details ->> 'skuCode', ''))
+       ) THEN 2
+      ELSE 3
+    END
+  LIMIT 1
+) jm_match ON true
+LEFT JOIN (
+  SELECT
+    lr.order_id,
+    SUM(CASE WHEN lr.pass = 2 THEN COALESCE(lr.output_net_kg, 0) ELSE 0 END) AS l2_kg,
+    SUM(CASE WHEN lr.pass IS DISTINCT FROM 2 THEN COALESCE(lr.output_net_kg, 0) ELSE 0 END) AS l1_kg
+  FROM public.lamination_runs lr
+  WHERE COALESCE(lr.status, 'posted') <> 'voided'
+    AND lr.order_id IS NOT NULL
+  GROUP BY lr.order_id
+) runs_agg ON runs_agg.order_id = o.id
+LEFT JOIN (
+  SELECT
+    pr.order_id,
+    SUM(COALESCE(pr.qty_lamination_l1, 0)) AS l1_kg,
+    SUM(COALESCE(pr.qty_second_pass_l2, 0)) AS l2_kg
+  FROM public.production_records pr
+  WHERE pr.order_id IS NOT NULL
+  GROUP BY pr.order_id
+) rec_agg ON rec_agg.order_id = o.id
+LEFT JOIN (
+  SELECT
+    s.order_id,
+    SUM(
+      CASE
+        WHEN COALESCE(s.sfg_type, '') ~* 'laminat'
+         AND COALESCE(s.sfg_type, '') !~* '(slit|pouch|bag|sachet|hold|quarantine)'
+         AND COALESCE(s.status, '') !~* '(hold|quarantine|scrap)'
+         AND COALESCE(s.sfg_type, '') !~* '(pass\s*2|\ml2\M|triplex)'
+        THEN COALESCE(s.total_net_kg, 0)
+        ELSE 0
+      END
+    ) AS l1_kg,
+    SUM(
+      CASE
+        WHEN COALESCE(s.sfg_type, '') ~* 'laminat'
+         AND COALESCE(s.sfg_type, '') !~* '(slit|pouch|bag|sachet|hold|quarantine)'
+         AND COALESCE(s.status, '') !~* '(hold|quarantine|scrap)'
+         AND COALESCE(s.sfg_type, '') ~* '(pass\s*2|\ml2\M|triplex)'
+        THEN COALESCE(s.total_net_kg, 0)
+        ELSE 0
+      END
+    ) AS l2_kg
+  FROM public.sfg_goods s
+  WHERE s.order_id IS NOT NULL
+  GROUP BY s.order_id
+) sfg_agg ON sfg_agg.order_id = o.id
+CROSS JOIN LATERAL (
+  SELECT
+    CASE
+      WHEN layer_info.layer_cnt = 1 OR (layer_info.printing_mode LIKE '%surface%' AND layer_info.layer_cnt <= 1) THEN 0
+      WHEN layer_info.routing_json IS NOT NULL THEN LEAST(2, (
+        SELECT COUNT(*)::integer
+        FROM jsonb_array_elements(layer_info.routing_json) AS rs(val)
+        WHERE (COALESCE(rs.val ->> 'operation', '') || ' ' || COALESCE(rs.val ->> 'machineType', '') || ' ' || COALESCE(rs.val ->> 'stageDescription', '')) ~* 'laminat'
+          AND COALESCE(rs.val ->> 'operation', '') !~* 'pre-?laminat'
+      ))
+      WHEN layer_info.layer_cnt >= 3 THEN 2
+      WHEN layer_info.layer_cnt = 2 THEN 1
+      WHEN GREATEST(COALESCE(runs_agg.l2_kg, 0), COALESCE(rec_agg.l2_kg, 0), COALESCE(sfg_agg.l2_kg, 0)) > 0 THEN 2
+      WHEN GREATEST(COALESCE(runs_agg.l1_kg, 0), COALESCE(rec_agg.l1_kg, 0), COALESCE(sfg_agg.l1_kg, 0)) > 0 THEN 1
+      ELSE 0
+    END AS resolved_passes
+  FROM (
+    SELECT
+      pg_catalog.lower(COALESCE(
+        NULLIF(pg_catalog.btrim(jm_match.jm_json ->> 'printing'), ''),
+        NULLIF(pg_catalog.btrim(jm_match.jm_json ->> 'printing_process'), ''),
+        NULLIF(pg_catalog.btrim(o.job_details ->> 'printing'), ''),
+        ''
+      )) AS printing_mode,
+      COALESCE(
+        CASE WHEN pg_catalog.jsonb_typeof(o.job_details -> 'processRouting') = 'array' AND pg_catalog.jsonb_array_length(o.job_details -> 'processRouting') > 0 THEN o.job_details -> 'processRouting' ELSE NULL END,
+        CASE WHEN pg_catalog.jsonb_typeof(jm_match.jm_json -> 'process_routing') = 'array' AND pg_catalog.jsonb_array_length(jm_match.jm_json -> 'process_routing') > 0 THEN jm_match.jm_json -> 'process_routing' ELSE NULL END
+      ) AS routing_json,
+      CASE
+        WHEN pg_catalog.jsonb_typeof(o.job_details -> 'layers') = 'array' AND pg_catalog.jsonb_array_length(o.job_details -> 'layers') > 0
+          THEN pg_catalog.jsonb_array_length(o.job_details -> 'layers')
+        WHEN pg_catalog.jsonb_typeof(jm_match.jm_json -> 'layers') = 'array' AND pg_catalog.jsonb_array_length(jm_match.jm_json -> 'layers') > 0
+          THEN pg_catalog.jsonb_array_length(jm_match.jm_json -> 'layers')
+        ELSE 0
+      END AS layer_cnt
+  ) layer_info
+) spec
+WHERE private.can_read_lamination()
+  AND (
+    spec.resolved_passes > 0
+    OR COALESCE(runs_agg.l1_kg, 0) > 0
+    OR COALESCE(runs_agg.l2_kg, 0) > 0
+    OR COALESCE(rec_agg.l1_kg, 0) > 0
+    OR COALESCE(rec_agg.l2_kg, 0) > 0
+    OR COALESCE(sfg_agg.l1_kg, 0) > 0
+    OR COALESCE(sfg_agg.l2_kg, 0) > 0
+  );
+
+REVOKE ALL ON public.lamination_order_progress FROM PUBLIC, anon;
+GRANT SELECT ON public.lamination_order_progress TO authenticated;

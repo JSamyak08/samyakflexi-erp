@@ -526,6 +526,28 @@ export async function fetchLaminationStageCloses() {
   }
 }
 
+export async function fetchLaminationOrderProgress() {
+  if (!isSupabaseConfigured()) return [];
+  try {
+    const rows = await paginateQuery(
+      () => supabase
+        .from('lamination_order_progress')
+        .select('order_id, lamination_passes, l1_output_kg, l2_output_kg, last_pass_output_kg')
+        .order('order_id', { ascending: true }),
+      { onError: () => [] }
+    );
+    return (rows || []).map((row) => ({
+      orderId: row.order_id,
+      laminationPasses: Number(row.lamination_passes) || 0,
+      l1OutputKg: Number(row.l1_output_kg) || 0,
+      l2OutputKg: Number(row.l2_output_kg) || 0,
+      lastPassOutputKg: Number(row.last_pass_output_kg) || 0,
+    }));
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Posts one lamination run atomically via public.post_lamination_run RPC.
  */

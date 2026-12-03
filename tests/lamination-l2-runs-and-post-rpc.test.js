@@ -1045,3 +1045,61 @@ test('GSM variance tolerance and Meters Run warning tolerance are Admin-only edi
   assert.match(prodMgmtSrc, /computeAdhesiveGsmVarianceWarning/);
   assert.match(prodMgmtSrc, /production-record-adhesive-gsm-warning/);
 });
+
+test('Lamination Operator reads lamination_order_progress without direct SELECT on production_records and with no wastage fields', async () => {
+  const db = await setupL2PgliteDb();
+
+  // Seed historical production record progress with wastage columns populated (e.g. from slitting/printing/legacy entry)
+  await db.exec(`
+    INSERT INTO public.production_records (
+      id, order_id, job_name, job_code, status,
+      qty_lamination_l1, qty_second_pass_l2,
+      lamination_plain_substrate_wastage_kg, laminate_wastage_kg,
+      total_wastage_kg, wastage_percentage
+    ) VALUES (
+      'REC-HIST-3L', 'ORD-3L', 'Triplex Chips', 'SKU-3L', 'Lamination Completed',
+      72.5, 118.25, 4.1, 2.3, 6.4, 5.4
+    );
+
+    -- Simulate strict privilege + RLS lock on production_records for operators
+    REVOKE ALL ON public.production_records FROM authenticated;
+    ALTER TABLE public.production_records ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY pr_prod_only ON public.production_records
+      FOR SELECT TO authenticated
+      USING (private.can_any(ARRAY['production_records']));
+  `);
+
+  // 1) Migration must NOT grant direct SELECT on production_records
+  assert.doesNotMatch(lamL2FollowupSql, /GRANT\s+SELECT\s+ON\s+(TABLE\s+)?(public\.)?production_records\b/i);
+
+  // 2) Lamination Operator is denied direct SELECT on public.production_records
+  await assert.rejects(
+    asUser(db, '11111111-1111-1111-1111-111111111111', () =>
+      db.query('SELECT id, qty_lamination_l1 FROM public.production_records')
+    ),
+    /permission denied/i
+  );
+
+  // 3) Lamination Operator reads public.lamination_order_progress cleanly with zero wastage columns
+  const lamOpProgress = await asUser(db, '11111111-1111-1111-1111-111111111111', () =>
+    db.query(`SELECT * FROM public.lamination_order_progress ORDER BY order_id`)
+  );
+  const colNames = lamOpProgress.fields.map((f) => f.name);
+  assert.deepEqual(colNames, ['order_id', 'lamination_passes', 'l1_output_kg', 'l2_output_kg', 'last_pass_output_kg']);
+  for (const col of colNames) {
+    assert.doesNotMatch(col, /wastage|waste|adhesive|gsm|nco|oh|flag|allowance/i);
+  }
+
+  const ord3l = lamOpProgress.rows.find((r) => r.order_id === 'ORD-3L');
+  assert.ok(ord3l);
+  assert.equal(Number(ord3l.lamination_passes), 2);
+  assert.equal(Number(ord3l.l1_output_kg), 72.5);
+  assert.equal(Number(ord3l.l2_output_kg), 118.25);
+  assert.equal(Number(ord3l.last_pass_output_kg), 118.25);
+
+  // 4) Printing Operator cannot read lamination_order_progress (0 rows)
+  const printOpProgress = await asUser(db, '44444444-4444-4444-4444-444444444444', () =>
+    db.query(`SELECT * FROM public.lamination_order_progress`)
+  );
+  assert.equal(printOpProgress.rows.length, 0);
+});
