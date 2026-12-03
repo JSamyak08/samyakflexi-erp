@@ -11,6 +11,7 @@ const {
   DEFAULT_LAMINATION_ADHESIVE_SETTINGS,
   buildPostLaminationFromConsumeLog,
   canSeeStoreAdhesiveNotices,
+  computeAdhesiveGsmVarianceWarning,
   computeLaminationEnteredAndComputedGsm,
   normalizeLaminationAdhesiveSettings,
   resolveAdhesiveInventoryItems,
@@ -965,4 +966,82 @@ test('post_lamination_run transitions reused Printed record status to Lamination
   })]);
   await db.exec('COMMIT;');
   assert.equal(slitPosted.rows[0].payload.productionRecord.status, 'Slitting In Progress');
+});
+
+test('GSM variance tolerance and Meters Run warning tolerance are Admin-only editable settings shown in warning text', async () => {
+  const db = await setupL2PgliteDb();
+
+  // Helper warns with exact tolerance value & never blocks
+  const warn = computeAdhesiveGsmVarianceWarning({
+    enteredGsm: 2.0,
+    computedGsm: 2.1, // 5% diff -> ok at 5%, warns at 3%
+    tolerancePct: 3,
+    stageLabel: 'L1',
+  });
+  assert.equal(warn.hasWarning, true);
+  assert.equal(warn.tolerancePct, 3);
+  assert.match(warn.message, /±3% tolerance/);
+
+  // Non-Admin roles (Plant Manager, Production Manager, Lamination Operator) cannot modify meters_variance_tolerance_pct or lamination_adhesive_settings
+  for (const uid of [
+    '66666666-6666-6666-6666-666666666666',
+    '33333333-3333-3333-3333-333333333333',
+    '11111111-1111-1111-1111-111111111111',
+  ]) {
+    await assert.rejects(
+      asUser(db, uid, () =>
+        db.query(`UPDATE public.system_settings SET setting_value = '12' WHERE setting_key = 'meters_variance_tolerance_pct'`)
+      ),
+      /Only an Admin can edit meters variance tolerance settings/i
+    );
+    await assert.rejects(
+      asUser(db, uid, () =>
+        db.query(`UPDATE public.system_settings SET setting_value = '{"gsmVarianceTolerancePct":12}' WHERE setting_key = 'lamination_adhesive_settings'`)
+      ),
+      /Only an Admin can edit lamination adhesive settings/i
+    );
+  }
+
+  // Admin updates both tolerances and server LAM_GSM_L1 flag uses configured tolerance cleanly without blocking
+  await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '55555555-5555-5555-5555-555555555555', true);`);
+  await db.query(`UPDATE public.system_settings SET setting_value = '4' WHERE setting_key = 'meters_variance_tolerance_pct'`);
+  await db.query(`
+    UPDATE public.system_settings
+    SET setting_value = '{"ncoParts":100,"ohParts":71,"ncoOhRatioTolerancePct":10,"gsmVarianceTolerancePct":2}'
+    WHERE setting_key = 'lamination_adhesive_settings'
+  `);
+  await db.exec('COMMIT;');
+
+  // Post a run with 2.138 computed vs 2.04 entered (~4.8% gap -> would pass default 5% but fails configured 2%, while still succeeding)
+  await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);`);
+  const res = await db.query('SELECT public.post_lamination_run($1::jsonb) AS payload', [JSON.stringify({
+    clientRequestId: 'req-custom-gsm-tol-2pct',
+    orderId: 'ORD-2L',
+    pass: 1,
+    inputRolls: [{ barcode: 'SFG-PRT-2L', consumedKg: 50, metersRun: 5000 }],
+    substrateRolls: [],
+    outputRolls: [{ barcode: 'SFG-2L-TOL-OUT', grossWeightKg: 52, tareWeightKg: 2, netWeightKg: 50, lengthMeters: 5000, widthMm: 800 }],
+    stageMeters: 5000,
+    wasteMeters: 0,
+    adhesiveGsmEntered: 2.04,
+    ncoKg: 5,
+    ohKg: 3.55,
+  })]);
+  await db.exec('COMMIT;');
+  assert.ok(res.rows[0].payload.run.id);
+
+  const flagsRow = await asUser(db, '55555555-5555-5555-5555-555555555555', () =>
+    db.query(`SELECT flags FROM public.production_record_flags WHERE order_id = 'ORD-2L'`)
+  );
+  const gsmL1 = flagsRow.rows[0].flags.find((f) => f.code === 'LAM_GSM_L1');
+  assert.equal(gsmL1.status, 'fail');
+  assert.match(gsmL1.message, /limit 2%/);
+
+  // Verify DocumentSettings and ProductionRecordManagement wire the configured tolerance values without hard-coding
+  const docSettingsSrc = fs.readFileSync(path.join(root, 'src/components/DocumentSettings.jsx'), 'utf8');
+  assert.match(docSettingsSrc, /data-testid="production-warning-tolerances-setting"/);
+  assert.match(docSettingsSrc, /isAdminRole\(currentUser\)[\s\S]*?meters-variance-tolerance-input[\s\S]*?gsm-variance-tolerance-input/);
+  const prodMgmtSrc = fs.readFileSync(path.join(root, 'src/components/ProductionRecordManagement.jsx'), 'utf8');
+  assert.match(prodMgmtSrc, /computeAdhesiveGsmVarianceWarning/);
+  assert.match(prodMgmtSrc, /production-record-adhesive-gsm-warning/);
 });

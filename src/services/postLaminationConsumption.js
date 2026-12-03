@@ -41,6 +41,45 @@ export const DEFAULT_LAMINATION_ADHESIVE_SETTINGS = {
 };
 
 export const LAMINATION_ADHESIVE_SETTING_KEY = 'lamination_adhesive_settings';
+export const METERS_VARIANCE_TOLERANCE_SETTING_KEY = 'meters_variance_tolerance_pct';
+export const DEFAULT_METERS_VARIANCE_TOLERANCE_PCT = 8;
+
+export function normalizeMetersVarianceTolerance(raw) {
+  const n = finitePositive(raw);
+  return n !== null ? round2(n) : DEFAULT_METERS_VARIANCE_TOLERANCE_PCT;
+}
+
+/**
+ * Evaluates entered vs computed adhesive GSM against configured tolerancePct (non-blocking).
+ */
+export function computeAdhesiveGsmVarianceWarning({
+  enteredGsm,
+  computedGsm,
+  tolerancePct = DEFAULT_LAMINATION_ADHESIVE_SETTINGS.gsmVarianceTolerancePct,
+  stageLabel = 'Job',
+} = {}) {
+  const ent = finiteNumber(enteredGsm);
+  const cmp = finiteNumber(computedGsm);
+  const tol = finiteNumber(tolerancePct);
+  const activeTol = tol !== null && tol >= 0 ? round2(tol) : DEFAULT_LAMINATION_ADHESIVE_SETTINGS.gsmVarianceTolerancePct;
+  if (ent === null || cmp === null) return null;
+
+  let gapPct = 0;
+  if (ent === 0) {
+    gapPct = cmp > 0 ? 100 : 0;
+  } else {
+    gapPct = round2((Math.abs(cmp - ent) / ent) * 100);
+  }
+  const hasWarning = gapPct > activeTol;
+  return {
+    hasWarning,
+    gapPct,
+    tolerancePct: activeTol,
+    message: hasWarning
+      ? `${stageLabel}: computed GSM (${round2(cmp)}) differs from entered GSM (${round2(ent)}) by ${gapPct}% (> ±${activeTol}% tolerance — non-blocking).`
+      : `${stageLabel}: computed GSM (${round2(cmp)}) matches entered GSM (${round2(ent)}) within ±${activeTol}% tolerance.`,
+  };
+}
 
 function round3(value) {
   const n = Number(value);

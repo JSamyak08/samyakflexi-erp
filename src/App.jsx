@@ -176,6 +176,7 @@ import {
   normalizeAutoCloseSettings,
   buildManualClose,
   buildManualReopen,
+  isAdminRole,
   manualCloseGuard,
   ORDER_AUTO_CLOSE_SETTING,
   ORDER_CLOSE_TOLERANCE_SETTING
@@ -252,10 +253,15 @@ import {
 import { createDirectoryUser, updateDirectoryUser, deleteDirectoryUser } from './services/adminUserService';
 import { saveConsumeChildRolls } from './services/consumeChildRolls';
 import {
+  DEFAULT_LAMINATION_ADHESIVE_SETTINGS,
+  LAMINATION_ADHESIVE_SETTING_KEY,
+  METERS_VARIANCE_TOLERANCE_SETTING_KEY,
   buildPostLaminationFromConsumeLog,
   closeLaminationStage,
   fetchLaminationRuns,
   fetchLaminationStageCloses,
+  normalizeLaminationAdhesiveSettings,
+  normalizeMetersVarianceTolerance,
   postLaminationRun
 } from './services/postLaminationConsumption';
 import { persistConsumeOutputsBeforeStock } from './services/consumeOutputFirst';
@@ -613,6 +619,7 @@ export default function App() {
   const [stockReservationEnabled, setStockReservationEnabled] = useState(DEFAULT_STOCK_RESERVATION_ENABLED);
   const [wastageAllowances, setWastageAllowances] = useState(DEFAULT_WASTAGE_ALLOWANCES);
   const [metersVarianceTolerancePct, setMetersVarianceTolerancePct] = useState(DEFAULT_METERS_WARNING_TOLERANCE_PCT);
+  const [laminationAdhesiveSettings, setLaminationAdhesiveSettings] = useState(DEFAULT_LAMINATION_ADHESIVE_SETTINGS);
   const [deadlineSummary, setDeadlineSummary] = useState(null);
   const [deadlineDigestReady, setDeadlineDigestReady] = useState(false);
   const deadlineDigestKeyRef = useRef('');
@@ -1917,8 +1924,11 @@ export default function App() {
           if (allSettings[WASTAGE_ALLOWANCES_SETTING] !== undefined) {
             setWastageAllowances(normalizeWastageAllowances(allSettings[WASTAGE_ALLOWANCES_SETTING]));
           }
-          const tol = Number(allSettings.meters_variance_tolerance_pct);
+          const tol = Number(allSettings[METERS_VARIANCE_TOLERANCE_SETTING_KEY]);
           if (Number.isFinite(tol) && tol > 0) setMetersVarianceTolerancePct(tol);
+          if (allSettings[LAMINATION_ADHESIVE_SETTING_KEY] !== undefined) {
+            setLaminationAdhesiveSettings(normalizeLaminationAdhesiveSettings(allSettings[LAMINATION_ADHESIVE_SETTING_KEY]));
+          }
         }
 
         const [indentRows, issueRows, consumableRows, storeRows, pressBoard] = await Promise.all([
@@ -3191,6 +3201,28 @@ export default function App() {
     await saveSystemSetting(WASTAGE_ALLOWANCES_SETTING, next);
     setWastageAllowances(next);
     await logAudit('UPDATE', 'Settings', 'Updated wastage allowances.', WASTAGE_ALLOWANCES_SETTING);
+    return next;
+  };
+
+  const handleSaveMetersVarianceTolerance = async (value) => {
+    if (!isAdminRole(currentUser)) {
+      throw new Error('Only an Admin can edit meters variance tolerance settings.');
+    }
+    const next = normalizeMetersVarianceTolerance(value);
+    await saveSystemSetting(METERS_VARIANCE_TOLERANCE_SETTING_KEY, next);
+    setMetersVarianceTolerancePct(next);
+    await logAudit('UPDATE', 'Settings', `Meters Run warning tolerance set to ±${next}%.`, METERS_VARIANCE_TOLERANCE_SETTING_KEY);
+    return next;
+  };
+
+  const handleSaveLaminationAdhesiveSettings = async (value) => {
+    if (!isAdminRole(currentUser)) {
+      throw new Error('Only an Admin can edit lamination adhesive settings.');
+    }
+    const next = normalizeLaminationAdhesiveSettings(value);
+    await saveSystemSetting(LAMINATION_ADHESIVE_SETTING_KEY, next);
+    setLaminationAdhesiveSettings(next);
+    await logAudit('UPDATE', 'Settings', `Updated adhesive GSM variance tolerance to ±${next.gsmVarianceTolerancePct}%.`, LAMINATION_ADHESIVE_SETTING_KEY);
     return next;
   };
 
@@ -6880,6 +6912,7 @@ export default function App() {
             onAddRoll={handleAddRoll}
             extraPrintPercent={extraPrintPercent}
             wastageAllowances={wastageAllowances}
+            gsmTolerancePct={laminationAdhesiveSettings.gsmVarianceTolerancePct}
           />
         )}
 
@@ -7400,6 +7433,10 @@ export default function App() {
             onSaveStockReservation={handleSaveStockReservation}
             wastageAllowances={wastageAllowances}
             onSaveWastageAllowances={handleSaveWastageAllowances}
+            metersVarianceTolerancePct={metersVarianceTolerancePct}
+            onSaveMetersVarianceTolerance={handleSaveMetersVarianceTolerance}
+            laminationAdhesiveSettings={laminationAdhesiveSettings}
+            onSaveLaminationAdhesiveSettings={handleSaveLaminationAdhesiveSettings}
           />
         )}
 

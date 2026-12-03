@@ -109,6 +109,12 @@ import { buildYieldReconciliation, YIELD_BAND_SETTING_KEY } from '../utils/yield
 import { canSeeServerCheckFlags, getServerChecksForRecord, isRecordFlagged } from '../utils/serverValidationRules';
 import { canSeeWastageAllowances } from '../utils/wastageAllowances';
 import { userHasAnyRole } from '../assignedRoles';
+import {
+  DEFAULT_LAMINATION_ADHESIVE_SETTINGS,
+  LAMINATION_ADHESIVE_SETTING_KEY,
+  computeAdhesiveGsmVarianceWarning,
+  normalizeLaminationAdhesiveSettings,
+} from '../services/postLaminationConsumption';
 
 function measureInputValue(value, fallback) {
   const primary = finiteNumber(value);
@@ -649,13 +655,36 @@ export default function ProductionRecordManagement({
   onUpdateCylinder,
   onAddRoll,
   extraPrintPercent = DEFAULT_EXTRA_PRINT_PERCENT,
-  wastageAllowances = null
+  wastageAllowances = null,
+  gsmTolerancePct = null,
 }) {
   const [searchTerm, setSearchTerm] = useState('');
   const isPlantManager = userHasAnyRole(currentUser, ['Plant Manager', 'Admin', 'Production Manager']);
   const isAdmin = userHasAnyRole(currentUser, 'Admin');
   const canViewFlags = canSeeServerCheckFlags(currentUser);
   const canViewAllowances = canSeeWastageAllowances(currentUser);
+  const [loadedGsmTolerancePct, setLoadedGsmTolerancePct] = useState(
+    () => (gsmTolerancePct !== null && gsmTolerancePct !== undefined
+      ? Number(gsmTolerancePct)
+      : DEFAULT_LAMINATION_ADHESIVE_SETTINGS.gsmVarianceTolerancePct)
+  );
+  useEffect(() => {
+    if (gsmTolerancePct !== null && gsmTolerancePct !== undefined) {
+      setLoadedGsmTolerancePct(Number(gsmTolerancePct));
+    }
+  }, [gsmTolerancePct]);
+  useEffect(() => {
+    if (!canViewFlags || (gsmTolerancePct !== null && gsmTolerancePct !== undefined)) return undefined;
+    let active = true;
+    fetchSystemSetting(LAMINATION_ADHESIVE_SETTING_KEY)
+      .then((value) => {
+        if (active && value) {
+          setLoadedGsmTolerancePct(normalizeLaminationAdhesiveSettings(value).gsmVarianceTolerancePct);
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [canViewFlags, gsmTolerancePct]);
   const showInkCost = canSeeInkCosting(currentUser);
 
   const [activeTab, setActiveTab] = useState('punched_jobs'); // 'punched_jobs', 'list', 'new_record', 'job_cards'
@@ -3031,6 +3060,46 @@ export default function ProductionRecordManagement({
                   </div>
                 </div>
               </div>
+              {(() => {
+                const gsmWarns = [
+                  computeAdhesiveGsmVarianceWarning({
+                    enteredGsm: selectedRecord.actualAdhesiveGsm,
+                    computedGsm: selectedRecord.computedAdhesiveGsm,
+                    tolerancePct: loadedGsmTolerancePct,
+                    stageLabel: 'L1',
+                  }),
+                  computeAdhesiveGsmVarianceWarning({
+                    enteredGsm: selectedRecord.actualAdhesiveGsmL2,
+                    computedGsm: selectedRecord.computedAdhesiveGsmL2,
+                    tolerancePct: loadedGsmTolerancePct,
+                    stageLabel: 'L2',
+                  }),
+                  computeAdhesiveGsmVarianceWarning({
+                    enteredGsm: selectedRecord.enteredAdhesiveGsmTotal,
+                    computedGsm: selectedRecord.computedAdhesiveGsmTotal,
+                    tolerancePct: loadedGsmTolerancePct,
+                    stageLabel: 'Job Total',
+                  }),
+                ].filter((w) => w && w.hasWarning);
+                if (gsmWarns.length === 0) return null;
+                return (
+                  <div
+                    role="status"
+                    data-testid="production-record-adhesive-gsm-warning"
+                    style={{
+                      background: '#fffbeb',
+                      border: '1px solid #fcd34d',
+                      color: '#92400e',
+                      borderRadius: '8px',
+                      padding: '8px 12px',
+                      fontSize: '0.8rem',
+                      fontWeight: '700',
+                    }}
+                  >
+                    {gsmWarns.map((w) => w.message).join(' ')}
+                  </div>
+                );
+              })()}
             </div>
           )}
 

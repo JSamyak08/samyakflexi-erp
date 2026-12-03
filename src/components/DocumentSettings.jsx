@@ -113,6 +113,14 @@ import {
   DEFAULT_WASTAGE_ALLOWANCES,
   canSeeWastageAllowances,
 } from '../utils/wastageAllowances';
+import {
+  DEFAULT_LAMINATION_ADHESIVE_SETTINGS,
+  DEFAULT_METERS_VARIANCE_TOLERANCE_PCT,
+  LAMINATION_ADHESIVE_SETTING_KEY,
+  METERS_VARIANCE_TOLERANCE_SETTING_KEY,
+  normalizeLaminationAdhesiveSettings,
+  normalizeMetersVarianceTolerance,
+} from '../services/postLaminationConsumption';
 
 export default function DocumentSettings({
   machines = [],
@@ -129,12 +137,18 @@ export default function DocumentSettings({
   onSaveStockReservation,
   wastageAllowances = DEFAULT_WASTAGE_ALLOWANCES,
   onSaveWastageAllowances,
+  metersVarianceTolerancePct = DEFAULT_METERS_VARIANCE_TOLERANCE_PCT,
+  onSaveMetersVarianceTolerance,
+  laminationAdhesiveSettings = DEFAULT_LAMINATION_ADHESIVE_SETTINGS,
+  onSaveLaminationAdhesiveSettings,
 }) {
   // Navigation Sub-tab State
   const [activeTab, setActiveTab] = useState(urlParams?.tab || 'general');
   const [leadDaysInput, setLeadDaysInput] = useState(() => normalizePrintingLeadDays(printingLeadDays));
   const [extraPrintInput, setExtraPrintInput] = useState(() => normalizeExtraPrintPercent(extraPrintPercent));
   const [stockReservationInput, setStockReservationInput] = useState(() => normalizeStockReservationEnabled(stockReservationEnabled));
+  const [metersTolInput, setMetersTolInput] = useState(() => normalizeMetersVarianceTolerance(metersVarianceTolerancePct));
+  const [gsmTolInput, setGsmTolInput] = useState(() => normalizeLaminationAdhesiveSettings(laminationAdhesiveSettings).gsmVarianceTolerancePct);
   const canEditStockReservation = isAdminRole(currentUser);
   useEffect(() => {
     setLeadDaysInput(normalizePrintingLeadDays(printingLeadDays));
@@ -146,6 +160,12 @@ export default function DocumentSettings({
     setStockReservationInput(normalizeStockReservationEnabled(stockReservationEnabled));
   }, [stockReservationEnabled]);
   useEffect(() => {
+    setMetersTolInput(normalizeMetersVarianceTolerance(metersVarianceTolerancePct));
+  }, [metersVarianceTolerancePct]);
+  useEffect(() => {
+    setGsmTolInput(normalizeLaminationAdhesiveSettings(laminationAdhesiveSettings).gsmVarianceTolerancePct);
+  }, [laminationAdhesiveSettings]);
+  useEffect(() => {
     let active = true;
     fetchSystemSetting(PRINTING_LEAD_DAYS_SETTING)
       .then((value) => {
@@ -154,8 +174,24 @@ export default function DocumentSettings({
         }
       })
       .catch(() => {});
+    fetchSystemSetting(METERS_VARIANCE_TOLERANCE_SETTING_KEY)
+      .then((value) => {
+        if (active && value !== null && value !== undefined && value !== '') {
+          setMetersTolInput(normalizeMetersVarianceTolerance(value));
+        }
+      })
+      .catch(() => {});
+    if (isAdminRole(currentUser)) {
+      fetchSystemSetting(LAMINATION_ADHESIVE_SETTING_KEY)
+        .then((value) => {
+          if (active && value) {
+            setGsmTolInput(normalizeLaminationAdhesiveSettings(value).gsmVarianceTolerancePct);
+          }
+        })
+        .catch(() => {});
+    }
     return () => { active = false; };
-  }, []);
+  }, [currentUser]);
   useEffect(() => {
     if (urlParams?.tab) setActiveTab(urlParams.tab);
   }, [urlParams?.tab]);
@@ -1151,6 +1187,79 @@ export default function DocumentSettings({
               </label>
               <div style={{ marginTop: '16px' }}>
                 <button type="submit" className="btn-primary" data-testid="save-extra-print-percent">Save extra print percent</button>
+              </div>
+            </form>
+          )}
+          {isAdminRole(currentUser) && (
+            <form
+              className="glass-panel"
+              data-testid="production-warning-tolerances-setting"
+              style={{ padding: '24px', marginBottom: '24px' }}
+              onSubmit={(event) => {
+                event.preventDefault();
+                const nextMetersTol = normalizeMetersVarianceTolerance(metersTolInput);
+                const parsedGsm = Number(gsmTolInput);
+                const nextAdhSettings = normalizeLaminationAdhesiveSettings({
+                  ...normalizeLaminationAdhesiveSettings(laminationAdhesiveSettings),
+                  gsmVarianceTolerancePct: Number.isFinite(parsedGsm) && parsedGsm >= 0 ? parsedGsm : DEFAULT_LAMINATION_ADHESIVE_SETTINGS.gsmVarianceTolerancePct,
+                });
+                setMetersTolInput(nextMetersTol);
+                setGsmTolInput(nextAdhSettings.gsmVarianceTolerancePct);
+                persistSetting(async () => {
+                  if (onSaveMetersVarianceTolerance) {
+                    await onSaveMetersVarianceTolerance(nextMetersTol);
+                  } else {
+                    await saveSystemSetting(METERS_VARIANCE_TOLERANCE_SETTING_KEY, nextMetersTol);
+                  }
+                  if (onSaveLaminationAdhesiveSettings) {
+                    await onSaveLaminationAdhesiveSettings(nextAdhSettings);
+                  } else {
+                    await saveSystemSetting(LAMINATION_ADHESIVE_SETTING_KEY, nextAdhSettings);
+                  }
+                  return { nextMetersTol, nextAdhSettings };
+                });
+              }}
+            >
+              <div style={{ borderBottom: '1px solid var(--border-color)', paddingBottom: '12px', marginBottom: '16px' }}>
+                <h3 style={{ fontSize: '1.05rem', fontWeight: '700', margin: 0 }}>Production warning tolerances (GSM &amp; Meters Run)</h3>
+                <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', margin: '8px 0 0' }}>
+                  Non-blocking warning thresholds used for entered vs computed adhesive GSM (default {DEFAULT_LAMINATION_ADHESIVE_SETTINGS.gsmVarianceTolerancePct}%) and input roll Meters Run (default {DEFAULT_METERS_VARIANCE_TOLERANCE_PCT}%). Only Admin can change them.
+                </p>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', maxWidth: '580px' }}>
+                <label htmlFor="meters-variance-tolerance-pct" style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '0.78rem', fontWeight: 700 }}>
+                  Meters Run warning tolerance (%)
+                  <input
+                    id="meters-variance-tolerance-pct"
+                    data-testid="meters-variance-tolerance-input"
+                    className="form-control"
+                    type="number"
+                    min="0.5"
+                    max="100"
+                    step="0.5"
+                    value={metersTolInput}
+                    onChange={(event) => setMetersTolInput(event.target.value)}
+                    required
+                  />
+                </label>
+                <label htmlFor="gsm-variance-tolerance-pct" style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '0.78rem', fontWeight: 700 }}>
+                  Adhesive GSM variance tolerance (%)
+                  <input
+                    id="gsm-variance-tolerance-pct"
+                    data-testid="gsm-variance-tolerance-input"
+                    className="form-control"
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.5"
+                    value={gsmTolInput}
+                    onChange={(event) => setGsmTolInput(event.target.value)}
+                    required
+                  />
+                </label>
+              </div>
+              <div style={{ marginTop: '16px' }}>
+                <button type="submit" className="btn-primary" data-testid="save-production-warning-tolerances">Save warning tolerances</button>
               </div>
             </form>
           )}

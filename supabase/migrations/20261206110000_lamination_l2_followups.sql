@@ -1735,3 +1735,56 @@ WHERE private.has_role(ARRAY['Admin', 'Plant Manager', 'Production Manager']);
 
 REVOKE ALL ON public.production_record_flags_masked FROM PUBLIC, anon;
 GRANT SELECT ON public.production_record_flags_masked TO authenticated;
+
+-- =========================================================================
+-- 4. Admin-only write guard for meters_variance_tolerance_pct
+-- =========================================================================
+
+INSERT INTO public.system_settings (setting_key, setting_value)
+VALUES ('meters_variance_tolerance_pct', '8')
+ON CONFLICT (setting_key) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION public.guard_meters_variance_tolerance()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+DECLARE
+  v_key text;
+BEGIN
+  v_key := pg_catalog.lower(COALESCE(CASE WHEN TG_OP = 'DELETE' THEN OLD.setting_key ELSE NEW.setting_key END, ''));
+  IF v_key <> 'meters_variance_tolerance_pct' THEN
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+  END IF;
+  IF auth.uid() IS NULL AND current_user NOT IN ('authenticated', 'anon') THEN
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+  END IF;
+  IF private.has_role(ARRAY['Admin']) THEN
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+  END IF;
+  RAISE EXCEPTION 'Only an Admin can edit meters variance tolerance settings'
+    USING ERRCODE = '42501';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.guard_meters_variance_tolerance() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.guard_meters_variance_tolerance() TO authenticated;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_trigger
+    WHERE tgname = 'system_settings_guard_meters_variance_tolerance'
+      AND tgrelid = 'public.system_settings'::regclass
+  ) THEN
+    CREATE TRIGGER system_settings_guard_meters_variance_tolerance
+      BEFORE INSERT OR UPDATE OR DELETE ON public.system_settings
+      FOR EACH ROW
+      EXECUTE FUNCTION public.guard_meters_variance_tolerance();
+  END IF;
+END $$;
