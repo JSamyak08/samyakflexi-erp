@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createServer } from 'vite';
 import {
   PROCESS_METER_COLUMNS,
   applyProcessMeterAndVarianceColumns,
@@ -267,4 +268,136 @@ test('applyProcessMeterAndVarianceColumns does not overwrite existing saved mete
   assert.equal(mappedFromExtraOnly.slittingMeters, 2350);
   assert.equal(mappedFromExtraOnly.actualAdhesiveGsmL2, 1.85);
   assert.equal(mappedFromExtraOnly.pouchingMeters, 2300);
+});
+
+test('saveProductionRecordToSupabase preserves existing process_logs and SQL meters across blank saves and omits keys on new records', async () => {
+  const rowsById = {
+    'REC-LOCKSTEP-1': {
+      id: 'REC-LOCKSTEP-1',
+      lamination_meters_l1: 2400,
+      slitting_meters: 2350,
+      actual_adhesive_gsm_l2: 1.85,
+      process_logs: {
+        laminationMetersL1: 2400,
+        slittingMeters: 2350,
+        actualAdhesiveGsmL2: 1.85
+      }
+    }
+  };
+  const capturedUpserts = [];
+
+  const prevFetch = globalThis.fetch;
+  const prevLocalStorage = globalThis.localStorage;
+  const storeMap = new Map([
+    ['samyak_supabase_url', 'http://127.0.0.1:54321'],
+    ['samyak_supabase_key', 'test-anon-key']
+  ]);
+  globalThis.localStorage = {
+    getItem: (key) => (storeMap.has(key) ? storeMap.get(key) : null),
+    setItem: (key, val) => storeMap.set(key, String(val)),
+    removeItem: (key) => storeMap.delete(key)
+  };
+  globalThis.fetch = async (url, init = {}) => {
+    const reqUrl = String(url);
+    const method = String(init.method || 'GET').toUpperCase();
+    const headers = init.headers || {};
+    const accept = typeof headers.get === 'function' ? headers.get('accept') : (headers.Accept || headers.accept || '');
+
+    if (reqUrl.includes('/rest/v1/orders')) {
+      const idMatch = reqUrl.match(/id=eq\.([^&]+)/);
+      const id = idMatch ? decodeURIComponent(idMatch[1]) : null;
+      return new Response(JSON.stringify(id ? { id } : null), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (reqUrl.includes('/rest/v1/production_record_flags')) {
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (reqUrl.includes('/rest/v1/production_records')) {
+      if (method === 'POST' || method === 'PATCH') {
+        const body = JSON.parse(init.body || '{}');
+        const payload = Array.isArray(body) ? body[0] : body;
+        capturedUpserts.push(payload);
+        rowsById[payload.id] = { ...(rowsById[payload.id] || {}), ...payload };
+        return new Response(JSON.stringify([rowsById[payload.id]]), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }
+      const idMatch = reqUrl.match(/id=eq\.([^&]+)/);
+      const id = idMatch ? decodeURIComponent(idMatch[1]) : null;
+      const found = id && rowsById[id] ? rowsById[id] : null;
+      if (String(accept).includes('application/vnd.pgrst.object+json') && !found) {
+        return new Response(JSON.stringify({ code: 'PGRST116', message: 'The result contains 0 rows' }), { status: 406, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify(found ? (String(accept).includes('vnd.pgrst.object+json') ? found : [found]) : null), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ data: { session: null } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  const server = await createServer({
+    server: { middlewareMode: true, watch: null },
+    appType: 'custom',
+    logLevel: 'silent',
+    optimizeDeps: { noDiscovery: true }
+  });
+
+  try {
+    const { saveProductionRecordToSupabase } = await server.ssrLoadModule('/src/services/supabaseDataService.js');
+
+    // 1) Existing record edited from a form that dropped processLogs: blank/whitespace fields must preserve stored values
+    await saveProductionRecordToSupabase({
+      id: 'REC-LOCKSTEP-1',
+      orderId: 'ORD-LS-1',
+      jobName: 'Lockstep Pouch',
+      laminationMetersL1: ' ',
+      slittingMeters: '',
+      actualAdhesiveGsmL2: '   ',
+      pouchingMeters: ' 2300 '
+    });
+    const payload1 = capturedUpserts[0];
+    const row1 = rowsById['REC-LOCKSTEP-1'];
+    assert.equal(payload1.process_logs.laminationMetersL1, 2400);
+    assert.equal(payload1.process_logs.slittingMeters, 2350);
+    assert.equal(payload1.process_logs.actualAdhesiveGsmL2, 1.85);
+    assert.equal(payload1.process_logs.pouchingMeters, 2300);
+    assert.equal('lamination_meters_l1' in payload1, false);
+    assert.equal('slitting_meters' in payload1, false);
+    assert.equal('actual_adhesive_gsm_l2' in payload1, false);
+    assert.equal(payload1.pouching_meters, 2300);
+    assert.equal(row1.lamination_meters_l1, 2400);
+    assert.equal(row1.slitting_meters, 2350);
+    assert.equal(row1.actual_adhesive_gsm_l2, 1.85);
+    assert.equal(row1.pouching_meters, 2300);
+
+    // 2) Explicit 0 still overwrites both process_logs and SQL column
+    await saveProductionRecordToSupabase({
+      id: 'REC-LOCKSTEP-1',
+      orderId: 'ORD-LS-1',
+      jobName: 'Lockstep Pouch',
+      laminationMetersL1: 0,
+      pouchingWasteMeters: '0'
+    });
+    const payload2 = capturedUpserts[1];
+    assert.equal(payload2.process_logs.laminationMetersL1, 0);
+    assert.equal(payload2.lamination_meters_l1, 0);
+    assert.equal(payload2.process_logs.pouchingWasteMeters, 0);
+    assert.equal(payload2.pouching_waste_meters, 0);
+    assert.equal(rowsById['REC-LOCKSTEP-1'].lamination_meters_l1, 0);
+    assert.equal(rowsById['REC-LOCKSTEP-1'].pouching_waste_meters, 0);
+
+    // 3) Brand-new record with no prior logs keeps all PROCESS_METER_COLUMNS keys absent, never 0
+    await saveProductionRecordToSupabase({
+      id: 'REC-NEW-LOCKSTEP',
+      orderId: 'ORD-NEW-1',
+      jobName: 'Brand New Pouch',
+      laminationMetersL1: ' ',
+      slittingMeters: '',
+      actualAdhesiveGsmL2: undefined
+    });
+    const payload3 = capturedUpserts[2];
+    for (const [column, field] of PROCESS_METER_COLUMNS) {
+      assert.equal(field in payload3.process_logs, false, `expected ${field} absent in process_logs for new record`);
+      assert.equal(column in payload3, false, `expected ${column} absent in SQL payload for new record`);
+    }
+  } finally {
+    await server.close();
+    globalThis.fetch = prevFetch;
+    globalThis.localStorage = prevLocalStorage;
+  }
 });

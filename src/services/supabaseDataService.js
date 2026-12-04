@@ -128,6 +128,23 @@ async function orderIdIfExists(orderId) {
   }
 }
 
+async function existingProductionRecordState(recordId) {
+  const id = recordId == null ? '' : String(recordId).trim();
+  if (!id) return null;
+  try {
+    const { data, error } = await supabase
+      .from('production_records')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+    if (error || !data) return null;
+    return data;
+  } catch (err) {
+    console.warn('[production_records] Could not read existing row before save:', err?.message || err);
+    return null;
+  }
+}
+
 // ============================================================================
 // 1. ORDERS / JOB PUNCHING
 // ============================================================================
@@ -2144,7 +2161,13 @@ export async function saveProductionRecordToSupabase(record) {
   await ensureValidSession();
   const recId = record.id || `REC-${Date.now()}`;
   // production_records.order_id references orders(id). A missing or blank id fails the insert.
-  const linkedOrderId = await orderIdIfExists(record.orderId);
+  const [linkedOrderId, existingRow] = await Promise.all([
+    orderIdIfExists(record.orderId),
+    record.id ? existingProductionRecordState(recId) : Promise.resolve(null)
+  ]);
+  const storedProcessLogs = existingRow
+    ? readProcessLogsJson(existingRow.process_logs)
+    : (record.id ? readProcessLogsJson(record.processLogs ?? record.process_logs) : {});
   const scrapKg = Number(record.totalScrapQtyKg ?? record.totalWastageKg ?? 0);
   const scrapPct = Number(record.overallScrapPctOfOutput ?? record.wastagePercentage ?? record.scrapWastagePct ?? 0);
   const scrapPctDispatch = Number(record.overallScrapPctOfDispatch ?? 0);
@@ -2158,11 +2181,6 @@ export async function saveProductionRecordToSupabase(record) {
     clientName: record.clientName,
     sfgConsumptions: Array.isArray(record.sfgConsumptions) ? record.sfgConsumptions : [],
     sfgFgBatches: Array.isArray(record.sfgFgBatches) ? record.sfgFgBatches : [],
-    laminationMetersL1: finiteNumber(record.laminationMetersL1),
-    laminationMetersL2: finiteNumber(record.laminationMetersL2),
-    slittingMeters: finiteNumber(record.slittingMeters),
-    pouchingMeters: finiteNumber(record.pouchingMeters),
-    actualAdhesiveGsmL2: finiteNumber(record.actualAdhesiveGsmL2),
     materialsList: record.materialsList || [],
     outputRolls: record.outputRolls || record.rollsBreakdown || [],
     rollsBreakdown: record.rollsBreakdown || record.outputRolls || [],
@@ -2239,6 +2257,12 @@ export async function saveProductionRecordToSupabase(record) {
     notes: record.notes,
     dateFilled: record.dateFilled
   };
+  PROCESS_METER_COLUMNS.forEach(([column, field]) => {
+    const storedVal = storedMeasure(storedProcessLogs[field], existingRow?.[column]);
+    if (storedVal !== null) {
+      extra[field] = storedVal;
+    }
+  });
   const fullPayload = {
     id: recId,
     order_id: linkedOrderId,
