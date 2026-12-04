@@ -223,3 +223,35 @@ test('consumeChildRolls serializer forwards roll.lengthMeters instead of zero', 
   assert.match(src, /length_meters:\s*rollLengthMeters/);
   assert.doesNotMatch(src, /length_meters:\s*0,/);
 });
+
+test('applyProcessMeterAndVarianceColumns does not overwrite existing saved meters when given whitespace-only or empty string', () => {
+  const { extra, fullPayload } = applyProcessMeterAndVarianceColumns(
+    {
+      laminationMetersL1: '   ',
+      slittingMeters: '',
+      pouchingMeters: ' 2300 ',
+      actualAdhesiveGsmL2: '   '
+    },
+    { orderId: 'ORD-WS-1' },
+    {
+      id: 'PR-ORD-WS-1',
+      lamination_meters_l1: 2400,
+      slitting_meters: 2350,
+      actual_adhesive_gsm_l2: 1.85
+    },
+    {}
+  );
+
+  assert.equal(fullPayload.lamination_meters_l1, 2400);
+  assert.equal(fullPayload.slitting_meters, 2350);
+  assert.equal(fullPayload.actual_adhesive_gsm_l2, 1.85);
+  assert.equal(fullPayload.pouching_meters, 2300);
+  assert.equal(extra.laminationMetersL1, null);
+  assert.equal(extra.slittingMeters, null);
+  assert.equal(extra.pouchingMeters, 2300);
+
+  const mapped = mapMeterAndVarianceFields(fullPayload, extra);
+  assert.equal(mapped.laminationMetersL1, 2400);
+  assert.equal(mapped.slittingMeters, 2350);
+  assert.equal(mapped.actualAdhesiveGsmL2, 1.85);
+});

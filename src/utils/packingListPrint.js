@@ -62,8 +62,10 @@ export function finiteNumber(...values) {
 }
 
 export function formatPackingKg(value) {
-  if (value == null || !Number.isFinite(Number(value))) return '';
-  return Number(value).toFixed(2);
+  if (value == null || (typeof value === 'string' && value.trim() === '')) return '';
+  const number = Number(value);
+  if (!Number.isFinite(number)) return '';
+  return number.toFixed(2);
 }
 
 function sumKnown(values) {
