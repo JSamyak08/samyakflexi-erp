@@ -19,6 +19,8 @@ import { DEFAULT_METERS_VARIANCE_TOLERANCE_PCT } from './filmMeters.js';
 export const LAMINATION_CLOSE_THRESHOLD_PCT = 90;
 export const LAMINATION_SHORT_CLOSE_ROLES = ['Admin', 'Plant Manager', 'Production Manager'];
 export const NCO_OH_RATIO = { nco: 100, oh: 71 };
+// Switch to CONSUME_MASS_SLACK_KG from consumeRollEntries.js once fix/sfg-consume-adhesive-mass-balance is merged.
+export const LAMINATION_MASS_SLACK_KG = 0.05;
 export const DEFAULT_METERS_WARNING_TOLERANCE_PCT = DEFAULT_METERS_VARIANCE_TOLERANCE_PCT;
 export { DEFAULT_METERS_VARIANCE_TOLERANCE_PCT };
 
@@ -927,6 +929,30 @@ export function validateLaminationWorkspaceDraft({
       else if (gross <= tare) errors.push(`${label}: net kg must be greater than 0.`);
       if (len === null || !(len > 0)) errors.push(`${label}: enter laminated length (meters > 0).`);
     });
+  }
+
+  const inputTotalKg = validInputs.reduce((sum, roll) => sum + (finiteNumber(roll.consumedKg) || 0), 0);
+  const substrateTotalKg = String(substrateRoll?.barcode || '').trim()
+    ? (finiteNumber(substrateRoll.consumedKg) || 0)
+    : 0;
+  const adhesiveTotalKg = (nco !== null && nco > 0 ? nco : 0) + (oh !== null && oh > 0 ? oh : 0);
+  const outputTotalNetKg = Array.isArray(outputRolls)
+    ? outputRolls.reduce((sum, out) => {
+        const explicitNet = finiteNumber(out.netKg);
+        if (explicitNet !== null) return sum + Math.max(0, explicitNet);
+        const gross = finiteNumber(out.grossKg);
+        const tare = finiteNumber(out.tareKg) ?? 0;
+        return sum + (gross !== null ? Math.max(0, gross - tare) : 0);
+      }, 0)
+    : 0;
+  const massRefKg = round2(inputTotalKg + substrateTotalKg + adhesiveTotalKg);
+  const massOutKg = round2(outputTotalNetKg);
+  const massOverKg = round2(massOutKg - massRefKg);
+  if (validInputs.length > 0 && Array.isArray(outputRolls) && outputRolls.length > 0 && massRefKg > 0 && massOverKg > LAMINATION_MASS_SLACK_KG) {
+    const stageLabel = pass === 2 ? 'Lamination (Pass 2)' : 'Lamination (Pass 1)';
+    errors.push(
+      `${stageLabel}: output (${massOutKg.toFixed(2)} kg) exceeds parent + substrate + adhesive (${massRefKg.toFixed(2)} kg) by ${massOverKg.toFixed(2)} kg (limit ${LAMINATION_MASS_SLACK_KG.toFixed(2)} kg slack).`
+    );
   }
 
   return {

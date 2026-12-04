@@ -30,6 +30,10 @@ const lamL2LeftoversSql = fs.readFileSync(
   path.join(root, 'supabase/migrations/20261206120000_lamination_l2_leftovers.sql'),
   'utf8'
 );
+const lamL2MassCeilingSql = fs.readFileSync(
+  path.join(root, 'supabase/migrations/20261206121000_lamination_mass_ceiling.sql'),
+  'utf8'
+);
 
 test('computeLaminationEnteredAndComputedGsm and shared SFG consume builder follow PRD §7.4–7.5', () => {
   const runs = [
@@ -522,10 +526,12 @@ async function setupL2PgliteDb(options = {}) {
   await db.exec(lamL2Sql);
   await db.exec(lamL2FollowupSql);
   await db.exec(lamL2LeftoversSql);
+  await db.exec(lamL2MassCeilingSql);
   // Re-run cleanly to assert idempotency
   await db.exec(lamL2Sql);
   await db.exec(lamL2FollowupSql);
   await db.exec(lamL2LeftoversSql);
+  await db.exec(lamL2MassCeilingSql);
 
   // Seed users & permissions
   await db.exec(`
@@ -805,7 +811,7 @@ test('PGlite post_lamination_run + close_lamination_stage enforce roles, idempot
     orderId: 'ORD-3L',
     pass: 2,
     inputRolls: [{ barcode: 'SFG-3L-L1-OUT', consumedKg: 76, metersRun: 2000 }],
-    substrateRolls: [],
+    substrateRolls: [{ barcode: 'RM-SUB-100-BAL-BAL', consumedKg: 25 }],
     outputRolls: [{ barcode: 'SFG-3L-L2-OUT', grossWeightKg: 105, tareWeightKg: 5, netWeightKg: 100, lengthMeters: 2000, widthMm: 800 }],
     stageMeters: 2000,
     wasteMeters: 0,
@@ -1312,4 +1318,101 @@ test('20261206120000 leftovers: upgrades 8/8./8.0/+08 to 5 keeping 7, grants SEL
     db.query(`SELECT order_id, lamination_passes FROM public.lamination_order_progress WHERE order_id IN ('ORD-0S-ROUTE', 'ORD-1S-ROUTE') ORDER BY order_id`)
   );
   assert.deepEqual(prog0s.rows, [{ order_id: 'ORD-0S-ROUTE', lamination_passes: 1 }]);
+});
+
+test('20261206121000 mass ceiling: ref + 0.05 posts; ref + 0.06 rejects atomically without modifying stock/ledger/runs; Pass 2 checked independently', async () => {
+  const db = await setupL2PgliteDb();
+
+  // Seed separate substrate roll for clean 0.05 / 0.06 / Pass 2 balance assertions
+  await db.exec(`
+    INSERT INTO public.inventory_rolls (barcode_id, roll_type, item_id, item_name, film_type, micron, width_mm, gross_weight_kg, net_weight_kg, available_weight_kg, length_meters, status) VALUES
+      ('RM-MC-1', 'RAW_MATERIAL', 'INVT-FILM-SUB', 'METPET 12µ', 'METPET', 12, 800, 50, 50, 50, 4000, 'In Stock (RM)'),
+      ('RM-MC-2', 'RAW_MATERIAL', 'INVT-FILM-SUB', 'METPET 12µ', 'METPET', 12, 800, 50, 50, 50, 4000, 'In Stock (RM)');
+  `);
+
+  const snapState = async () => {
+    const sfg = await db.query(`SELECT sfg_batch_code, consumed_kg, available_kg, status FROM public.sfg_goods ORDER BY sfg_batch_code`);
+    const inv = await db.query(`SELECT id, stock_qty_kg FROM public.inventory ORDER BY id`);
+    const runs = await db.query(`SELECT id FROM public.lamination_runs ORDER BY id`);
+    const ledger = await db.query(`SELECT id, qty_kg FROM public.inventory_ledger_entries ORDER BY id`);
+    return { sfg: sfg.rows, inv: inv.rows, runs: runs.rows, ledger: ledger.rows };
+  };
+
+  // 1) Over ceiling on Pass 1 (ref = 40 + 40 + 5 + 3.55 = 88.55; output = 88.61 = ref + 0.06 -> REJECT)
+  const beforeOverL1 = await snapState();
+  await assert.rejects(
+    asUser(db, '11111111-1111-1111-1111-111111111111', () => db.query('SELECT public.post_lamination_run($1::jsonb)', [JSON.stringify({
+      clientRequestId: 'req-mc-over-l1',
+      orderId: 'ORD-3L',
+      pass: 1,
+      inputRolls: [{ barcode: 'SFG-PRT-3L', consumedKg: 40, metersRun: 2000 }],
+      substrateRolls: [{ barcode: 'RM-MC-1', consumedKg: 40 }],
+      outputRolls: [{ barcode: 'SFG-MC-OVER-1', grossWeightKg: 88.61, tareWeightKg: 0, netWeightKg: 88.61, lengthMeters: 2000, widthMm: 800 }],
+      stageMeters: 2000,
+      wasteMeters: 0,
+      adhesiveGsmEntered: 1.5,
+      ncoKg: 5,
+      ohKg: 3.55,
+    })])),
+    /Lamination \(Pass 1\): output \(88\.61 kg\) exceeds parent \+ substrate \+ adhesive \(88\.55 kg\) by 0\.06 kg \(limit 0\.05 kg slack\)\./
+  );
+  const afterOverL1 = await snapState();
+  assert.deepEqual(afterOverL1, beforeOverL1);
+
+  // 2) Exactly ref + 0.05 on Pass 1 (ref = 88.55, output = 88.60) -> SUCCEEDS
+  await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);`);
+  const postOkL1 = await db.query('SELECT public.post_lamination_run($1::jsonb) AS res', [JSON.stringify({
+    clientRequestId: 'req-mc-ok-l1',
+    orderId: 'ORD-3L',
+    pass: 1,
+    inputRolls: [{ barcode: 'SFG-PRT-3L', consumedKg: 40, metersRun: 2000 }],
+    substrateRolls: [{ barcode: 'RM-MC-1', consumedKg: 40 }],
+    outputRolls: [{ barcode: 'SFG-MC-L1-OUT', grossWeightKg: 88.60, tareWeightKg: 0, netWeightKg: 88.60, lengthMeters: 2000, widthMm: 800 }],
+    stageMeters: 2000,
+    wasteMeters: 0,
+    adhesiveGsmEntered: 1.5,
+    ncoKg: 5,
+    ohKg: 3.55,
+  })]);
+  await db.exec('COMMIT;');
+  assert.equal(postOkL1.rows[0].res.idempotent, false);
+
+  // 3) Pass 2 checked independently: ref = 50 + 30 + 3 + 2.13 = 85.13; output 85.19 (+0.06) -> REJECTED without DB changes
+  const beforeOverL2 = await snapState();
+  await assert.rejects(
+    asUser(db, '11111111-1111-1111-1111-111111111111', () => db.query('SELECT public.post_lamination_run($1::jsonb)', [JSON.stringify({
+      clientRequestId: 'req-mc-over-l2',
+      orderId: 'ORD-3L',
+      pass: 2,
+      inputRolls: [{ barcode: 'SFG-MC-L1-OUT', consumedKg: 50, metersRun: 1000 }],
+      substrateRolls: [{ barcode: 'RM-MC-2', consumedKg: 30 }],
+      outputRolls: [{ barcode: 'SFG-MC-OVER-2', grossWeightKg: 85.19, tareWeightKg: 0, netWeightKg: 85.19, lengthMeters: 1000, widthMm: 800 }],
+      stageMeters: 1000,
+      wasteMeters: 0,
+      adhesiveGsmEntered: 1.5,
+      ncoKg: 3,
+      ohKg: 2.13,
+    })])),
+    /Lamination \(Pass 2\): output \(85\.19 kg\) exceeds parent \+ substrate \+ adhesive \(85\.13 kg\) by 0\.06 kg \(limit 0\.05 kg slack\)\./
+  );
+  const afterOverL2 = await snapState();
+  assert.deepEqual(afterOverL2, beforeOverL2);
+
+  // 4) Pass 2 at ref + 0.05 (85.18 kg) -> SUCCEEDS
+  await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);`);
+  const postOkL2 = await db.query('SELECT public.post_lamination_run($1::jsonb) AS res', [JSON.stringify({
+    clientRequestId: 'req-mc-ok-l2',
+    orderId: 'ORD-3L',
+    pass: 2,
+    inputRolls: [{ barcode: 'SFG-MC-L1-OUT', consumedKg: 50, metersRun: 1000 }],
+    substrateRolls: [{ barcode: 'RM-MC-2', consumedKg: 30 }],
+    outputRolls: [{ barcode: 'SFG-MC-L2-OUT', grossWeightKg: 85.18, tareWeightKg: 0, netWeightKg: 85.18, lengthMeters: 1000, widthMm: 800 }],
+    stageMeters: 1000,
+    wasteMeters: 0,
+    adhesiveGsmEntered: 1.5,
+    ncoKg: 3,
+    ohKg: 2.13,
+  })]);
+  await db.exec('COMMIT;');
+  assert.equal(postOkL2.rows[0].res.run.pass, 2);
 });

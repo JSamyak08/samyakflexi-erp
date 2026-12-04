@@ -536,3 +536,44 @@ test('0-layer Surface job uses lamination routing count when present, while expl
   });
   assert.equal(oneLayerSurfaceWithRouting.laminationPasses, 0);
 });
+
+test('validateLaminationWorkspaceDraft mirrors server mass-balance ceiling (ref + 0.05 allowed, ref + 0.06 blocked)', () => {
+  const baseDraft = {
+    pass: 1,
+    laminationPasses: 2,
+    inputRolls: [{ barcode: 'SFG-1', availableKg: 100, consumedKg: 90, metersRun: 5400 }],
+    substrateRoll: { barcode: 'RM-2', initialKg: 100, consumedKg: 80 },
+    adhesiveGsmEntered: 1.8,
+    ncoKg: 2,
+    ohKg: 1.42, // ref = 90 + 80 + 2 + 1.42 = 173.42
+    wasteMeters: 0,
+  };
+
+  const atSlack = validateLaminationWorkspaceDraft({
+    ...baseDraft,
+    outputRolls: [{ barcode: 'SFG-OUT-1', grossKg: 178.47, tareKg: 5, lengthMeters: 5400 }], // net 173.47 = ref + 0.05
+  });
+  assert.equal(atSlack.ok, true);
+
+  const overSlack = validateLaminationWorkspaceDraft({
+    ...baseDraft,
+    outputRolls: [{ barcode: 'SFG-OUT-2', grossKg: 178.48, tareKg: 5, lengthMeters: 5400 }], // net 173.48 = ref + 0.06
+  });
+  assert.equal(overSlack.ok, false);
+  assert.equal(
+    overSlack.errors.some((e) => e.includes('Lamination (Pass 1): output (173.48 kg) exceeds parent + substrate + adhesive (173.42 kg) by 0.06 kg (limit 0.05 kg slack).')),
+    true
+  );
+
+  // Pass 2 checked independently
+  const pass2Over = validateLaminationWorkspaceDraft({
+    ...baseDraft,
+    pass: 2,
+    outputRolls: [{ barcode: 'SFG-OUT-L2', grossKg: 178.48, tareKg: 5, lengthMeters: 5400 }],
+  });
+  assert.equal(pass2Over.ok, false);
+  assert.equal(
+    pass2Over.errors.some((e) => e.includes('Lamination (Pass 2): output (173.48 kg) exceeds parent + substrate + adhesive (173.42 kg) by 0.06 kg (limit 0.05 kg slack).')),
+    true
+  );
+});
