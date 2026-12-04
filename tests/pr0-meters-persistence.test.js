@@ -232,7 +232,12 @@ test('applyProcessMeterAndVarianceColumns does not overwrite existing saved mete
       pouchingMeters: ' 2300 ',
       actualAdhesiveGsmL2: '   '
     },
-    { orderId: 'ORD-WS-1' },
+    {
+      orderId: 'ORD-WS-1',
+      laminationMetersL1: 2400,
+      slittingMeters: 2350,
+      actualAdhesiveGsmL2: 1.85
+    },
     {
       id: 'PR-ORD-WS-1',
       lamination_meters_l1: 2400,
@@ -246,12 +251,20 @@ test('applyProcessMeterAndVarianceColumns does not overwrite existing saved mete
   assert.equal(fullPayload.slitting_meters, 2350);
   assert.equal(fullPayload.actual_adhesive_gsm_l2, 1.85);
   assert.equal(fullPayload.pouching_meters, 2300);
-  assert.equal(extra.laminationMetersL1, null);
-  assert.equal(extra.slittingMeters, null);
+  assert.equal(extra.laminationMetersL1, 2400);
+  assert.equal(extra.slittingMeters, 2350);
+  assert.equal(extra.actualAdhesiveGsmL2, 1.85);
   assert.equal(extra.pouchingMeters, 2300);
 
   const mapped = mapMeterAndVarianceFields(fullPayload, extra);
   assert.equal(mapped.laminationMetersL1, 2400);
   assert.equal(mapped.slittingMeters, 2350);
   assert.equal(mapped.actualAdhesiveGsmL2, 1.85);
+  assert.equal(mapped.pouchingMeters, 2300);
+
+  const mappedFromExtraOnly = mapMeterAndVarianceFields({}, extra);
+  assert.equal(mappedFromExtraOnly.laminationMetersL1, 2400);
+  assert.equal(mappedFromExtraOnly.slittingMeters, 2350);
+  assert.equal(mappedFromExtraOnly.actualAdhesiveGsmL2, 1.85);
+  assert.equal(mappedFromExtraOnly.pouchingMeters, 2300);
 });

@@ -78,11 +78,13 @@ export function applyProcessMeterAndVarianceColumns(record = {}, extra = {}, ful
   PROCESS_METER_COLUMNS.forEach(([column, field]) => {
     const raw = record?.[field];
     const val = finiteNumber(raw);
-    nextExtra[field] = val;
     const present = Object.prototype.hasOwnProperty.call(record || {}, field)
       && raw !== undefined && raw !== null
       && !(typeof raw === 'string' && raw.trim() === '');
-    if (present) nextPayload[column] = val;
+    if (present) {
+      nextExtra[field] = val;
+      nextPayload[column] = val;
+    }
   });
 
   const hasVarianceProp = Object.prototype.hasOwnProperty.call(record || {}, 'meters_variance')
