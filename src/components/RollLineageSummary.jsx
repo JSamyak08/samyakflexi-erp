@@ -7,8 +7,8 @@ function cell(value, suffix) {
   return displayQuantity(value, 2, suffix);
 }
 
-export default function RollLineageSummary({ record, inventoryRolls = [] }) {
-  const lineage = buildRollLineage(record || {}, { inventoryRolls });
+export default function RollLineageSummary({ record, inventoryRolls = [], sfgGoods = [] }) {
+  const lineage = buildRollLineage(record || {}, { inventoryRolls, sfgGoods });
   const summary = lineage.summary || {};
   const resolvedRolls = Array.isArray(lineage.resolvedRolls) ? lineage.resolvedRolls : [];
   return (

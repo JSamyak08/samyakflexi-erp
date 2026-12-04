@@ -1997,7 +1997,7 @@ export default function ProductionRecordManagement({
       adhesiveConsumedL2Kg: parseFloat(adhesiveConsumedL2Kg) || 0,
       sfgConsumptions: selectedRecord?.sfgConsumptions || [],
       orderId: selectedOrder?.id
-    });
+    }, { inventoryRolls: selectedRecordCombinedRolls, sfgGoods });
     const preview = buildFormGuardrail();
     setGuardrailPreview(preview);
     const decision = decideGuardrailSave(preview, {
@@ -3386,7 +3386,7 @@ export default function ProductionRecordManagement({
             currentUser={currentUser}
           />
 
-          <RollLineageSummary record={selectedRecord} inventoryRolls={selectedRecordCombinedRolls} />
+          <RollLineageSummary record={selectedRecord} inventoryRolls={selectedRecordCombinedRolls} sfgGoods={sfgGoods} />
 
           {/* Ingredient Materials Breakdown Table */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>

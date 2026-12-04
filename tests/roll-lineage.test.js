@@ -84,6 +84,7 @@ test('the same roll cannot be consumed twice and an output cannot appear from no
     orderId: 'ORD-2',
     sfgConsumptions: [
       {
+        id: 'dup-log-1',
         orderId: 'ORD-2',
         targetProcess: 'Lamination Pass 1',
         sfgBatchCode: 'PARENT',
@@ -91,6 +92,7 @@ test('the same roll cannot be consumed twice and an output cannot appear from no
         outputRoll: { barcode: 'OUT', netWeightKg: 80, outputType: 'SFG' }
       },
       {
+        id: 'dup-log-1',
         orderId: 'ORD-2',
         targetProcess: 'Lamination Pass 2',
         sfgBatchCode: 'PARENT',
@@ -99,7 +101,7 @@ test('the same roll cannot be consumed twice and an output cannot appear from no
       }
     ]
   });
-  assert.ok(lineage.findings.some((finding) => finding.level === 'block' && /more than once/.test(finding.message)));
+  assert.ok(lineage.findings.some((finding) => finding.level === 'block' && /the same consumption is recorded twice/.test(finding.message)));
   assert.ok(lineage.findings.some((finding) => finding.level === 'block' && /exceeds parent/.test(finding.message)));
 });
 
@@ -400,12 +402,13 @@ test('substrate3Rolls, deferred multi-lot findings preservation, explicit 0/blan
   assert.equal(lam2StepS.addedSubstrateKg, 400);
   assert.equal(lam2StepS.lossKg, 5);
 
-  // 2) deferLamToGroup preserves existing findings (e.g. duplicate barcode "consumed more than once")
+  // 2) deferLamToGroup preserves existing findings (e.g. duplicate log id block)
   const dupMultiLotOk = {
     orderId: 'ORD-DUP-DEFER',
     adhesiveConsumedL1Kg: 20,
     sfgConsumptions: [
       {
+        id: 'dup-defer-log',
         orderId: 'ORD-DUP-DEFER',
         targetProcess: 'Lamination (Pass 1)',
         sfgBatchCode: 'SFG-DUP-1',
@@ -415,6 +418,7 @@ test('substrate3Rolls, deferred multi-lot findings preservation, explicit 0/blan
         outputRoll: { barcode: 'SFG-OUT-1', netWeightKg: 65, outputType: 'SFG' }
       },
       {
+        id: 'dup-defer-log',
         orderId: 'ORD-DUP-DEFER',
         targetProcess: 'Lamination (Pass 1)',
         sfgBatchCode: 'SFG-DUP-1',
@@ -426,7 +430,7 @@ test('substrate3Rolls, deferred multi-lot findings preservation, explicit 0/blan
     ]
   };
   const dupProblemsOk = lineageProblems(dupMultiLotOk);
-  assert.ok(dupProblemsOk.blocks.some((b) => b.includes('consumed more than once')));
+  assert.ok(dupProblemsOk.blocks.some((b) => b.includes('the same consumption is recorded twice')));
   assert.ok(!dupProblemsOk.blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
 
   const dupMultiLotOver = {
@@ -437,7 +441,7 @@ test('substrate3Rolls, deferred multi-lot findings preservation, explicit 0/blan
     ]
   };
   const dupProblemsOver = lineageProblems(dupMultiLotOver);
-  assert.ok(dupProblemsOver.blocks.some((b) => b.includes('consumed more than once')));
+  assert.ok(dupProblemsOver.blocks.some((b) => b.includes('the same consumption is recorded twice')));
   assert.ok(dupProblemsOver.blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
 
   // 3) Explicit 0 on a log suppresses record-level fallback; blank '' / whitespace '   ' counts as no field and allows fallback
@@ -536,4 +540,211 @@ test('substrate3Rolls, deferred multi-lot findings preservation, explicit 0/blan
   };
   assert.equal(buildRollLineage(zeroBeatsSbRecord).steps[0].addedAdhesiveKg, 0);
   assert.ok(lineageProblems(zeroBeatsSbRecord).blocks.some((b) => b.includes('exceeds parent + substrate + adhesive')));
+});
+
+test('partial lot consumptions are allowed within lot/roll capacity and blocked on over-consume or duplicate entry', () => {
+  // Real production numbers: partial consumptions summing <= lot net weight must NOT block or warn
+  const productionCases = [
+    { orderId: 'ORD-2026-182', code: 'SFG-LOT-ORD-2026-182', cap: 186.1, parts: [38.1, 148] },
+    { orderId: 'ORD-2026-203', code: 'SFG-LOT-ORD-2026-203', cap: 708, parts: [340.6, 367.4] },
+    { orderId: 'ORD-2026-215', code: 'SFG-LOT-ORD-2026-215', cap: 491.3, parts: [186.6, 304.7] },
+    { orderId: 'ORD-2026-237', code: 'SFG-LOT-ORD-2026-237', cap: 1493.5, parts: [403, 178.6] }
+  ];
+
+  for (const c of productionCases) {
+    const rec = {
+      orderId: c.orderId,
+      sfgConsumptions: c.parts.map((kg, idx) => ({
+        id: `${c.orderId}-log-${idx + 1}`,
+        orderId: c.orderId,
+        targetProcess: 'Slitting',
+        sfgBatchCode: c.code,
+        consumedKg: kg,
+        outputRoll: { barcode: `FG-${c.orderId}-${idx + 1}`, netWeightKg: kg - 1, outputType: 'FG' }
+      }))
+    };
+    const res = lineageProblems(rec, {
+      sfgGoods: [{ sfgBatchCode: c.code, totalNetKg: c.cap }]
+    });
+    assert.deepEqual(res.blocks, [], `${c.orderId} partial consumptions should not block`);
+    assert.deepEqual(res.warnings.filter((w) => w.includes('partial consumptions')), [], `${c.orderId} known capacity should not warn`);
+  }
+
+  // Over-capacity across partial entries must block (100 + 100 = 200 > 186.1)
+  const overCapRec = {
+    orderId: 'ORD-2026-182',
+    sfgConsumptions: [
+      {
+        id: 'log-182-a',
+        orderId: 'ORD-2026-182',
+        targetProcess: 'Slitting',
+        sfgBatchCode: 'SFG-LOT-ORD-2026-182',
+        consumedKg: 100,
+        outputRoll: { barcode: 'FG-182-1', netWeightKg: 98, outputType: 'FG' }
+      },
+      {
+        id: 'log-182-b',
+        orderId: 'ORD-2026-182',
+        targetProcess: 'Slitting',
+        sfgBatchCode: 'SFG-LOT-ORD-2026-182',
+        consumedKg: 100,
+        outputRoll: { barcode: 'FG-182-2', netWeightKg: 98, outputType: 'FG' }
+      }
+    ]
+  };
+  const overRes = lineageProblems(overCapRec, {
+    sfgGoods: [{ sfgBatchCode: 'SFG-LOT-ORD-2026-182', totalNetKg: 186.1 }]
+  });
+  assert.ok(
+    overRes.blocks.some((b) => b.includes('Roll SFG-LOT-ORD-2026-182: 200 kg consumed in 2 entries, more than its 186.1 kg.')),
+    `expected over-capacity block, got: ${JSON.stringify(overRes.blocks)}`
+  );
+
+  // Substrate partial consumptions via inventoryRolls capacity: within 500 kg allowed, 510 kg blocked
+  const subPartialRec = (secondKg) => ({
+    orderId: 'ORD-SUB-PARTIAL',
+    sfgConsumptions: [
+      {
+        id: 'sub-log-1',
+        orderId: 'ORD-SUB-PARTIAL',
+        targetProcess: 'Lamination (Pass 1)',
+        sfgBatchCode: 'SFG-SUB-P1',
+        consumedKg: 200,
+        substrate2: { barcode: 'RM-SUB-500', consumedKg: 220 },
+        outputRoll: { barcode: 'LAM-P1-1', netWeightKg: 410, outputType: 'SFG' }
+      },
+      {
+        id: 'sub-log-2',
+        orderId: 'ORD-SUB-PARTIAL',
+        targetProcess: 'Lamination (Pass 1)',
+        sfgBatchCode: 'SFG-SUB-P2',
+        consumedKg: 250,
+        substrate2: { barcode: 'RM-SUB-500', consumedKg: secondKg },
+        outputRoll: { barcode: 'LAM-P1-2', netWeightKg: 520, outputType: 'SFG' }
+      }
+    ]
+  });
+  const subOk = lineageProblems(subPartialRec(280), {
+    inventoryRolls: [{ barcodeId: 'RM-SUB-500', netWeightKg: 500 }]
+  });
+  assert.deepEqual(subOk.blocks, []);
+  const subOver = lineageProblems(subPartialRec(290), {
+    inventoryRolls: [{ barcodeId: 'RM-SUB-500', netWeightKg: 500 }]
+  });
+  assert.ok(subOver.blocks.some((b) => b.includes('Roll RM-SUB-500: 510 kg consumed in 2 entries, more than its 500 kg.')));
+
+  // Duplicate log id must block even when cumulative <= capacity
+  const dupIdRec = {
+    orderId: 'ORD-2026-182',
+    sfgConsumptions: [
+      {
+        id: 'same-id-1',
+        orderId: 'ORD-2026-182',
+        targetProcess: 'Slitting',
+        sfgBatchCode: 'SFG-LOT-ORD-2026-182',
+        consumedKg: 38.1,
+        outputRoll: { barcode: 'FG-A', netWeightKg: 37, outputType: 'FG' }
+      },
+      {
+        id: 'same-id-1',
+        orderId: 'ORD-2026-182',
+        targetProcess: 'Slitting',
+        sfgBatchCode: 'SFG-LOT-ORD-2026-182',
+        consumedKg: 38.1,
+        outputRoll: { barcode: 'FG-B', netWeightKg: 37, outputType: 'FG' }
+      }
+    ]
+  };
+  const dupIdRes = lineageProblems(dupIdRec, {
+    sfgGoods: [{ sfgBatchCode: 'SFG-LOT-ORD-2026-182', totalNetKg: 186.1 }]
+  });
+  assert.ok(dupIdRes.blocks.some((b) => b.includes('Roll SFG-LOT-ORD-2026-182: the same consumption is recorded twice.')));
+
+  // Duplicate fallback signature (same stage + timestamp + consumedKg with no id) must block
+  const dupFallbackRec = {
+    orderId: 'ORD-DUP-FALLBACK',
+    sfgConsumptions: [
+      {
+        orderId: 'ORD-DUP-FALLBACK',
+        targetProcess: 'Slitting',
+        timestamp: '2026-12-01T10:00:00Z',
+        sfgBatchCode: 'SFG-LOT-FB',
+        consumedKg: 50,
+        outputRoll: { barcode: 'FG-FB-1', netWeightKg: 49, outputType: 'FG' }
+      },
+      {
+        orderId: 'ORD-DUP-FALLBACK',
+        targetProcess: 'Slitting',
+        timestamp: '2026-12-01T10:00:00Z',
+        sfgBatchCode: 'SFG-LOT-FB',
+        consumedKg: 50,
+        outputRoll: { barcode: 'FG-FB-2', netWeightKg: 49, outputType: 'FG' }
+      }
+    ]
+  };
+  assert.ok(
+    lineageProblems(dupFallbackRec).blocks.some((b) => b.includes('Roll SFG-LOT-FB: the same consumption is recorded twice.'))
+  );
+
+  // Unknown capacity + 2 distinct entries -> warn only, no block
+  const unknownCapRes = lineageProblems({
+    orderId: 'ORD-2026-182',
+    sfgConsumptions: [
+      {
+        id: 'log-u1',
+        orderId: 'ORD-2026-182',
+        targetProcess: 'Slitting',
+        sfgBatchCode: 'SFG-LOT-ORD-2026-182',
+        consumedKg: 38.1,
+        outputRoll: { barcode: 'FG-U1', netWeightKg: 37, outputType: 'FG' }
+      },
+      {
+        id: 'log-u2',
+        orderId: 'ORD-2026-182',
+        targetProcess: 'Slitting',
+        sfgBatchCode: 'SFG-LOT-ORD-2026-182',
+        consumedKg: 148,
+        outputRoll: { barcode: 'FG-U2', netWeightKg: 145, outputType: 'FG' }
+      }
+    ]
+  });
+  assert.deepEqual(unknownCapRes.blocks, []);
+  assert.ok(
+    unknownCapRes.warnings.some((w) => w.includes('Roll SFG-LOT-ORD-2026-182 is used in 2 entries; check these are partial consumptions.'))
+  );
+
+  // Reverted log must still be skipped (1 active + 1 reverted = no warning, no duplicate, no over-cap)
+  const revertedRes = lineageProblems({
+    orderId: 'ORD-2026-182',
+    sfgConsumptions: [
+      {
+        id: 'log-active',
+        orderId: 'ORD-2026-182',
+        targetProcess: 'Slitting',
+        sfgBatchCode: 'SFG-LOT-ORD-2026-182',
+        consumedKg: 150,
+        outputRoll: { barcode: 'FG-ACT', netWeightKg: 148, outputType: 'FG' }
+      },
+      {
+        id: 'log-active',
+        reverted: true,
+        orderId: 'ORD-2026-182',
+        targetProcess: 'Slitting',
+        sfgBatchCode: 'SFG-LOT-ORD-2026-182',
+        consumedKg: 150,
+        outputRoll: { barcode: 'FG-REV', netWeightKg: 148, outputType: 'FG' }
+      }
+    ]
+  }, {
+    sfgGoods: [{ sfgBatchCode: 'SFG-LOT-ORD-2026-182', totalNetKg: 186.1 }]
+  });
+  assert.deepEqual(revertedRes.blocks, []);
+  assert.deepEqual(revertedRes.warnings.filter((w) => w.includes('partial consumptions')), []);
+
+  // ProductionRecordManagement and RollLineageSummary forward inventoryRolls + sfgGoods
+  const prodSrc = fs.readFileSync(path.join(root, 'src/components/ProductionRecordManagement.jsx'), 'utf8');
+  const summarySrc = fs.readFileSync(path.join(root, 'src/components/RollLineageSummary.jsx'), 'utf8');
+  assert.match(prodSrc, /lineageProblems\(\{[\s\S]*?\},\s*\{\s*inventoryRolls:\s*selectedRecordCombinedRolls,\s*sfgGoods\s*\}\)/);
+  assert.match(prodSrc, /<RollLineageSummary record=\{selectedRecord\} inventoryRolls=\{selectedRecordCombinedRolls\} sfgGoods=\{sfgGoods\} \/>/);
+  assert.match(summarySrc, /buildRollLineage\(record \|\| \{\},\s*\{\s*inventoryRolls,\s*sfgGoods\s*\}\)/);
 });

@@ -81,6 +81,19 @@ function laminationAdhesiveFromLog(log, stage) {
   return { kg: 0, hasField };
 }
 
+function positiveKg(val) {
+  const number = kgOrNull(val);
+  return number !== null && number > 0 ? round2(number) : null;
+}
+
+function consumptionLogKey(log, stage, consumedKg) {
+  const explicitId = String(log?.id || log?.laminationRunId || '').trim();
+  if (explicitId) return `id:${explicitId}`;
+  const ts = String(log?.timestamp || log?.consumedAt || log?.createdAt || log?.date || '').trim();
+  if (ts) return `${stage}::${ts}::${consumedKg ?? ''}`;
+  return null;
+}
+
 function emptyStep(stage, label) {
   return {
     stage,
@@ -132,10 +145,32 @@ function applyDelta(step, { deferLaminationBlock = false } = {}) {
   // Entry-time process-loss and wastage threshold blocks/warnings were removed in PR-2.
 }
 
-export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
+export function buildRollLineage(record = {}, { inventoryRolls = [], sfgGoods = [] } = {}) {
   const findings = [];
   const rawSteps = [];
   const knownOutputs = new Set();
+
+  const rollByCode = new Map();
+  const rollCapacityByCode = new Map();
+  for (const invRoll of inventoryRolls || []) {
+    const code = String(invRoll?.barcodeId || invRoll?.barcode || invRoll?.id || '').trim().toLowerCase();
+    if (!code) continue;
+    if (!rollByCode.has(code)) rollByCode.set(code, invRoll);
+    const cap = positiveKg(invRoll?.netWeightKg ?? invRoll?.net_weight_kg ?? invRoll?.initialKg ?? invRoll?.initial_kg);
+    if (cap !== null && !rollCapacityByCode.has(code)) rollCapacityByCode.set(code, cap);
+  }
+  const sfgCapacityByCode = new Map();
+  for (const lot of sfgGoods || []) {
+    const code = String(lot?.sfgBatchCode || lot?.sfg_batch_code || lot?.barcodeId || lot?.barcode || '').trim().toLowerCase();
+    if (!code) continue;
+    const cap = positiveKg(lot?.totalNetKg ?? lot?.total_net_kg ?? lot?.netWeightKg ?? lot?.net_weight_kg ?? lot?.initialKg ?? lot?.initial_kg);
+    if (cap !== null && !sfgCapacityByCode.has(code)) sfgCapacityByCode.set(code, cap);
+  }
+  const capacityFor = (codeKey, kind) => (
+    kind === 'parent'
+      ? (sfgCapacityByCode.get(codeKey) ?? rollCapacityByCode.get(codeKey) ?? null)
+      : (rollCapacityByCode.get(codeKey) ?? sfgCapacityByCode.get(codeKey) ?? null)
+  );
 
   const inputs = Array.isArray(record.inputRollsList) ? record.inputRollsList : [];
   let printInput = inputs.reduce((sum, roll) => sum + (kgOrNull(roll?.consumedWeightKg) || 0), 0);
@@ -251,11 +286,33 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
     }
   });
 
-  const seenBarcodes = new Map();
+  const codeUsage = new Map();
+  const trackCodeUsage = (step, rawCode, kind, kg, logKey, seenInLog) => {
+    const cleanCode = String(rawCode || '').trim();
+    if (!cleanCode) return;
+    const key = cleanCode.toLowerCase();
+    let entry = codeUsage.get(key);
+    if (!entry) {
+      entry = { displayCode: cleanCode, kind, totalKg: 0, count: 0, logKeys: new Set(), duplicateLogged: false, lastStep: step };
+      codeUsage.set(key, entry);
+    }
+    if (seenInLog.has(key) || (logKey && entry.logKeys.has(logKey))) {
+      if (!entry.duplicateLogged) {
+        step.findings.push({ level: 'block', message: `Roll ${entry.displayCode}: the same consumption is recorded twice.` });
+        entry.duplicateLogged = true;
+      }
+    }
+    seenInLog.add(key);
+    if (logKey) entry.logKeys.add(logKey);
+    entry.totalKg = round2(entry.totalKg + (kg || 0));
+    entry.count += 1;
+    entry.lastStep = step;
+  };
   activeLogs.forEach(({ log, originalIdx: index }) => {
     const stage = stageKeyFromName(log?.targetProcess);
     const label = log?.targetProcess || stage;
     const step = emptyStep(stage, label);
+    const seenInLog = new Set();
     const parent = kgOrNull(log?.consumedKg);
     const substrates = substrateEntries(log);
     const substrateKg = substrates.reduce((sum, row) => sum + (kgOrNull(row.consumedKg) || 0), 0);
@@ -292,25 +349,19 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
 
     const parentCode = String(log?.sfgBatchCode || '').trim().toLowerCase();
     if (parentCode) {
-      const prior = seenBarcodes.get(parentCode) || 0;
-      seenBarcodes.set(parentCode, prior + (parent || 0));
-      if (prior > 0) {
-        step.findings.push({ level: 'block', message: `Roll ${log.sfgBatchCode} is consumed more than once.` });
-      }
+      trackCodeUsage(step, log.sfgBatchCode, 'parent', parent || 0, consumptionLogKey(log, stage, parent), seenInLog);
       if (!knownOutputs.has(parentCode) && rawSteps.length > 0) {
         step.findings.push({ level: 'warn', message: `${label}: input ${log.sfgBatchCode} does not trace to a prior output.` });
       }
     }
     substrates.forEach((row) => {
-      const code = String(row.barcode || row.barcodeId || '').trim().toLowerCase();
-      if (!code) return;
-      const prior = seenBarcodes.get(code) || 0;
-      seenBarcodes.set(code, prior + (kgOrNull(row.consumedKg) || 0));
-      if (prior > 0) step.findings.push({ level: 'block', message: `Roll ${code} is consumed more than once.` });
-      const initial = kgOrNull(row.initialKg);
+      const rawSubCode = String(row.barcode || row.barcodeId || '').trim();
+      if (!rawSubCode) return;
       const consumed = kgOrNull(row.consumedKg);
+      trackCodeUsage(step, rawSubCode, 'substrate', consumed || 0, consumptionLogKey(log, stage, consumed), seenInLog);
+      const initial = kgOrNull(row.initialKg);
       if (initial !== null && consumed !== null && consumed > initial + CONSUME_MASS_SLACK_KG) {
-        step.findings.push({ level: 'block', message: `Roll ${code} consumes more than its available weight.` });
+        step.findings.push({ level: 'block', message: `Roll ${rawSubCode.toLowerCase()} consumes more than its available weight.` });
       }
     });
     if (parent !== null) {
@@ -343,6 +394,24 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
     });
     rawSteps.push(step);
   });
+
+  for (const [key, usage] of codeUsage.entries()) {
+    const cap = capacityFor(key, usage.kind);
+    if (cap !== null) {
+      if (usage.totalKg > cap + CONSUME_MASS_SLACK_KG) {
+        const countLabel = `${usage.count} ${usage.count === 1 ? 'entry' : 'entries'}`;
+        usage.lastStep.findings.push({
+          level: 'block',
+          message: `Roll ${usage.displayCode}: ${usage.totalKg} kg consumed in ${countLabel}, more than its ${cap} kg.`
+        });
+      }
+    } else if (usage.count > 1 && !usage.duplicateLogged) {
+      usage.lastStep.findings.push({
+        level: 'warn',
+        message: `Roll ${usage.displayCode} is used in ${usage.count} entries; check these are partial consumptions.`
+      });
+    }
+  }
 
   // Group rawSteps into summarized steps per manufacturing stage
   const stageGroups = new Map();
@@ -480,11 +549,6 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
     bucket.lossKg = round2(bucket.lossKg + (step.lossKg || 0));
   });
 
-  const rollByCode = new Map();
-  for (const invRoll of inventoryRolls || []) {
-    const code = String(invRoll?.barcodeId || invRoll?.barcode || invRoll?.id || '').trim().toLowerCase();
-    if (code) rollByCode.set(code, invRoll);
-  }
   const resolvedRolls = [];
   const seenResolved = new Set();
   const visitBarcode = (rawCode, depth = 0) => {
@@ -519,8 +583,8 @@ export function buildRollLineage(record = {}, { inventoryRolls = [] } = {}) {
   };
 }
 
-export function lineageProblems(record) {
-  const lineage = buildRollLineage(record);
+export function lineageProblems(record, options = {}) {
+  const lineage = buildRollLineage(record, options);
   return {
     blocks: lineage.findings.filter((finding) => finding.level === 'block').map((finding) => finding.message),
     warnings: lineage.findings.filter((finding) => finding.level === 'warn').map((finding) => finding.message)
