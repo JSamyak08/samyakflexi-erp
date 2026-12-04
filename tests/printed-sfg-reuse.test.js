@@ -35,13 +35,13 @@ test('same product matches jobMasterId and falls back to an exact job name', () 
   assert.equal(sameProduct({ jobName: 'Nyra Original' }, { jobName: 'Nyra Original Outer' }), false);
 });
 
-test('auto-close leaves a printed lot in stock and still completes when other SFG or FG remains', () => {
+test('auto-close ignores SFG-LOT reusable lots and holds open when non-lot SFG or FG remains', () => {
   const printed = lot();
   const closed = evaluateOrderAutoClose({
     order: { id: 'ORD-OLD', jobName: 'Nyra Original Outer', orderQtyKg: 1000, status: 'In Production' },
     challans: [{ id: 'DC-1', orderId: 'ORD-OLD', status: 'Issued', items: [{ quantity: '1000', unit: 'Kg' }] }],
     sfgGoods: [printed],
-    settings: { enabled: true, tolerancePct: 10 }
+    settings: { enabled: true, dispatchPct: 95 }
   });
   assert.equal(closed.action, 'close');
   assert.equal(closed.order.status, 'Completed');
@@ -50,11 +50,10 @@ test('auto-close leaves a printed lot in stock and still completes when other SF
   const blocked = evaluateOrderAutoClose({
     order: { id: 'ORD-1', jobName: 'Tea Pouch', orderQtyKg: 1000, status: 'In Production' },
     challans: [{ id: 'DC-1', orderId: 'ORD-1', status: 'Issued', items: [{ quantity: '1000', unit: 'Kg' }] }],
-    sfgGoods: [{ orderId: 'ORD-1', availableKg: 12, sfgType: 'Printed Rolls', sfgBatchCode: 'SFG-1' }],
-    settings: { enabled: true, tolerancePct: 10 }
+    sfgGoods: [{ orderId: 'ORD-1', availableKg: 12, status: 'In Stock (WIP)', sfgType: 'Printed Rolls', sfgBatchCode: 'SFG-1' }],
+    settings: { enabled: true, dispatchPct: 95 }
   });
-  assert.equal(blocked.action, 'close');
-  assert.equal(blocked.order.status, 'Completed');
+  assert.equal(blocked.order.status, 'Balance Dispatch Pending');
 });
 
 test('default use takes the whole free printed balance and none leaves the PO quantities', () => {

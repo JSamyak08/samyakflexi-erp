@@ -109,6 +109,7 @@ import { buildYieldReconciliation, YIELD_BAND_SETTING_KEY } from '../utils/yield
 import { canSeeServerCheckFlags, getServerChecksForRecord, isRecordFlagged } from '../utils/serverValidationRules';
 import { canSeeWastageAllowances } from '../utils/wastageAllowances';
 import { userHasAnyRole } from '../assignedRoles';
+import { isAdminRole, ORDER_CLOSE_DISPATCH_PCT, promptAdminCloseOrder } from '../utils/orderAutoClose';
 
 function measureInputValue(value, fallback) {
   const primary = finiteNumber(value);
@@ -648,6 +649,7 @@ export default function ProductionRecordManagement({
   onUpdateJobMaster,
   onUpdateCylinder,
   onAddRoll,
+  onManualCloseOrder,
   extraPrintPercent = DEFAULT_EXTRA_PRINT_PERCENT,
   wastageAllowances = null
 }) {
@@ -2573,26 +2575,47 @@ export default function ProductionRecordManagement({
                           )}
                         </td>
                         <td>
-                          <button 
-                            className="btn-primary"
-                            data-testid="production-record-action"
-                            data-order-status={ord.status || ''}
-                            style={{ 
-                              padding: '6px 14px', 
-                              fontSize: '0.82rem', 
-                              background: existingRecord ? '#64748b' : '#4f46e5',
-                              borderColor: existingRecord ? '#64748b' : '#4f46e5'
-                            }}
-                            onClick={() => {
-                              if (existingRecord) {
-                                handleSelectRecord(existingRecord);
-                              } else {
-                                handleStartProductionForOrder(ord);
-                              }
-                            }}
-                          >
-                            <Play size={13} fill="currentColor" /> {existingRecord ? 'View Locked Record 🔒' : 'Start Production'}
-                          </button>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <button 
+                              className="btn-primary"
+                              data-testid="production-record-action"
+                              data-order-status={ord.status || ''}
+                              style={{ 
+                                padding: '6px 14px', 
+                                fontSize: '0.82rem', 
+                                background: existingRecord ? '#64748b' : '#4f46e5',
+                                borderColor: existingRecord ? '#64748b' : '#4f46e5'
+                              }}
+                              onClick={() => {
+                                if (existingRecord) {
+                                  handleSelectRecord(existingRecord);
+                                } else {
+                                  handleStartProductionForOrder(ord);
+                                }
+                              }}
+                            >
+                              <Play size={13} fill="currentColor" /> {existingRecord ? 'View Locked Record 🔒' : 'Start Production'}
+                            </button>
+                            {isAdminRole(currentUser) && ord.status !== 'Completed' && onManualCloseOrder && (
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                data-testid="production-record-admin-close"
+                                style={{ padding: '6px 12px', fontSize: '0.78rem', color: '#7c2d12', borderColor: '#fdba74', background: '#fff7ed', borderRadius: '6px', fontWeight: '700', whiteSpace: 'nowrap' }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  promptAdminCloseOrder(ord, {
+                                    currentUser,
+                                    dispatchPct: orderCloseSettings?.dispatchPct ?? ORDER_CLOSE_DISPATCH_PCT,
+                                    onManualCloseOrder
+                                  });
+                                }}
+                                title="Admin only. Closes the order at Admin discretion (reason required)."
+                              >
+                                Admin close
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );

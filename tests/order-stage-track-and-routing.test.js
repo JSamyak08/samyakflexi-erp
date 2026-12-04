@@ -337,7 +337,7 @@ test('Part 1 keep dispatch-document matching as-is', () => {
     },
   ];
 
-  const info = getOrderStageInfo(order, [], [], { challans, settings: { enabled: true, tolerancePct: 10 } });
+  const info = getOrderStageInfo(order, [], [], { challans, settings: { enabled: true, dispatchPct: 95 } });
   assert.equal(info.stage, 'Completed');
   assert.equal(info.stageIndex, 5);
   assert.equal(info.totalDispatchedKg, 98);

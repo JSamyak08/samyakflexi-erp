@@ -177,7 +177,8 @@ import {
   buildManualReopen,
   manualCloseGuard,
   ORDER_AUTO_CLOSE_SETTING,
-  ORDER_CLOSE_TOLERANCE_SETTING
+  ORDER_CLOSE_DISPATCH_PCT,
+  ORDER_CLOSE_DISPATCH_SETTING
 } from './utils/orderAutoClose';
 import { alertOrderSaveError } from './utils/alertOnce';
 import { recordsAfterDataLoad } from './utils/loadedRecords';
@@ -598,7 +599,7 @@ export default function App() {
 
   // Supabase is the store of record. Screens stay on the loader until that fetch finishes.
   const [orders, setOrders] = useState([]);
-  const [orderCloseSettings, setOrderCloseSettings] = useState({ enabled: true, tolerancePct: 10 });
+  const [orderCloseSettings, setOrderCloseSettings] = useState({ enabled: true, dispatchPct: ORDER_CLOSE_DISPATCH_PCT });
   const [printingLeadDays, setPrintingLeadDays] = useState(DEFAULT_PRINTING_LEAD_DAYS);
   const [extraPrintPercent, setExtraPrintPercent] = useState(DEFAULT_EXTRA_PRINT_PERCENT);
   const [stockReservationEnabled, setStockReservationEnabled] = useState(DEFAULT_STOCK_RESERVATION_ENABLED);
@@ -1427,7 +1428,7 @@ export default function App() {
       let loadedSfg = [];
       let loadedChallans = [];
       let loadedShipments = [];
-      let loadedCloseSettings = { enabled: true, tolerancePct: 10 };
+      let loadedCloseSettings = { enabled: true, dispatchPct: ORDER_CLOSE_DISPATCH_PCT };
 
       // Failsafe timer: Ensure UI unblocks even when a secondary fetch hangs.
       const failsafeTimer = setTimeout(() => {
@@ -3137,8 +3138,8 @@ export default function App() {
     const settings = normalizeAutoCloseSettings(next);
     setOrderCloseSettings(settings);
     await saveSystemSetting(ORDER_AUTO_CLOSE_SETTING, settings.enabled);
-    await saveSystemSetting(ORDER_CLOSE_TOLERANCE_SETTING, settings.tolerancePct);
-    await logAudit('UPDATE', 'Orders', `Order auto-close is ${settings.enabled ? 'on' : 'off'} at ±${settings.tolerancePct}%.`, 'order-auto-close');
+    await saveSystemSetting(ORDER_CLOSE_DISPATCH_SETTING, settings.dispatchPct);
+    await logAudit('UPDATE', 'Orders', `Order auto-close is ${settings.enabled ? 'on' : 'off'} above ${settings.dispatchPct}% dispatched with no pending stock.`, 'order-auto-close');
   };
 
   const handleSavePrintingLeadDays = async (days) => {
@@ -6787,8 +6788,10 @@ export default function App() {
             onSaveSFGGood={handleSaveSFGGood}
             onApproveProductionRecord={handleApproveProductionRecord}
             onUpdateJobMaster={handleUpdateJobMaster}
+            onUpdateJobMaster={handleUpdateJobMaster}
             onUpdateCylinder={handleUpdateCylinder}
             onAddRoll={handleAddRoll}
+            onManualCloseOrder={handleManualCloseOrder}
             extraPrintPercent={extraPrintPercent}
             wastageAllowances={wastageAllowances}
           />

@@ -3,11 +3,11 @@
  * challan already linked to that list.
  *
  * A job order gets one Sale of Goods challan. While it is still Balance
- * Dispatch Pending (dispatched kg below the lower bound), one more Sale of
- * Goods challan may be issued from a new packing list of the leftover rolls.
- * After that second challan the same rule runs again. A dispatch that is
- * already at or above the lower bound does not get another challan. A
- * packing list that already has a challan is edited, never re-issued.
+ * Dispatch Pending (dispatched kg at or below the close threshold), one more
+ * Sale of Goods challan may be issued from a new packing list of the leftover rolls.
+ * After that second challan the same rule runs again. A dispatch that already
+ * exceeds the close threshold (strictly above > 95% default) does not get
+ * another challan. A packing list that already has a challan is edited, never re-issued.
  * Returnable and job-work challans are not part of this rule.
  *
  * Scale #4 records net weight. Core/package tare is typed. Gross is net plus
@@ -136,14 +136,14 @@ export function dispatchMeetsLowerBound(order, challans = [], shipments = [], se
   });
   if (!dispatched.hasDocument || !(dispatched.kg > 0)) return false;
   const config = normalizeAutoCloseSettings(settings);
-  const low = 1 - (config.tolerancePct / 100);
-  return dispatched.kg / qty + 1e-9 >= low;
+  const threshold = config.dispatchPct / 100;
+  return dispatched.kg / qty > threshold;
 }
 
 /**
  * A new Sale of Goods challan is blocked when the order already has two,
- * or when its one challan already meets the lower bound.
- * One challan while the order is still below that bound (Balance Dispatch
+ * or when its one challan already exceeds the close threshold.
+ * One challan while the order is still at or below that threshold (Balance Dispatch
  * Pending) does not block a second challan from a different packing list.
  * Pass exceptChallanId while editing that challan so it does not count itself.
  */
@@ -177,7 +177,7 @@ export function formatSaleChallanConflicts(conflicts) {
     if (row.reason === 'balance-used') {
       return `${row.orderId} (${row.jobName}) already has two Sale of Goods challans (${row.challanNo}). A third challan is not issued.`;
     }
-    return `${row.orderId} (${row.jobName}) already has Sale of Goods delivery challan ${row.challanNo}. Dispatch is at or above the lower bound, so another challan is not issued.`;
+    return `${row.orderId} (${row.jobName}) already has Sale of Goods delivery challan ${row.challanNo}. Dispatch exceeds the close threshold, so another challan is not issued.`;
   }).join(' ');
 }
 

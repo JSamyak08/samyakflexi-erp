@@ -6,7 +6,14 @@ import {
   buildManualReopen,
   manualCloseGuard,
   planAutoCloseUpdates,
-  isAdminRole
+  isAdminRole,
+  ORDER_CLOSE_DISPATCH_PCT,
+  ORDER_CLOSE_DISPATCH_SETTING,
+  NON_PENDING_STOCK_STATUSES,
+  normalizeAutoCloseSettings,
+  promptAdminCloseOrder,
+  promptAdminReopenOrder,
+  reopenWarningMessage
 } from '../src/utils/orderAutoClose.js';
 
 function order(qty = 1000) {
@@ -17,60 +24,99 @@ function challan(kg, extra = {}) {
   return { id: 'DC-1', orderId: 'ORD-1', status: 'Issued', items: [{ quantity: String(kg), unit: 'Kg' }], ...extra };
 }
 
-test('auto-close boundaries are 90 to 110 percent when a challan exists and nothing remains', () => {
-  const settings = { enabled: true, tolerancePct: 10 };
-  const at899 = evaluateOrderAutoClose({ order: order(), challans: [challan(899)], settings });
-  assert.equal(at899.order.status, 'Balance Dispatch Pending');
-  assert.notEqual(at899.order.closeMode, 'auto');
+test('auto-close requires strictly above 95% dispatched and no pending stock', () => {
+  assert.equal(ORDER_CLOSE_DISPATCH_PCT, 95);
+  assert.equal(ORDER_CLOSE_DISPATCH_SETTING, 'order_close_dispatch_pct');
+  const settings = { enabled: true, dispatchPct: 95 };
 
+  // Old 90% and exact 95.0% stay open
   const at900 = evaluateOrderAutoClose({ order: order(), challans: [challan(900)], settings });
-  assert.equal(at900.action, 'close');
-  assert.equal(at900.order.status, 'Completed');
-  assert.equal(at900.order.closeMode, 'auto');
-  assert.equal(at900.order.closedBy, 'auto-close');
+  assert.equal(at900.order.status, 'Balance Dispatch Pending');
+  assert.notEqual(at900.order.closeMode, 'auto');
 
-  const at1100 = evaluateOrderAutoClose({ order: order(), challans: [challan(1100)], settings });
-  assert.equal(at1100.action, 'close');
-  assert.equal(at1100.order.closeMode, 'auto');
+  const at950 = evaluateOrderAutoClose({ order: order(), challans: [challan(950)], settings });
+  assert.equal(at950.order.status, 'Balance Dispatch Pending');
+  assert.notEqual(at950.order.closeMode, 'auto');
 
-  const at1101 = evaluateOrderAutoClose({ order: order(), challans: [challan(1101)], settings });
-  assert.equal(at1101.action, 'close');
-  assert.equal(at1101.order.status, 'Completed');
-  assert.equal(at1101.order.closeMode, 'auto');
-  assert.equal(at1101.order.overDispatchWarning, null);
+  // Strictly > 95% (95.01%) with no pending stock closes
+  const at9501 = evaluateOrderAutoClose({ order: order(), challans: [challan(950.1)], settings });
+  assert.equal(at9501.action, 'close');
+  assert.equal(at9501.order.status, 'Completed');
+  assert.equal(at9501.order.closeMode, 'auto');
+  assert.equal(at9501.order.closedBy, 'auto-close');
+  assert.equal(at9501.order.closeDispatchedKg, 950.1);
 
-  const kasa = evaluateOrderAutoClose({
+  const overDispatch = evaluateOrderAutoClose({
     order: { id: 'ORD-2026-230', jobName: 'Kasa Creamy Donuts', orderQtyKg: 1000, status: 'In Production', overDispatchWarning: 'stays open' },
     challans: [{ id: 'DC-K', orderId: 'ORD-2026-230', jobName: 'Kasa Creamy Donuts', status: 'Issued', items: [{ quantity: '1137.1', unit: 'Kg' }] }],
     settings
   });
-  assert.equal(kasa.order.status, 'Completed');
-  assert.equal(kasa.order.overDispatchWarning, null);
+  assert.equal(overDispatch.order.status, 'Completed');
+  assert.equal(overDispatch.order.overDispatchWarning, null);
+
+  // Settings clamp 50..100 and ignore legacy order_close_tolerance_pct
+  assert.equal(normalizeAutoCloseSettings({ order_close_tolerance_pct: 10 }).dispatchPct, 95);
+  assert.equal(normalizeAutoCloseSettings({ order_close_dispatch_pct: 40 }).dispatchPct, 50);
+  assert.equal(normalizeAutoCloseSettings({ order_close_dispatch_pct: 120 }).dispatchPct, 100);
 });
 
-test('leftover SFG or FG does not keep a dispatched order open', () => {
-  const settings = { enabled: true, tolerancePct: 10 };
+test('pending SFG or FG blocks close while SFG-LOT- and non-pending statuses are ignored, and new stock does not reopen auto-closed', () => {
+  const settings = { enabled: true, dispatchPct: 95 };
   const sfgLeft = evaluateOrderAutoClose({
     order: order(),
     challans: [challan(1000)],
-    sfgGoods: [{ orderId: 'ORD-1', availableKg: 12, sfgType: 'Printed Rolls', sfgBatchCode: 'SFG-1' }],
+    sfgGoods: [{ orderId: 'ORD-1', availableKg: 12, status: 'In Stock (WIP)', sfgType: 'Printed Rolls', sfgBatchCode: 'SFG-1' }],
     settings
   });
-  assert.equal(sfgLeft.action, 'close');
-  assert.equal(sfgLeft.order.status, 'Completed');
+  assert.equal(sfgLeft.order.status, 'Balance Dispatch Pending');
+  assert.notEqual(sfgLeft.order.closeMode, 'auto');
 
   const fgLeft = evaluateOrderAutoClose({
     order: order(),
     challans: [challan(1000)],
-    sfgGoods: [{ orderId: 'ORD-1', availableKg: 8, sfgType: 'Finished Goods', sfgBatchCode: 'FG-1' }],
+    sfgGoods: [{ orderId: 'ORD-1', availableKg: 8, status: 'Ready for Dispatch', sfgType: 'Finished Goods', sfgBatchCode: 'FG-1' }],
     settings
   });
-  assert.equal(fgLeft.order.status, 'Completed');
+  assert.equal(fgLeft.order.status, 'Balance Dispatch Pending');
 
+  // planAutoCloseUpdates also forwards sfgGoods
+  const planned = planAutoCloseUpdates([order()], {
+    challans: [challan(1000)],
+    sfgGoods: [{ orderId: 'ORD-1', availableKg: 8, status: 'Ready for Dispatch', sfgBatchCode: 'FG-1' }],
+    settings
+  });
+  assert.equal(planned[0].order.status, 'Balance Dispatch Pending');
+
+  // Reusable SFG-LOT-% and dust (<= 0.05) and terminal statuses do NOT block
+  for (const status of NON_PENDING_STOCK_STATUSES) {
+    const allowed = evaluateOrderAutoClose({
+      order: order(),
+      challans: [challan(960)],
+      sfgGoods: [
+        { orderId: 'ORD-1', availableKg: 40, sfgBatchCode: 'SFG-LOT-ORD-1', status: 'In Stock (WIP)' },
+        { orderId: 'ORD-1', availableKg: 0.05, sfgBatchCode: 'FG-DUST', status: 'Ready for Dispatch' },
+        { orderId: 'ORD-1', availableKg: 25, sfgBatchCode: 'FG-DONE', status }
+      ],
+      settings
+    });
+    assert.equal(allowed.action, 'close', `status ${status} should not block auto-close`);
+    assert.equal(allowed.order.status, 'Completed');
+  }
+
+  // Null order_id or mismatched orderId is ignored (strict orderId match)
+  const nullOrderStock = evaluateOrderAutoClose({
+    order: order(),
+    challans: [challan(960)],
+    sfgGoods: [{ orderId: null, availableKg: 25, sfgBatchCode: 'FG-BC-ORD-1-99', status: 'Ready for Dispatch' }],
+    settings
+  });
+  assert.equal(nullOrderStock.order.status, 'Completed');
+
+  // Already auto-closed order does NOT reopen if new pending stock appears later
   const filledAfter = evaluateOrderAutoClose({
-    order: { ...order(), status: 'Completed', closeMode: 'auto', closedBy: 'auto-close' },
-    challans: [challan(1137.1)],
-    sfgGoods: [{ orderId: 'ORD-1', availableKg: 40, sfgType: 'Slit Rolls', sfgBatchCode: 'SFG-AFTER' }],
+    order: { ...order(), status: 'Completed', closeMode: 'auto', closedBy: 'auto-close', closeDispatchedKg: 960 },
+    challans: [challan(960)],
+    sfgGoods: [{ orderId: 'ORD-1', availableKg: 40, status: 'In Stock (WIP)', sfgBatchCode: 'SFG-AFTER' }],
     settings
   });
   assert.equal(filledAfter.order.status, 'Completed');
@@ -214,4 +260,49 @@ test('producing above 110 percent of the order quantity is not capped', () => {
   assert.equal(decision.changed, false);
   assert.equal(decision.order.status, 'In Production');
   assert.equal(decision.order.overDispatchWarning || null, null);
+});
+
+test('admin reopen shows exact superseded-summary warning and close helper enforces Admin + reason', () => {
+  assert.equal(
+    reopenWarningMessage('ORD-2026-237'),
+    'Reopening Job ORD-2026-237 will mark its current job summary as superseded. A revised summary will be emailed to the Admins when the job is closed again. Continue?'
+  );
+
+  let closedPayload = null;
+  let alertMsg = '';
+  assert.equal(
+    promptAdminCloseOrder(order(), {
+      currentUser: { role: 'Production Manager' },
+      onManualCloseOrder: () => { closedPayload = 'should-not-run'; },
+      alertFn: (m) => { alertMsg = m; }
+    }),
+    false
+  );
+  assert.match(alertMsg, /Only Admin/);
+  assert.equal(closedPayload, null);
+
+  assert.equal(
+    promptAdminCloseOrder(order(), {
+      currentUser: { role: 'Store Manager', assigned_roles: ['Admin'] },
+      onManualCloseOrder: (ord, reason) => { closedPayload = { id: ord.id, reason }; },
+      promptFn: () => 'Customer agreed short dispatch',
+      confirmFn: () => true
+    }),
+    true
+  );
+  assert.deepEqual(closedPayload, { id: 'ORD-1', reason: 'Customer agreed short dispatch' });
+
+  let confirmPrompt = '';
+  let reopenedPayload = null;
+  assert.equal(
+    promptAdminReopenOrder({ id: 'ORD-2026-237', status: 'Completed' }, {
+      currentUser: { role: 'Admin' },
+      promptFn: () => 'Need correction',
+      confirmFn: (msg) => { confirmPrompt = msg; return true; },
+      onManualReopenOrder: (ord, reason) => { reopenedPayload = { id: ord.id, reason }; }
+    }),
+    true
+  );
+  assert.equal(confirmPrompt, reopenWarningMessage('ORD-2026-237'));
+  assert.deepEqual(reopenedPayload, { id: 'ORD-2026-237', reason: 'Need correction' });
 });

@@ -200,7 +200,7 @@ export default function DispatchManagement({
   sfgGoods = [],
   productionRecords = [],
   inventoryRolls = [],
-  orderCloseSettings = { enabled: true, tolerancePct: 10 },
+  orderCloseSettings = { enabled: true, dispatchPct: 95 },
   currentUser,
   onSaveDeliveryChallan,
   onDeleteDeliveryChallan,

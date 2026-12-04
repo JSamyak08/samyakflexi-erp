@@ -232,6 +232,7 @@ export async function fetchOrders() {
         closedAt: o.closed_at || jd.closedAt || null,
         closeReason: o.close_reason || jd.closeReason || null,
         closeMode: o.close_mode || jd.closeMode || null,
+        closeDispatchedKg: o.close_dispatched_kg ?? jd.closeDispatchedKg ?? null,
         overDispatchWarning: o.over_dispatch_warning || jd.overDispatchWarning || null,
         reopenedBy: jd.reopenedBy || null,
         reopenedAt: jd.reopenedAt || null,
@@ -306,7 +307,7 @@ function isDuplicateOrderError(error) {
   return code === '23505' || message.includes('duplicate key') || message.includes('orders_pkey');
 }
 
-const ORDER_SCHEMA_FALLBACK = /closed_by|close_mode|close_reason|closed_at|over_dispatch_warning|job_master_id|schema cache/i;
+const ORDER_SCHEMA_FALLBACK = /closed_by|close_mode|close_reason|closed_at|close_dispatched_kg|over_dispatch_warning|job_master_id|schema cache/i;
 
 export async function saveOrderToSupabase(order, options = {}) {
   const mode = options.mode === 'insert' ? 'insert' : 'update';
@@ -375,6 +376,7 @@ export async function saveOrderToSupabase(order, options = {}) {
     closedAt: closeDetail(order, 'closedAt'),
     closeReason: closeDetail(order, 'closeReason'),
     closeMode: explicitCloseMode(order),
+    closeDispatchedKg: closeDetail(order, 'closeDispatchedKg'),
     overDispatchWarning: closeDetail(order, 'overDispatchWarning'),
     reopenedBy: closeDetail(order, 'reopenedBy'),
     reopenedAt: closeDetail(order, 'reopenedAt'),

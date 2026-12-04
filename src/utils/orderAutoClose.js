@@ -1,33 +1,42 @@
 /**
  * Order close rules.
- * Completed means dispatched kg is at or above the lower bound of the
- * auto-close band (default 10% below the order quantity). That includes a
- * dispatch above the upper bound. Balance Dispatch Pending means a challan
- * or finalised packing list exists and the dispatched kg is still below
- * that lower bound.
- * Leftover SFG or FG does not keep the order open and does not move a
- * dispatched order back. Production records filled after dispatch stay
- * off this status.
- * A reusable printed lot (SFG-LOT-) is stock for the next order of the same
- * product. It is not written off.
- * There is no cap on SFG or FG quantity that may be produced.
+ * An order closes automatically only when dispatched kg is strictly above
+ * dispatchPct% (default 95%) of order quantity AND no SFG/FG balance above
+ * 0.05 kg is pending in non-final statuses. Balance Dispatch Pending means a
+ * challan or finalised packing list exists and either dispatched kg is still at
+ * or below dispatchPct% or pending SFG/FG stock remains.
+ * Reusable printed lots (SFG-LOT-*) are stock for a next order and do not hold
+ * an order open.
+ * An auto-closed order is NOT reopened if new pending stock appears later; it
+ * reopens only if dispatched kg drops below what was dispatched at close.
  * A manual Admin close is sticky: auto-close must not reopen it or replace it.
  */
 
-import { isReusablePrintedLot } from './printingSfgLot.js';
 import { isFinishedGoodsStock } from './finishedGoods.js';
 import { rawRoleNames } from '../assignedRoles.js';
 
-export const ORDER_CLOSE_TOLERANCE_PCT = 10;
+export const ORDER_CLOSE_DISPATCH_PCT = 95;
+export const ORDER_CLOSE_DISPATCH_MIN_PCT = 50;
+export const ORDER_CLOSE_DISPATCH_MAX_PCT = 100;
 export const BALANCE_DISPATCH_PENDING = 'Balance Dispatch Pending';
 
 export function isBalanceDispatchStatus(status) {
   return status === BALANCE_DISPATCH_PENDING || status === 'Partially Dispatched';
 }
 export const ORDER_AUTO_CLOSE_SETTING = 'order_auto_close_enabled';
-export const ORDER_CLOSE_TOLERANCE_SETTING = 'order_close_tolerance_pct';
+export const ORDER_CLOSE_DISPATCH_SETTING = 'order_close_dispatch_pct';
 export const STOCK_DUST_KG = 0.05;
 export const ORDER_CLOSED_STOCK_FLAG = 'Order closed';
+export const NON_PENDING_STOCK_STATUSES = [
+  'Dispatched',
+  'Fully Consumed',
+  'Consumed',
+  'Reversed',
+  'Reverted',
+  'Scrapped'
+];
+
+const NON_PENDING_STOCK_STATUS_SET = new Set(NON_PENDING_STOCK_STATUSES);
 
 export function isAdminRole(roleOrUser) {
   return rawRoleNames(roleOrUser).includes('Admin');
@@ -37,17 +46,22 @@ export function cleanJobName(name) {
   return String(name || '').split(' ||| ')[0].trim().toLowerCase();
 }
 
+function clampDispatchPct(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return ORDER_CLOSE_DISPATCH_PCT;
+  return Math.min(ORDER_CLOSE_DISPATCH_MAX_PCT, Math.max(ORDER_CLOSE_DISPATCH_MIN_PCT, num));
+}
+
 export function normalizeAutoCloseSettings(raw) {
   const source = raw || {};
   const enabledRaw = source.enabled !== undefined ? source.enabled : source[ORDER_AUTO_CLOSE_SETTING];
-  const toleranceRaw = source.tolerancePct !== undefined ? source.tolerancePct : source[ORDER_CLOSE_TOLERANCE_SETTING];
+  const pctRaw = source.dispatchPct !== undefined ? source.dispatchPct : source[ORDER_CLOSE_DISPATCH_SETTING];
   const enabled = enabledRaw === undefined || enabledRaw === null || enabledRaw === ''
     ? true
     : !(enabledRaw === false || enabledRaw === 'false' || enabledRaw === 0 || enabledRaw === '0');
-  const toleranceNumber = Number(toleranceRaw);
   return {
     enabled,
-    tolerancePct: Number.isFinite(toleranceNumber) && toleranceNumber > 0 ? toleranceNumber : ORDER_CLOSE_TOLERANCE_PCT
+    dispatchPct: clampDispatchPct(pctRaw)
   };
 }
 
@@ -158,32 +172,36 @@ function availableKg(item) {
   return Math.max(0, net - consumed);
 }
 
-function stockMatches(order, item) {
-  const orderId = String(order?.id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-  const itemOrder = String(item?.orderId || item?.order_id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-  if (orderId && itemOrder && orderId === itemOrder) return true;
-  const orderCode = String(order?.jobCode || '').trim().toLowerCase();
-  const itemCode = String(item?.jobCode || item?.job_code || '').trim().toLowerCase();
-  if (orderCode && itemCode && orderCode === itemCode) return true;
-  const orderName = cleanJobName(order?.jobName);
-  const itemName = cleanJobName(item?.jobName || item?.job_name);
-  return Boolean(orderName && itemName && orderName === itemName);
+function stockMatchesStrict(order, item) {
+  const orderId = String(order?.id || '').trim();
+  const itemOrder = String(item?.orderId ?? item?.order_id ?? '').trim();
+  return Boolean(orderId && itemOrder && orderId === itemOrder);
+}
+
+function isSfgLotBarcode(item) {
+  const code = String(item?.sfgBatchCode ?? item?.sfg_batch_code ?? '').trim();
+  return code.startsWith('SFG-LOT-');
 }
 
 export function remainingStockForOrder(order, sfgGoods = []) {
   let sfgKg = 0;
   let fgKg = 0;
   (sfgGoods || []).forEach((item) => {
-    if (!stockMatches(order, item)) return;
-    if (isReusablePrintedLot(item)) return;
+    if (!stockMatchesStrict(order, item)) return;
+    if (isSfgLotBarcode(item)) return;
+    const status = String(item?.status || '').trim();
+    if (NON_PENDING_STOCK_STATUS_SET.has(status)) return;
     const kg = availableKg(item);
+    if (!(kg > STOCK_DUST_KG)) return;
     if (isFgLot(item)) fgKg += kg;
     else sfgKg += kg;
   });
+  const pendingKg = sfgKg + fgKg;
   return {
     sfgKg,
     fgKg,
-    hasLeftover: sfgKg > STOCK_DUST_KG || fgKg > STOCK_DUST_KG
+    pendingKg,
+    hasLeftover: pendingKg > STOCK_DUST_KG
   };
 }
 
@@ -199,7 +217,8 @@ function sameClose(order, next) {
   return order.status === next.status
     && (order.closeMode || null) === (next.closeMode || null)
     && (order.overDispatchWarning || null) === (next.overDispatchWarning || null)
-    && (order.closedBy || null) === (next.closedBy || null);
+    && (order.closedBy || null) === (next.closedBy || null)
+    && (order.closeDispatchedKg ?? order.close_dispatched_kg ?? null) === (next.closeDispatchedKg ?? null);
 }
 
 export function evaluateOrderAutoClose({
@@ -222,20 +241,18 @@ export function evaluateOrderAutoClose({
     return unchanged(order, 'completed-not-auto');
   }
 
-  // Production stock left in the store does not decide this status.
-  void sfgGoods;
   const orderQty = Number(order.orderQtyKg) || 0;
   const dispatched = dispatchedKgForOrder(order, challans, shipments);
-  const low = 1 - (config.tolerancePct / 100);
+  const remaining = remainingStockForOrder(order, sfgGoods);
+  const threshold = config.dispatchPct / 100;
   const ratio = orderQty > 0 ? dispatched.kg / orderQty : null;
-  // At or above the lower bound, including a dispatch above the upper bound.
-  const atOrAbove = Boolean(
-    dispatched.hasDocument && orderQty > 0 && ratio !== null && ratio + 1e-9 >= low
+  const aboveThreshold = Boolean(
+    dispatched.hasDocument && orderQty > 0 && ratio !== null && ratio > threshold
   );
-  const short = Boolean(dispatched.kg > 0 && orderQty > 0 && ratio !== null && ratio + 1e-9 < low);
-  const closeReason = `Dispatched ${dispatched.kg} kg is at or above the lower bound (${config.tolerancePct}% below order quantity ${orderQty} kg).`;
+  const qualifies = aboveThreshold && !remaining.hasLeftover;
+  const closeReason = `Dispatched ${dispatched.kg} kg is above ${config.dispatchPct}% of order quantity ${orderQty} kg with no pending SFG/FG stock.`;
 
-  if (atOrAbove) {
+  if (qualifies) {
     const next = {
       ...order,
       status: 'Completed',
@@ -244,6 +261,7 @@ export function evaluateOrderAutoClose({
       closedBy: 'auto-close',
       closedAt: order.closeMode === 'auto' && order.closedAt ? order.closedAt : now,
       closeReason,
+      closeDispatchedKg: dispatched.kg,
       overDispatchWarning: null
     };
     if (sameClose(order, next)) return unchanged(order, 'already-auto-closed');
@@ -252,12 +270,19 @@ export function evaluateOrderAutoClose({
       changed: true,
       order: next,
       audit: `Auto-closed order ${order.id}. ${next.closeReason}`,
-      reason: 'at-or-above-lower-bound'
+      reason: 'above-dispatch-threshold'
     };
   }
 
   if (order.status === 'Completed' && order.closeMode === 'auto') {
-    const nextStatus = short ? BALANCE_DISPATCH_PENDING : 'In Production';
+    const recordedAtClose = order.closeDispatchedKg ?? order.close_dispatched_kg ?? order.jobDetails?.closeDispatchedKg;
+    const droppedSinceClose = recordedAtClose !== null && recordedAtClose !== undefined
+      ? dispatched.kg < Number(recordedAtClose)
+      : !aboveThreshold;
+    if (!droppedSinceClose) {
+      return unchanged(order, 'auto-closed-dispatch-not-dropped');
+    }
+    const nextStatus = dispatched.kg > 0 ? BALANCE_DISPATCH_PENDING : 'In Production';
     const next = {
       ...order,
       status: nextStatus,
@@ -266,29 +291,31 @@ export function evaluateOrderAutoClose({
       closedBy: null,
       closedAt: null,
       closeReason: null,
+      closeDispatchedKg: null,
       overDispatchWarning: null
     };
     return {
       action: 'reopen',
       changed: true,
       order: next,
-      audit: `Reopened auto-closed order ${order.id} because dispatched kg is no longer at or above the lower bound.`,
-      reason: 'auto-no-longer-qualifies'
+      audit: `Reopened auto-closed order ${order.id} because dispatched kg dropped below close amount.`,
+      reason: 'auto-dispatched-dropped'
     };
   }
 
-  if (short && order.status !== 'On Hold' && order.status !== BALANCE_DISPATCH_PENDING) {
+  const hasUnqualifiedDispatch = dispatched.kg > 0 && orderQty > 0;
+  if (hasUnqualifiedDispatch && order.status !== 'On Hold' && order.status !== BALANCE_DISPATCH_PENDING) {
     const next = { ...order, status: BALANCE_DISPATCH_PENDING, overDispatchWarning: null };
     return {
       action: 'partial',
       changed: true,
       order: next,
       audit: `Order ${order.id} stays open as Balance Dispatch Pending (${dispatched.kg} kg of ${orderQty} kg).`,
-      reason: 'below-band'
+      reason: 'pending-dispatch-or-stock'
     };
   }
 
-  if (isBalanceDispatchStatus(order.status) && order.status !== 'On Hold' && !short) {
+  if (isBalanceDispatchStatus(order.status) && order.status !== 'On Hold' && !hasUnqualifiedDispatch) {
     const next = { ...order, status: 'In Production', overDispatchWarning: null };
     return {
       action: 'reopen',
@@ -381,6 +408,55 @@ export function manualCloseGuard(previous, next, user) {
     return 'Only Admin can reopen a manually closed order.';
   }
   return '';
+}
+
+export function reopenWarningMessage(orderId) {
+  return `Reopening Job ${orderId} will mark its current job summary as superseded. A revised summary will be emailed to the Admins when the job is closed again. Continue?`;
+}
+
+export function promptAdminCloseOrder(
+  order,
+  {
+    currentUser,
+    dispatchPct = ORDER_CLOSE_DISPATCH_PCT,
+    onManualCloseOrder,
+    promptFn = typeof window !== 'undefined' ? (m) => window.prompt(m) : () => null,
+    confirmFn = typeof window !== 'undefined' ? (m) => window.confirm(m) : () => false,
+    alertFn = typeof window !== 'undefined' ? (m) => window.alert(m) : () => {}
+  } = {}
+) {
+  if (!isAdminRole(currentUser)) {
+    alertFn('Only Admin can manually close an order.');
+    return false;
+  }
+  const reason = promptFn(
+    `Close order ${order?.id} at your discretion.\nThis overrides the >${dispatchPct}% auto-close rule.\nEnter the reason.`
+  );
+  if (!reason || !reason.trim()) return false;
+  if (!confirmFn(`Close ${order?.id} as Completed?\n\n${reason.trim()}`)) return false;
+  if (onManualCloseOrder) onManualCloseOrder(order, reason.trim());
+  return true;
+}
+
+export function promptAdminReopenOrder(
+  order,
+  {
+    currentUser,
+    onManualReopenOrder,
+    promptFn = typeof window !== 'undefined' ? (m) => window.prompt(m) : () => null,
+    confirmFn = typeof window !== 'undefined' ? (m) => window.confirm(m) : () => false,
+    alertFn = typeof window !== 'undefined' ? (m) => window.alert(m) : () => {}
+  } = {}
+) {
+  if (!isAdminRole(currentUser)) {
+    alertFn('Only Admin can reopen an order.');
+    return false;
+  }
+  const reason = promptFn(`Reopen order ${order?.id}?\nEnter the reason.`);
+  if (!reason || !reason.trim()) return false;
+  if (!confirmFn(reopenWarningMessage(order?.id))) return false;
+  if (onManualReopenOrder) onManualReopenOrder(order, reason.trim());
+  return true;
 }
 
 export function orderClosedStockLabel(order) {

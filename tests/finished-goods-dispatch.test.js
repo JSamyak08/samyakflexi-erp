@@ -230,18 +230,26 @@ test('the order csv uses the same stage the screen shows', () => {
   assert.equal(fgRows[0]['Current Stage'], 'Ready for Dispatch (40kg)');
 });
 
-test('a semi-finished lot stays an SFG barcode and does not block a dispatched close', () => {
+test('a semi-finished lot stays an SFG barcode; SFG-LOT does not block close while non-lot leftover does', () => {
   const rows = collectBarcodes({
     sfgGoods: [printedLot({ jobName: 'Palekar Cream Doughnut' })]
   });
   assert.equal(rows[0].sourceModule, BARCODE_SOURCE.sfg);
 
-  const decision = evaluateOrderAutoClose({
+  const sfglotDecision = evaluateOrderAutoClose({
+    order: { id: 'ORD-2026-224', jobName: 'Palekar Cream Doughnut', orderQtyKg: 500, status: 'In Production' },
+    challans: [{ id: 'DC-1', orderId: 'ORD-2026-224', status: 'Issued', items: [{ quantity: '500', unit: 'Kg' }] }],
+    sfgGoods: [printedLot()],
+    settings: { enabled: true, dispatchPct: 95 }
+  });
+  assert.equal(sfglotDecision.action, 'close');
+  assert.equal(sfglotDecision.order.status, 'Completed');
+
+  const leftoverBlocked = evaluateOrderAutoClose({
     order: { id: 'ORD-2026-224', jobName: 'Palekar Cream Doughnut', orderQtyKg: 500, status: 'In Production' },
     challans: [{ id: 'DC-1', orderId: 'ORD-2026-224', status: 'Issued', items: [{ quantity: '500', unit: 'Kg' }] }],
     sfgGoods: [printedLot({ sfgBatchCode: 'SFG-BC-ORD-2026-224-1', isPrintedLot: false })],
-    settings: { enabled: true, tolerancePct: 10 }
+    settings: { enabled: true, dispatchPct: 95 }
   });
-  assert.equal(decision.action, 'close');
-  assert.equal(decision.order.status, 'Completed');
+  assert.equal(leftoverBlocked.order.status, 'Balance Dispatch Pending');
 });

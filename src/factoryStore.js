@@ -18,7 +18,7 @@ import { getFilmSubstrates } from './services/filmSubstratesService.js';
 import { attendanceCalendarDate } from './services/employeeAttendance.js';
 import { isPayrollRecoverableAdvance } from './services/salaryAdvance.js';
 import { isFinishedGoodsStock, DISPATCH_READY_DUST_KG } from './utils/finishedGoods.js';
-import { dispatchedKgForOrder, normalizeAutoCloseSettings } from './utils/orderAutoClose.js';
+import { dispatchedKgForOrder, normalizeAutoCloseSettings, remainingStockForOrder } from './utils/orderAutoClose.js';
 import { calculateStationInksMetrics } from './utils/inkStationCalculations.js';
 import { stockReservationsRequested } from './utils/stockReservation.js';
 import { recordBelongsToOrder, resolveOrderPipelineSteps } from './utils/jobRouting.js';
@@ -1381,11 +1381,9 @@ export const getOrderStageInfo = (order, sfgGoods = [], productionRecords = [], 
   let reportedDispatchedKg = totalDispatchedKg;
   if (documentDispatch?.hasDocument) reportedDispatchedKg = documentDispatch.kg;
 
-  // Dispatch progress uses finished goods only. Printed rolls, laminated
-  // WIP, slitting WIP, and balance rolls stay on the production stage.
   // A delivery challan or finalised packing list moves the stage off the
-  // press step. At or above the lower bound, including over-dispatch,
-  // shows Completed. Below that bound shows Balance Dispatch Pending.
+  // press step. Above dispatchPct% (default 95%) AND zero pending SFG/FG stock
+  // shows Completed. Otherwise shows Balance Dispatch Pending.
   const fgLots = activeLots.filter((lot) => lot.rollType === 'FG');
   const isOrderCompleted = order.status === 'Completed';
   const isFullyDispatched = (orderQtyKg > 0 && totalDispatchedKg >= orderQtyKg) || (
@@ -1395,12 +1393,13 @@ export const getOrderStageInfo = (order, sfgGoods = [], productionRecords = [], 
     && fgLots.every((lot) => lot.status === 'Dispatched' || lot.status === 'Fully Consumed')
   );
   const closeConfig = normalizeAutoCloseSettings(dispatchContext?.settings);
-  const lowBand = 1 - (closeConfig.tolerancePct / 100);
+  const threshold = closeConfig.dispatchPct / 100;
+  const pendingStock = remainingStockForOrder(order, sfgGoods);
   const documentRatio = orderQtyKg > 0 ? reportedDispatchedKg / orderQtyKg : null;
   const documentMovesStage = Boolean(
     documentDispatch?.hasDocument && reportedDispatchedKg > DISPATCH_READY_DUST_KG
   );
-  const documentShort = documentRatio === null || documentRatio + 1e-9 < lowBand;
+  const documentMeetsCloseRule = documentRatio !== null && documentRatio > threshold && !pendingStock.hasLeftover;
 
   const hasPouchWork = (
     matchedSfg.some(s => (s.stage || '').includes('Pouching') || (s.sfgType || '').includes('Pouch')) ||
@@ -1425,7 +1424,7 @@ export const getOrderStageInfo = (order, sfgGoods = [], productionRecords = [], 
   );
 
   if (documentMovesStage) {
-    if (isOrderCompleted || !documentShort) {
+    if (isOrderCompleted || documentMeetsCloseRule) {
       currentStage = 'Completed';
       stageIndex = 5;
     } else {
