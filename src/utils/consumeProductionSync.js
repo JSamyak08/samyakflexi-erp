@@ -1,5 +1,5 @@
 import { derivedBalanceMeters } from './printRunMeters.js';
-import { checkMetersVariance, filmOnlyMeters } from './filmMeters.js';
+import { checkMetersVariance, filmOnlyMeters, DEFAULT_METERS_VARIANCE_TOLERANCE_PCT } from './filmMeters.js';
 import { consumptionOutputPouchCount } from './consumeRollEntries.js';
 
 function finiteNonNegative(value) {
@@ -66,7 +66,7 @@ export function buildConsumeStageUpdates({
   updatedSfgItem = null,
   logEntry = {},
   outNetKg = 0,
-  tolerancePct = 8
+  tolerancePct = DEFAULT_METERS_VARIANCE_TOLERANCE_PCT
 } = {}) {
   const round2 = (v) => parseFloat((Number(v) || 0).toFixed(2));
   const scrap = logEntry?.scrapBreakdown || {};

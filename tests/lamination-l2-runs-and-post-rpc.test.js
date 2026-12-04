@@ -26,6 +26,10 @@ const lamL2FollowupSql = fs.readFileSync(
   path.join(root, 'supabase/migrations/20261206110000_lamination_l2_followups.sql'),
   'utf8'
 );
+const lamL2LeftoversSql = fs.readFileSync(
+  path.join(root, 'supabase/migrations/20261206120000_lamination_l2_leftovers.sql'),
+  'utf8'
+);
 
 test('computeLaminationEnteredAndComputedGsm and shared SFG consume builder follow PRD §7.4–7.5', () => {
   const runs = [
@@ -164,7 +168,8 @@ async function setupL2PgliteDb(options = {}) {
     );
     CREATE TABLE public.system_settings (
       setting_key text PRIMARY KEY,
-      setting_value text
+      setting_value text,
+      updated_at timestamptz DEFAULT now()
     );
     CREATE TABLE public.erp_notifications (
       id text PRIMARY KEY,
@@ -508,12 +513,19 @@ async function setupL2PgliteDb(options = {}) {
     await db.exec(mExactPost);
   }
 
+  await db.exec(`
+    GRANT USAGE ON SCHEMA public, private TO authenticated;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
+  `);
+
   // Execute L-2 migrations
   await db.exec(lamL2Sql);
   await db.exec(lamL2FollowupSql);
+  await db.exec(lamL2LeftoversSql);
   // Re-run cleanly to assert idempotency
   await db.exec(lamL2Sql);
   await db.exec(lamL2FollowupSql);
+  await db.exec(lamL2LeftoversSql);
 
   // Seed users & permissions
   await db.exec(`
@@ -561,8 +573,6 @@ async function setupL2PgliteDb(options = {}) {
       ('SFG-PRT-2L', 'Printed Rolls', 'ORD-2L', 'Duplex Biscuit', 'SKU-2L', 'PET', 12, 800, 60, 60, 0, 60, 6000, 'In Stock (SFG)'),
       ('SFG-PRT-3L', 'Printed Rolls', 'ORD-3L', 'Triplex Chips', 'SKU-3L', 'PET', 12, 800, 80, 80, 0, 80, 7000, 'In Stock (SFG)');
 
-    GRANT USAGE ON SCHEMA public, private TO authenticated;
-    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
     ALTER TABLE public.sfg_goods ENABLE ROW LEVEL SECURITY;
     ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
     ALTER TABLE public.inventory ENABLE ROW LEVEL SECURITY;
@@ -1171,4 +1181,135 @@ test('Lamination Operator reads lamination_order_progress without direct SELECT 
     db.query(`SELECT * FROM public.lamination_order_progress`)
   );
   assert.equal(printOpProgress.rows.length, 0);
+});
+
+test('20261206120000 leftovers: upgrades 8/8./8.0/+08 to 5 keeping 7, grants SELECT-only on view, and treats layer_cnt=0 Surface as unknown', async () => {
+  const db = await setupL2PgliteDb();
+
+  // 1) Migration upgrades '8', '8.', '8.0', '+08' -> '5' while leaving '7' untouched
+  const tolUpdateStart = lamL2LeftoversSql.indexOf('UPDATE public.system_settings');
+  const tolUpdateEnd = lamL2LeftoversSql.indexOf('-- 2. Treat layer_cnt = 0');
+  assert.ok(tolUpdateStart !== -1 && tolUpdateEnd !== -1);
+  const tolUpdateSql = lamL2LeftoversSql.slice(tolUpdateStart, tolUpdateEnd);
+
+  for (const legacyEight of ['8', '8.', '8.0', '+08']) {
+    await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '55555555-5555-5555-5555-555555555555', true);`);
+    await db.query(`UPDATE public.system_settings SET setting_value = $1 WHERE setting_key = 'meters_variance_tolerance_pct'`, [legacyEight]);
+    await db.exec('COMMIT;');
+    await db.exec(tolUpdateSql);
+    const upgraded = await db.query(`SELECT setting_value FROM public.system_settings WHERE setting_key = 'meters_variance_tolerance_pct'`);
+    assert.equal(upgraded.rows[0].setting_value, '5', `Expected '${legacyEight}' to upgrade to '5'`);
+  }
+
+  await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '55555555-5555-5555-5555-555555555555', true);`);
+  await db.query(`UPDATE public.system_settings SET setting_value = '7' WHERE setting_key = 'meters_variance_tolerance_pct'`);
+  await db.exec('COMMIT;');
+  await db.exec(tolUpdateSql);
+  const untouched = await db.query(`SELECT setting_value FROM public.system_settings WHERE setting_key = 'meters_variance_tolerance_pct'`);
+  assert.equal(untouched.rows[0].setting_value, '7');
+
+  // 2) authenticated has ONLY SELECT on public.lamination_order_progress
+  const privRes = await db.query(`
+    SELECT
+      has_table_privilege('authenticated', 'public.lamination_order_progress', 'SELECT') AS can_select,
+      has_table_privilege('authenticated', 'public.lamination_order_progress', 'INSERT') AS can_insert,
+      has_table_privilege('authenticated', 'public.lamination_order_progress', 'UPDATE') AS can_update,
+      has_table_privilege('authenticated', 'public.lamination_order_progress', 'DELETE') AS can_delete,
+      has_table_privilege('anon', 'public.lamination_order_progress', 'SELECT') AS anon_select
+  `);
+  assert.equal(privRes.rows[0].can_select, true);
+  assert.equal(privRes.rows[0].can_insert, false);
+  assert.equal(privRes.rows[0].can_update, false);
+  assert.equal(privRes.rows[0].can_delete, false);
+  assert.equal(privRes.rows[0].anon_select, false);
+
+  // 3) layer_cnt = 0 Surface job WITH routing -> passes = routing count, appears in progress view, post allowed
+  //    layer_cnt = 0 Surface job WITHOUT routing -> unknown (null), post allowed
+  //    layer_cnt = 1 Surface job WITH routing -> passes = 0, post rejected
+  await db.exec(`
+    INSERT INTO public.job_masters (id, job_name, sku_code, printing, layers, process_routing) VALUES
+      ('JM-0S-ROUTE', 'Surface Zero Layer Routed', 'SKU-0S-R', 'Surface', '[]'::jsonb, '[{"operation":"Printing"},{"operation":"Solventless Lamination"}]'::jsonb),
+      ('JM-0S-PLAIN', 'Surface Zero Layer Plain', 'SKU-0S-P', 'Surface', '[]'::jsonb, '[]'::jsonb),
+      ('JM-1S-ROUTE', 'Surface One Layer Routed', 'SKU-1S-R', 'Surface', '[{"id":1,"filmType":"BOPP","micron":25}]'::jsonb, '[{"operation":"Solventless Lamination"}]'::jsonb);
+
+    INSERT INTO public.orders (id, job_name, client_name, order_qty_kg, job_details) VALUES
+      ('ORD-0S-ROUTE', 'Surface Zero Layer Routed', 'Acme', 100, '{"jobMasterId":"JM-0S-ROUTE","jobCode":"SKU-0S-R"}'::jsonb),
+      ('ORD-0S-PLAIN', 'Surface Zero Layer Plain', 'Acme', 100, '{"jobMasterId":"JM-0S-PLAIN","jobCode":"SKU-0S-P"}'::jsonb),
+      ('ORD-1S-ROUTE', 'Surface One Layer Routed', 'Acme', 100, '{"jobMasterId":"JM-1S-ROUTE","jobCode":"SKU-1S-R"}'::jsonb);
+
+    INSERT INTO public.sfg_goods (sfg_batch_code, sfg_type, order_id, job_name, film_type, micron, width_mm, total_gross_kg, total_net_kg, consumed_kg, available_kg, total_meters, status) VALUES
+      ('SFG-0S-R', 'Printed Rolls', 'ORD-0S-ROUTE', 'Surface Zero Layer Routed', 'PET', 12, 800, 60, 60, 0, 60, 4000, 'In Stock (SFG)'),
+      ('SFG-0S-P', 'Printed Rolls', 'ORD-0S-PLAIN', 'Surface Zero Layer Plain', 'PET', 12, 800, 60, 60, 0, 60, 4000, 'In Stock (SFG)'),
+      ('SFG-1S-R', 'Printed Rolls', 'ORD-1S-ROUTE', 'Surface One Layer Routed', 'BOPP', 25, 800, 60, 60, 0, 60, 4000, 'In Stock (SFG)');
+  `);
+
+  const routedSpec = await db.query(`SELECT private.resolve_lamination_job_spec(o.*, NULL, '') AS spec FROM public.orders o WHERE o.id = 'ORD-0S-ROUTE'`);
+  assert.equal(routedSpec.rows[0].spec.layerCount, 0);
+  assert.equal(routedSpec.rows[0].spec.laminationPasses, 1);
+
+  const plainSpec = await db.query(`SELECT private.resolve_lamination_job_spec(o.*, NULL, '') AS spec FROM public.orders o WHERE o.id = 'ORD-0S-PLAIN'`);
+  assert.equal(plainSpec.rows[0].spec.layerCount, 0);
+  assert.equal(plainSpec.rows[0].spec.laminationPasses, null);
+
+  const oneLayerSpec = await db.query(`SELECT private.resolve_lamination_job_spec(o.*, NULL, '') AS spec FROM public.orders o WHERE o.id = 'ORD-1S-ROUTE'`);
+  assert.equal(oneLayerSpec.rows[0].spec.layerCount, 1);
+  assert.equal(oneLayerSpec.rows[0].spec.laminationPasses, 0);
+
+  // Post allowed on 0-layer Surface with routing AND 0-layer Surface without routing; rejected on 1-layer Surface
+  await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);`);
+  const postRouted = await db.query('SELECT public.post_lamination_run($1::jsonb) AS res', [JSON.stringify({
+    clientRequestId: 'req-0s-routed',
+    orderId: 'ORD-0S-ROUTE',
+    pass: 1,
+    inputRolls: [{ barcode: 'SFG-0S-R', consumedKg: 40, metersRun: 2000 }],
+    substrateRolls: [{ barcode: 'RM-SUB-100', consumedKg: 40 }],
+    outputRolls: [{ barcode: 'SFG-0S-R-OUT', grossWeightKg: 84, tareWeightKg: 4, netWeightKg: 80, lengthMeters: 2000, widthMm: 800 }],
+    stageMeters: 2000,
+    wasteMeters: 0,
+    adhesiveGsmEntered: 1.5,
+    ncoKg: 2,
+    ohKg: 1.42,
+  })]);
+  await db.exec('COMMIT;');
+  assert.ok(postRouted.rows[0].res.run.id);
+
+  await db.exec(`BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);`);
+  const postPlain = await db.query('SELECT public.post_lamination_run($1::jsonb) AS res', [JSON.stringify({
+    clientRequestId: 'req-0s-plain',
+    orderId: 'ORD-0S-PLAIN',
+    pass: 1,
+    inputRolls: [{ barcode: 'SFG-0S-P', consumedKg: 40, metersRun: 2000 }],
+    substrateRolls: [],
+    outputRolls: [{ barcode: 'SFG-0S-P-OUT', grossWeightKg: 42, tareWeightKg: 2, netWeightKg: 40, lengthMeters: 2000, widthMm: 800 }],
+    stageMeters: 2000,
+    wasteMeters: 0,
+    adhesiveGsmEntered: 1.5,
+    ncoKg: 2,
+    ohKg: 1.42,
+  })]);
+  await db.exec('COMMIT;');
+  assert.ok(postPlain.rows[0].res.run.id);
+
+  await assert.rejects(
+    asUser(db, '11111111-1111-1111-1111-111111111111', () => db.query('SELECT public.post_lamination_run($1::jsonb)', [JSON.stringify({
+      clientRequestId: 'req-1s-reject',
+      orderId: 'ORD-1S-ROUTE',
+      pass: 1,
+      inputRolls: [{ barcode: 'SFG-1S-R', consumedKg: 40, metersRun: 2000 }],
+      substrateRolls: [],
+      outputRolls: [{ barcode: 'SFG-1S-R-OUT', grossWeightKg: 42, tareWeightKg: 2, netWeightKg: 40, lengthMeters: 2000, widthMm: 800 }],
+      stageMeters: 2000,
+      wasteMeters: 0,
+      adhesiveGsmEntered: 1.5,
+      ncoKg: 2,
+      ohKg: 1.42,
+    })])),
+    /Single-layer Reverse and Surface jobs do not enter lamination/i
+  );
+
+  // Progress view includes ORD-0S-ROUTE with lamination_passes = 1
+  const prog0s = await asUser(db, '11111111-1111-1111-1111-111111111111', () =>
+    db.query(`SELECT order_id, lamination_passes FROM public.lamination_order_progress WHERE order_id IN ('ORD-0S-ROUTE', 'ORD-1S-ROUTE') ORDER BY order_id`)
+  );
+  assert.deepEqual(prog0s.rows, [{ order_id: 'ORD-0S-ROUTE', lamination_passes: 1 }]);
 });

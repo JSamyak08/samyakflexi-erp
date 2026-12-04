@@ -14,11 +14,13 @@ import { resolveJobMaster } from './jobMasterGuardrails.js';
 import { cleanOrderIdToken, recordBelongsToOrder } from './jobRouting.js';
 import { derivedBalanceMeters, metersBeforeRun } from './printRunMeters.js';
 import { normalizePrintingMode, resolveJobMasterPrinting } from './wastageAllowances.js';
+import { DEFAULT_METERS_VARIANCE_TOLERANCE_PCT } from './filmMeters.js';
 
 export const LAMINATION_CLOSE_THRESHOLD_PCT = 90;
 export const LAMINATION_SHORT_CLOSE_ROLES = ['Admin', 'Plant Manager', 'Production Manager'];
 export const NCO_OH_RATIO = { nco: 100, oh: 71 };
-export const DEFAULT_METERS_WARNING_TOLERANCE_PCT = 5;
+export const DEFAULT_METERS_WARNING_TOLERANCE_PCT = DEFAULT_METERS_VARIANCE_TOLERANCE_PCT;
+export { DEFAULT_METERS_VARIANCE_TOLERANCE_PCT };
 
 function round2(value) {
   const n = Number(value);
@@ -352,7 +354,7 @@ export function resolveOrderLaminationSpec(order, jobMasters = []) {
   )];
 
   let laminationPasses = 0;
-  if (layers.length === 1 || (printingMode === 'surface' && layers.length <= 1)) {
+  if (layers.length === 1) {
     // Single-layer jobs (Reverse or Surface) never enter lamination, even if routing listed lam steps.
     laminationPasses = 0;
   } else if (explicitRouting) {

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
+  DEFAULT_METERS_VARIANCE_TOLERANCE_PCT,
   filmOnlyMeters,
   exactFilmOnlyMeters,
   filmOnlyKg,
@@ -56,7 +57,20 @@ test('metersFromParentLength scales parent length by plain film consumption rati
   assert.equal(metersFromParentLength({ lengthMeters: null, consumedKg: 25, availableKg: 100 }), null);
 });
 
-test('checkMetersVariance identifies drift outside tolerance (default 8%) without blocking', () => {
+test('checkMetersVariance identifies drift outside tolerance (default 5%) without blocking', () => {
+  assert.equal(DEFAULT_METERS_VARIANCE_TOLERANCE_PCT, 5);
+
+  // Default tolerancePct (omitted -> 5%): 1060 vs 1000 is 6% -> outside; 1040 vs 1000 is 4% -> inside
+  const defaultOut = checkMetersVariance({ enteredMeters: 1060, expectedMeters: 1000 });
+  assert.equal(defaultOut.isOutsideTolerance, true);
+  assert.equal(defaultOut.tolerancePct, 5);
+  assert.equal(defaultOut.variancePct, 6);
+
+  const defaultIn = checkMetersVariance({ enteredMeters: 1040, expectedMeters: 1000 });
+  assert.equal(defaultIn.isOutsideTolerance, false);
+  assert.equal(defaultIn.tolerancePct, 5);
+  assert.equal(defaultIn.variancePct, 4);
+
   // 400m entered vs 520m expected is ~23.1% drift => flagged
   const flag = checkMetersVariance({ enteredMeters: 400, expectedMeters: 520, tolerancePct: 8 });
   assert.equal(flag.isOutsideTolerance, true);

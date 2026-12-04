@@ -13,6 +13,7 @@
 import { userHasAnyRole } from '../assignedRoles.js';
 import { resolveJobMasterPrinting, resolveStageAllowance } from './wastageAllowances.js';
 import { FILM_DENSITY_BY_TYPE } from './jobMasterGuardrails.js';
+import { DEFAULT_METERS_VARIANCE_TOLERANCE_PCT } from './filmMeters.js';
 
 export const SERVER_FLAG_VIEWER_ROLES = ['Admin', 'Plant Manager', 'Production Manager'];
 
@@ -117,10 +118,10 @@ export function evaluateServerValidationRules({
   record = {},
   jobMaster = null,
   wastageAllowances = null,
-  metersTolerancePct = 8
+  metersTolerancePct = DEFAULT_METERS_VARIANCE_TOLERANCE_PCT
 } = {}) {
   const rec = record || {};
-  const tolPct = pos(metersTolerancePct) || 8;
+  const tolPct = pos(metersTolerancePct) || DEFAULT_METERS_VARIANCE_TOLERANCE_PCT;
   const results = [];
   const rulesByCode = Object.fromEntries(SERVER_CHECK_RULES.map((r) => [r.code, r]));
 

@@ -1,5 +1,7 @@
 import { getFilmSubstrateDensity } from '../factoryStore.js';
 
+export const DEFAULT_METERS_VARIANCE_TOLERANCE_PCT = 5;
+
 function finitePositiveNumber(val) {
   if (val === null || val === undefined || val === '') return null;
   const n = Number(val);
@@ -86,13 +88,13 @@ export function metersFromParentLength({ lengthMeters, consumedKg, availableKg }
 /**
  * Cross-checks operator entered meters against expected meters.
  *
- * Tolerance is configurable (default 8%).
+ * Tolerance is configurable (default 5%).
  * Out-of-tolerance is non-blocking: flags for Admin & Plant Manager.
  */
-export function checkMetersVariance({ enteredMeters, expectedMeters, tolerancePct = 8 } = {}) {
+export function checkMetersVariance({ enteredMeters, expectedMeters, tolerancePct = DEFAULT_METERS_VARIANCE_TOLERANCE_PCT } = {}) {
   const entered = finitePositiveNumber(enteredMeters);
   const expected = finitePositiveNumber(expectedMeters);
-  const tol = finitePositiveNumber(tolerancePct) ?? 8;
+  const tol = finitePositiveNumber(tolerancePct) ?? DEFAULT_METERS_VARIANCE_TOLERANCE_PCT;
 
   if (!entered || !expected) {
     return null;

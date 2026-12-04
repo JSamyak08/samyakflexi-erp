@@ -14,6 +14,7 @@ import { paginateQuery } from '../utils/supabasePagination.js';
 import { userHasAnyRole } from '../assignedRoles.js';
 import { outputEntryNet } from '../utils/consumeRollEntries.js';
 import { NCO_OH_RATIO } from '../utils/laminationQueue.js';
+import { DEFAULT_METERS_VARIANCE_TOLERANCE_PCT } from '../utils/filmMeters.js';
 
 export const STORE_ADHESIVE_NOTICE_TYPES = [
   'lamination_adhesive_negative_stock',
@@ -42,7 +43,7 @@ export const DEFAULT_LAMINATION_ADHESIVE_SETTINGS = {
 
 export const LAMINATION_ADHESIVE_SETTING_KEY = 'lamination_adhesive_settings';
 export const METERS_VARIANCE_TOLERANCE_SETTING_KEY = 'meters_variance_tolerance_pct';
-export const DEFAULT_METERS_VARIANCE_TOLERANCE_PCT = 5;
+export { DEFAULT_METERS_VARIANCE_TOLERANCE_PCT };
 
 export function normalizeMetersVarianceTolerance(raw) {
   const n = finitePositive(raw);

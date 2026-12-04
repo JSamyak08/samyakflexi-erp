@@ -505,3 +505,34 @@ test('1-layer Reverse job with explicit Solventless Lamination routing still res
   });
   assert.deepEqual(queue, []);
 });
+
+test('0-layer Surface job uses lamination routing count when present, while explicit 1-layer Surface stays 0', () => {
+  const zeroLayerSurfaceWithRouting = resolveOrderLaminationSpec({
+    id: 'ORD-0S-ROUTE',
+    jobName: 'Surface Unlayered With Routing',
+    printing: 'Surface',
+    layers: [],
+    processRouting: [
+      { id: 's1', operation: 'Rotogravure Printing' },
+      { id: 's2', operation: 'Solventless Lamination' },
+    ],
+  });
+  assert.equal(zeroLayerSurfaceWithRouting.laminationPasses, 1);
+
+  const zeroLayerSurfaceNoRouting = resolveOrderLaminationSpec({
+    id: 'ORD-0S-NOROUTE',
+    jobName: 'Surface Unlayered No Routing',
+    printing: 'Surface',
+    layers: [],
+  });
+  assert.equal(zeroLayerSurfaceNoRouting.laminationPasses, 0);
+
+  const oneLayerSurfaceWithRouting = resolveOrderLaminationSpec({
+    id: 'ORD-1S-ROUTE',
+    jobName: 'Surface 1L With Routing',
+    printing: 'Surface',
+    layers: [{ id: 1, filmType: 'BOPP', micron: 25 }],
+    processRouting: [{ id: 's1', operation: 'Solventless Lamination' }],
+  });
+  assert.equal(oneLayerSurfaceWithRouting.laminationPasses, 0);
+});

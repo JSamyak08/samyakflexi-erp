@@ -15,7 +15,7 @@
 
 import { planPrintingSfgLot, printingSfgLotCode } from './printingSfgLot.js';
 import { roundFilmKg } from './printingFilmIssue.js';
-import { filmOnlyMeters, checkMetersVariance } from './filmMeters.js';
+import { filmOnlyMeters, checkMetersVariance, DEFAULT_METERS_VARIANCE_TOLERANCE_PCT } from './filmMeters.js';
 
 export const LEDGER_SOURCE = 'sfg-fg-batch';
 
@@ -804,7 +804,7 @@ function buildRecord(entry, batch, outputs, printedLot) {
       varianceCheck = checkMetersVariance({
         enteredMeters: entry.actualMeters,
         expectedMeters: expected,
-        tolerancePct: entry.metersVarianceTolerancePct || 5
+        tolerancePct: entry.metersVarianceTolerancePct || DEFAULT_METERS_VARIANCE_TOLERANCE_PCT
       });
     }
   } else if (batch.process === 'lamination-1' || batch.process === 'lamination-2') {
@@ -822,7 +822,7 @@ function buildRecord(entry, batch, outputs, printedLot) {
       varianceCheck = checkMetersVariance({
         enteredMeters: entry.stageMeters,
         expectedMeters: expected,
-        tolerancePct: entry.metersVarianceTolerancePct || 5
+        tolerancePct: entry.metersVarianceTolerancePct || DEFAULT_METERS_VARIANCE_TOLERANCE_PCT
       });
     }
   }

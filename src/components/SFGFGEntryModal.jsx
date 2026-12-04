@@ -38,6 +38,7 @@ import {
 import { factoryCalendarDate } from '../services/employeeAttendance';
 import { fetchOrders, fetchSystemSetting } from '../services/supabaseDataService';
 import { buildSfgFgBatchPlan, OPENING_BALANCE_TOGGLE_LABEL, processKindForType, processRecordBlockVisible, rollMetreWarnings, shareMetersByWeight } from '../utils/sfgFgBatchEntry';
+import { DEFAULT_METERS_VARIANCE_TOLERANCE_PCT } from '../utils/filmMeters';
 import { useModalDismiss } from './useModalDismiss';
 
 export const SFG_TYPES = [
@@ -187,7 +188,7 @@ export default function SFGFGEntryModal({
   const [laminationWasteMeters, setLaminationWasteMeters] = useState('');
   const [isOpeningBalance, setIsOpeningBalance] = useState(false);
   const [confirmMetreDrift, setConfirmMetreDrift] = useState(false);
-  const [metersVarianceTolerancePct, setMetersVarianceTolerancePct] = useState(5);
+  const [metersVarianceTolerancePct, setMetersVarianceTolerancePct] = useState(DEFAULT_METERS_VARIANCE_TOLERANCE_PCT);
 
   useEffect(() => {
     let active = true;
