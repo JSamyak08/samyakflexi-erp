@@ -1328,7 +1328,10 @@ export const getOrderStageInfo = (order, sfgGoods = [], productionRecords = [], 
     };
   }
 
-  const isMatch = (item) => recordBelongsToOrder(item, order);
+  const isMatch = (item) => recordBelongsToOrder(item, order, {
+    orders: dispatchContext?.orders,
+    ambiguousNames: dispatchContext?.ambiguousNames
+  });
 
   const matchedSfg = (sfgGoods || []).filter(isMatch);
   const matchedRecs = (productionRecords || []).filter(isMatch);
@@ -1376,7 +1379,10 @@ export const getOrderStageInfo = (order, sfgGoods = [], productionRecords = [], 
 
   const orderQtyKg = Number(order.orderQtyKg || 0);
   const documentDispatch = dispatchContext
-    ? dispatchedKgForOrder(order, dispatchContext.challans || [], dispatchContext.shipments || [])
+    ? dispatchedKgForOrder(order, dispatchContext.challans || [], dispatchContext.shipments || [], {
+        orders: dispatchContext.orders,
+        ambiguousNames: dispatchContext.ambiguousNames
+      })
     : null;
   let reportedDispatchedKg = totalDispatchedKg;
   if (documentDispatch?.hasDocument) reportedDispatchedKg = documentDispatch.kg;

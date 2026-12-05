@@ -504,7 +504,8 @@ function reportOrders(options) {
       challans: options.deliveryChallans || options.challans || [],
       shipments: options.dispatchShipments || options.shipments || [],
       settings: options.orderCloseSettings,
-      jobMasters: options.jobMasters || []
+      jobMasters: options.jobMasters || [],
+      orders: options.orders || options.includeOrders || []
     });
     if (options.kind === 'overdue') return isOverdueOrder(order, stageInfo, options.today);
     return isPendingOrder(order, stageInfo);
@@ -535,7 +536,8 @@ export function buildOrderReportRows(options = {}) {
       challans: options.deliveryChallans || options.challans || [],
       shipments: options.dispatchShipments || options.shipments || [],
       settings: options.orderCloseSettings,
-      jobMasters: options.jobMasters || []
+      jobMasters: options.jobMasters || [],
+      orders
     });
     const progress = stageProgress(order, stageInfo, options.productionRecords || []);
     const due = committedDueDate(order);

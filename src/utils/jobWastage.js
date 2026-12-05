@@ -1,4 +1,5 @@
 import { dispatchedKgForOrder } from './orderAutoClose.js';
+import { buildAmbiguousJobNames } from './jobRouting.js';
 import { parseOptionalKg } from './productionRecordQuality.js';
 import { printingScrapId, PRINTING_SCRAP_SOURCE } from './printingScrap.js';
 import { finiteRate, scrapValueRs, withoutScrapBarcode } from './scrapIdentity.js';
@@ -152,9 +153,9 @@ export function orderQuantityKg(order) {
  * list match, the larger total is kept so the same goods are not added twice.
  * Returns 0 when the order has not been dispatched.
  */
-export function dispatchQuantityKg(order, challans = [], shipments = []) {
+export function dispatchQuantityKg(order, challans = [], shipments = [], options = {}) {
   if (!order) return 0;
-  const dispatched = dispatchedKgForOrder(order, challans, shipments);
+  const dispatched = dispatchedKgForOrder(order, challans, shipments, options);
   const kg = Number(dispatched?.kg);
   if (!(kg > 0)) return 0;
   return roundKg(kg);
@@ -225,6 +226,8 @@ export function planJobWastage({
   order = null,
   challans = [],
   shipments = [],
+  orders = [],
+  ambiguousNames = null,
   scrappedBy,
   date,
   timestamp
@@ -283,7 +286,7 @@ export function planJobWastage({
 
   const totalWastageKg = roundKg(lines.reduce((sum, line) => sum + line.qty, 0));
   const orderQtyKg = orderQuantityKg(order);
-  const dispatchQtyKg = dispatchQuantityKg(order, challans, shipments);
+  const dispatchQtyKg = dispatchQuantityKg(order, challans, shipments, { orders, ambiguousNames });
   const pct = wastagePctOfDispatch(totalWastageKg, dispatchQtyKg);
   const flagged = isHighScrapPct(pct);
   const registryId = orderId ? highScrapRegistryId(orderId) : '';
@@ -363,6 +366,7 @@ export function planBackfill({
     groups.set(orderId, list);
   });
 
+  const ambiguousNames = buildAmbiguousJobNames(orders);
   const scrapUpserts = [];
   const scrapDeleteIds = [];
   const flaggedJobs = [];
@@ -373,6 +377,8 @@ export function planBackfill({
       order: ordersById.get(orderId) || null,
       challans,
       shipments,
+      orders,
+      ambiguousNames,
       date: records[0]?.dateFilled || '',
       timestamp: records[0]?.recordedAt || ''
     });

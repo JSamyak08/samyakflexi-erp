@@ -17,6 +17,7 @@
 import { isReusablePrintedLot } from './printingSfgLot.js';
 import { isFinishedGoodsStock } from './finishedGoods.js';
 import { rawRoleNames } from '../assignedRoles.js';
+import { buildAmbiguousJobNames, cleanOrderIdToken } from './jobRouting.js';
 
 export const ORDER_CLOSE_TOLERANCE_PCT = 10;
 export const BALANCE_DISPATCH_PENDING = 'Balance Dispatch Pending';
@@ -82,25 +83,49 @@ function itemKg(item) {
   return 0;
 }
 
-function lineMatchesOrder(order, item) {
-  const orderId = String(order?.id || '').trim().toLowerCase();
-  const itemOrder = String(item?.orderId || '').trim().toLowerCase();
-  if (orderId && itemOrder && itemOrder !== 'n/a' && orderId === itemOrder) return true;
+function resolveAmbiguousNames(options = {}) {
+  if (options?.ambiguousNames instanceof Set) return options.ambiguousNames;
+  return buildAmbiguousJobNames(options?.orders || options?.allOrders || []);
+}
+
+function isUniqueOrderJobName(order, options = {}) {
   const orderName = cleanJobName(order?.jobName);
-  const itemName = cleanJobName(item?.jobName || '');
-  return Boolean(orderName && itemName && orderName === itemName);
+  if (!orderName) return false;
+  return !resolveAmbiguousNames(options).has(orderName);
+}
+
+function lineMatchesOrder(order, item, options = {}) {
+  const orderId = cleanOrderIdToken(order?.id);
+  const itemOrder = cleanOrderIdToken(item?.orderId ?? item?.order_id);
+  if (itemOrder) {
+    return Boolean(orderId && itemOrder === orderId);
+  }
+  const itemName = cleanJobName(item?.jobName || item?.job_name || '');
+  const docOrderId = cleanOrderIdToken(options.docOrderId);
+  const docJobName = cleanJobName(options.docJobName || '');
+  if (docOrderId && (!itemName || itemName === docJobName)) {
+    return Boolean(orderId && docOrderId === orderId);
+  }
+  const orderName = cleanJobName(order?.jobName);
+  return Boolean(orderName && itemName && orderName === itemName && isUniqueOrderJobName(order, options));
 }
 
 function linesIdentifyOrders(items) {
-  return (items || []).some((item) => String(item?.orderId || '').trim() || String(item?.jobName || '').trim());
+  return (items || []).some((item) => (
+    Boolean(cleanOrderIdToken(item?.orderId ?? item?.order_id))
+    || Boolean(cleanJobName(item?.jobName || item?.job_name || ''))
+  ));
 }
 
-export function documentDispatchKg(doc, order = null) {
+export function documentDispatchKg(doc, order = null, options = {}) {
   if (!countsAsDispatchDocument(doc)) return 0;
   const items = doc.items || doc.payload?.items || [];
+  const docOrderId = cleanOrderIdToken(doc?.orderId || doc?.payload?.orderId);
+  const docJobName = doc?.jobName || doc?.payload?.jobName || '';
+  if (order && !matchesOrder(order, doc, options)) return 0;
   if (Array.isArray(items) && items.length > 0) {
     if (order && linesIdentifyOrders(items)) {
-      const lines = items.filter((item) => lineMatchesOrder(order, item));
+      const lines = items.filter((item) => lineMatchesOrder(order, item, { ...options, docOrderId, docJobName }));
       if (lines.length === 0) return 0;
       return lines.reduce((sum, item) => sum + itemKg(item), 0);
     }
@@ -111,19 +136,38 @@ export function documentDispatchKg(doc, order = null) {
   return Number.isFinite(total) ? total : 0;
 }
 
-function matchesOrder(order, doc) {
-  const orderId = String(order?.id || '').trim().toLowerCase();
-  const docOrder = String(doc?.orderId || doc?.payload?.orderId || '').trim().toLowerCase();
-  if (orderId && docOrder && docOrder !== 'n/a' && orderId === docOrder) return true;
-  const orderName = cleanJobName(order?.jobName);
-  const docName = cleanJobName(doc?.jobName || doc?.payload?.jobName || '');
-  if (orderName && docName && orderName === docName) return true;
+function matchesOrder(order, doc, options = {}) {
+  const orderId = cleanOrderIdToken(order?.id);
+  const docOrder = cleanOrderIdToken(doc?.orderId || doc?.payload?.orderId);
+  const docJobName = doc?.jobName || doc?.payload?.jobName || '';
   const items = doc?.items || doc?.payload?.items || [];
-  return Array.isArray(items) && items.some((item) => lineMatchesOrder(order, item));
+  const lineOpts = { ...options, docOrderId: docOrder, docJobName };
+
+  const hasLineOrderIds = Array.isArray(items)
+    && items.some((item) => Boolean(cleanOrderIdToken(item?.orderId ?? item?.order_id)));
+  if (hasLineOrderIds) {
+    return items.some((item) => lineMatchesOrder(order, item, lineOpts));
+  }
+  if (docOrder) {
+    if (orderId && docOrder === orderId) return true;
+    return Array.isArray(items)
+      && linesIdentifyOrders(items)
+      && items.some((item) => lineMatchesOrder(order, item, lineOpts));
+  }
+  if (Array.isArray(items) && linesIdentifyOrders(items)) {
+    if (items.some((item) => lineMatchesOrder(order, item, lineOpts))) return true;
+  }
+  const orderName = cleanJobName(order?.jobName);
+  const docName = cleanJobName(docJobName);
+  return Boolean(orderName && docName && orderName === docName && isUniqueOrderJobName(order, options));
 }
 
 export function dispatchedKgForOrder(order, challans = [], shipments = [], options = {}) {
   const skip = new Set((options.exceptShipmentIds || []).map((id) => String(id || '').trim()).filter(Boolean));
+  const matchOptions = {
+    orders: options.orders || options.allOrders || [],
+    ambiguousNames: resolveAmbiguousNames(options)
+  };
   const eligibleChallans = (challans || []).filter(countsAsDispatchDocument);
   const eligibleShipments = (shipments || []).filter((doc) => {
     if (!countsAsDispatchDocument(doc)) return false;
@@ -131,13 +175,13 @@ export function dispatchedKgForOrder(order, challans = [], shipments = [], optio
     return true;
   });
   const challanKg = eligibleChallans
-    .filter((doc) => matchesOrder(order, doc))
-    .reduce((sum, doc) => sum + documentDispatchKg(doc, order), 0);
+    .filter((doc) => matchesOrder(order, doc, matchOptions))
+    .reduce((sum, doc) => sum + documentDispatchKg(doc, order, matchOptions), 0);
   const shipmentKg = eligibleShipments
-    .filter((doc) => matchesOrder(order, doc))
-    .reduce((sum, doc) => sum + documentDispatchKg(doc, order), 0);
-  const hasChallan = eligibleChallans.some((doc) => matchesOrder(order, doc));
-  const hasShipment = eligibleShipments.some((doc) => matchesOrder(order, doc));
+    .filter((doc) => matchesOrder(order, doc, matchOptions))
+    .reduce((sum, doc) => sum + documentDispatchKg(doc, order, matchOptions), 0);
+  const hasChallan = eligibleChallans.some((doc) => matchesOrder(order, doc, matchOptions));
+  const hasShipment = eligibleShipments.some((doc) => matchesOrder(order, doc, matchOptions));
   let kg = 0;
   if (challanKg > 0 && shipmentKg > 0) kg = Math.max(challanKg, shipmentKg);
   else kg = challanKg + shipmentKg;
@@ -158,23 +202,26 @@ function availableKg(item) {
   return Math.max(0, net - consumed);
 }
 
-function stockMatches(order, item) {
-  const orderId = String(order?.id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-  const itemOrder = String(item?.orderId || item?.order_id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-  if (orderId && itemOrder && orderId === itemOrder) return true;
-  const orderCode = String(order?.jobCode || '').trim().toLowerCase();
-  const itemCode = String(item?.jobCode || item?.job_code || '').trim().toLowerCase();
-  if (orderCode && itemCode && orderCode === itemCode) return true;
+function stockMatches(order, item, options = {}) {
+  const orderId = cleanOrderIdToken(order?.id);
+  const itemOrder = cleanOrderIdToken(item?.orderId || item?.order_id);
+  if (itemOrder) {
+    return Boolean(orderId && itemOrder === orderId);
+  }
   const orderName = cleanJobName(order?.jobName);
   const itemName = cleanJobName(item?.jobName || item?.job_name);
-  return Boolean(orderName && itemName && orderName === itemName);
+  return Boolean(orderName && itemName && orderName === itemName && isUniqueOrderJobName(order, options));
 }
 
-export function remainingStockForOrder(order, sfgGoods = []) {
+export function remainingStockForOrder(order, sfgGoods = [], options = {}) {
   let sfgKg = 0;
   let fgKg = 0;
+  const matchOptions = {
+    orders: options.orders || options.allOrders || [],
+    ambiguousNames: resolveAmbiguousNames(options)
+  };
   (sfgGoods || []).forEach((item) => {
-    if (!stockMatches(order, item)) return;
+    if (!stockMatches(order, item, matchOptions)) return;
     if (isReusablePrintedLot(item)) return;
     const kg = availableKg(item);
     if (isFgLot(item)) fgKg += kg;
@@ -208,7 +255,9 @@ export function evaluateOrderAutoClose({
   shipments = [],
   sfgGoods = [],
   settings,
-  now = new Date().toISOString()
+  now = new Date().toISOString(),
+  orders = [],
+  ambiguousNames = null
 } = {}) {
   if (!order) return unchanged(null, 'missing');
   const config = normalizeAutoCloseSettings(settings);
@@ -225,7 +274,7 @@ export function evaluateOrderAutoClose({
   // Production stock left in the store does not decide this status.
   void sfgGoods;
   const orderQty = Number(order.orderQtyKg) || 0;
-  const dispatched = dispatchedKgForOrder(order, challans, shipments);
+  const dispatched = dispatchedKgForOrder(order, challans, shipments, { orders, ambiguousNames });
   const low = 1 - (config.tolerancePct / 100);
   const ratio = orderQty > 0 ? dispatched.kg / orderQty : null;
   // At or above the lower bound, including a dispatch above the upper bound.
@@ -312,9 +361,13 @@ export function evaluateOrderAutoClose({
   return unchanged(order, 'outside-band-or-no-document');
 }
 
-export function planAutoCloseUpdates(orders, context) {
+export function planAutoCloseUpdates(orders, context = {}) {
+  const allOrders = context?.orders || orders || [];
+  const ambiguousNames = context?.ambiguousNames instanceof Set
+    ? context.ambiguousNames
+    : buildAmbiguousJobNames(allOrders);
   return (orders || [])
-    .map((order) => evaluateOrderAutoClose({ order, ...context }))
+    .map((order) => evaluateOrderAutoClose({ order, ...context, orders: allOrders, ambiguousNames }))
     .filter((decision) => decision.changed);
 }
 

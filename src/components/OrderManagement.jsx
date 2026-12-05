@@ -701,7 +701,8 @@ export default function OrderManagement({
         challans: deliveryChallans,
         shipments: dispatchShipments,
         settings: orderCloseSettings,
-        jobMasters
+        jobMasters,
+        orders
       }),
     });
   }, [orders, sfgGoods, productionRecords, deliveryChallans, dispatchShipments, orderCloseSettings, currentUser, printingLeadDays, reminderContext]);
@@ -1928,7 +1929,8 @@ export default function OrderManagement({
                   challans: deliveryChallans,
                   shipments: dispatchShipments,
                   settings: orderCloseSettings,
-                  jobMasters
+                  jobMasters,
+                  orders
                 });
                 const isOverdue = statusInfo.isOverdue;
                 const isNearing = statusInfo.isNearingDeadline;
@@ -3214,7 +3216,8 @@ export default function OrderManagement({
                                   challans: deliveryChallans,
                                   shipments: dispatchShipments,
                                   settings: orderCloseSettings,
-                                  jobMasters
+                                  jobMasters,
+                                  orders
                                 }) : null;
                                 if (!rStageInfo) return <span style={{ color: 'var(--text-muted)' }}>—</span>;
                                 return (

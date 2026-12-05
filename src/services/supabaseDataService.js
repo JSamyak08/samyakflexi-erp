@@ -74,11 +74,13 @@ import { linesForSave, normalizeInvoiceNo, stampLineIds } from './grnDocument';
 import { pelletConsumptionFromRow, pelletInwardFromRow } from './pelletFuel';
 import { inventoryDbColumns } from './bulkStockUpload.js';
 import { revisionFieldsForStorage, revisionFromRow, revisionToRow } from '../utils/poAmendment';
-import { normalizeIndentNumber } from '../utils/materialIndents';
+import { normalizeIndentNumber, translatePurchaseOrderSchemaError } from '../utils/materialIndents';
 import { deadlineFieldsFromRow } from '../utils/orderDeadlineReminder';
 import { closeColumnsForOrderSave, closeDetail, explicitCloseMode, statusForOrderSave } from '../utils/orderCloseWrite';
 import { reportBackgroundFailure } from '../utils/backgroundFailure';
 export { sanitizeGRN };
+
+export { translatePurchaseOrderSchemaError };
 
 /**
  * Strict Supabase Error Handler
@@ -5329,7 +5331,7 @@ export async function allocateIndentNumber() {
   }
   await ensureValidSession();
   const { data, error } = await supabase.rpc('allocate_indent_number');
-  if (error) handleSupabaseError(error, 'allocate_indent_number');
+  if (error) handleSupabaseError(translatePurchaseOrderSchemaError(error, 'allocate_indent_number'), 'allocate_indent_number');
   const indentNo = String(data || '').trim();
   if (!indentNo) throw new Error('The database did not return a material indent number.');
   return indentNo;
@@ -5360,7 +5362,12 @@ export async function createConsolidatedPoWithIndentInSupabase(po, indent) {
     p_po: dbPo,
     p_indent: indent
   });
-  if (error) handleSupabaseError(error, 'create_consolidated_order_po_with_indent');
+  if (error) {
+    handleSupabaseError(
+      translatePurchaseOrderSchemaError(error, 'create_consolidated_order_po_with_indent'),
+      'create_consolidated_order_po_with_indent'
+    );
+  }
   const savedPo = sanitizePurchaseOrder(data?.po) || {
     ...clean,
     indentNumber: data?.indent?.indentNo || clean.indentNumber || null,
@@ -5395,7 +5402,7 @@ export async function savePurchaseOrderToSupabase(po) {
     .from('purchase_orders')
     .upsert(dbPayload, { onConflict: 'po_number' });
 
-  if (error) handleSupabaseError(error, 'purchase_orders');
+  if (error) handleSupabaseError(translatePurchaseOrderSchemaError(error, 'purchase_orders'), 'purchase_orders');
   return clean;
 }
 
