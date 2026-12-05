@@ -16,6 +16,16 @@
 -- 4. Never use substring includes/LIKE to link dispatch rows to orders.
 -- 5. Keeps private.order_dispatched_kg(text, text) signature intact because
 --    public.high_scrap_audit_registry depends on it.
+--
+-- Function changes vs 20261114020000_delivery_challan_once.sql:
+-- - private.dispatch_document_matches(jsonb, text, text, text, text) changes from
+--   IMMUTABLE / SECURITY INVOKER to STABLE / SECURITY DEFINER (reads public.orders
+--   via private.is_unique_order_job_name).
+-- - private.dispatch_kg_for_order(jsonb, numeric, text, text, text, text, text) changes
+--   from SECURITY INVOKER to SECURITY DEFINER.
+-- - Adds 2 new private functions:
+--     1. private.clean_order_id(text) (IMMUTABLE)
+--     2. private.is_unique_order_job_name(text) (STABLE / SECURITY DEFINER)
 
 CREATE SCHEMA IF NOT EXISTS private;
 REVOKE ALL ON SCHEMA private FROM PUBLIC;
@@ -136,7 +146,19 @@ BEGIN
     FROM jsonb_array_elements(items) AS listed(value);
 
     IF coalesce(has_item_ids, false) OR coalesce(has_item_names, false) THEN
-      IF v_job_key <> '' THEN
+      IF v_job_key <> '' AND EXISTS (
+        SELECT 1
+        FROM jsonb_array_elements(items) AS listed(value)
+        WHERE private.clean_order_id(value->>'orderId') = ''
+          AND (
+            v_doc_order = ''
+            OR (
+              private.clean_job_name(value->>'jobName') <> ''
+              AND private.clean_job_name(value->>'jobName') <> v_doc_job
+            )
+          )
+          AND private.clean_job_name(value->>'jobName') = v_job_key
+      ) THEN
         v_job_unique := private.is_unique_order_job_name(v_job_key);
       END IF;
 
@@ -187,6 +209,10 @@ DECLARE
   shipment_kg numeric := 0;
   result numeric := 0;
 BEGIN
+  IF job_key <> '' AND NOT private.is_unique_order_job_name(job_key) THEN
+    job_key := '';
+  END IF;
+
   IF to_regclass('public.delivery_challans') IS NOT NULL THEN
     SELECT COALESCE(sum(private.dispatch_kg_for_order(c.payload, NULL, NULL, NULL, NULL, order_key, job_key)), 0)
       INTO challan_kg
@@ -263,7 +289,14 @@ BEGIN
   ) AS listed(item);
 
   RETURN QUERY
-  WITH linked_shipments AS (
+  WITH unique_order_jobs AS (
+    SELECT private.clean_job_name(o_u.job_name) AS job_key
+    FROM public.orders AS o_u
+    WHERE private.clean_job_name(o_u.job_name) <> ''
+    GROUP BY private.clean_job_name(o_u.job_name)
+    HAVING count(*) = 1
+  ),
+  linked_shipments AS (
     SELECT s.*
     FROM public.dispatch_shipments AS s
     WHERE to_regclass('public.dispatch_shipments') IS NOT NULL
@@ -361,7 +394,11 @@ BEGIN
       k.order_key IS NULL
       AND k.job_key IS NOT NULL
       AND private.clean_job_name(o.job_name) = k.job_key
-      AND private.is_unique_order_job_name(k.job_key)
+      AND EXISTS (
+        SELECT 1
+        FROM unique_order_jobs AS u
+        WHERE u.job_key = k.job_key
+      )
     );
 END;
 $$;

@@ -271,15 +271,22 @@ export function tareEditSummary(previous, next) {
   return lines;
 }
 
-function rateForGroup(jobName, plId, existingItems, rateFor) {
-  const found = (existingItems || []).find((item) => (
-    String(item?.packingListId || '') === String(plId)
-    && (item.jobName === jobName || String(item.description || '').startsWith(`${jobName} `) || String(item.description || '').startsWith(jobName))
-  ));
+function rateForGroup(group, plId, existingItems, rateFor) {
+  const jobName = group?.jobName || '';
+  const orderId = cleanOrderIdToken(group?.orderId);
+  const found = (existingItems || []).find((item) => {
+    if (String(item?.packingListId || '') !== String(plId)) return false;
+    const itemOrder = cleanOrderIdToken(item?.orderId);
+    if (orderId && itemOrder) return itemOrder === orderId;
+    if (orderId || itemOrder) return false;
+    return item.jobName === jobName
+      || String(item.description || '').startsWith(`${jobName} `)
+      || String(item.description || '').startsWith(jobName);
+  });
   const kept = Number(found?.rate);
   if (Number.isFinite(kept) && kept > 0) return kept;
   if (typeof rateFor === 'function') {
-    const next = Number(rateFor(jobName));
+    const next = Number(rateFor(jobName, group?.orderId || ''));
     if (Number.isFinite(next) && next > 0) return next;
   }
   return 185;
@@ -308,7 +315,7 @@ export function itemsForShipment(shipment, { existingItems = [], rateFor } = {})
   return [...groups.values()].map((group, index) => {
     const netKg = round2(group.net);
     const grossKg = round2(group.gross);
-    const rate = rateForGroup(group.jobName, plId, existingItems, rateFor);
+    const rate = rateForGroup(group, plId, existingItems, rateFor);
     return {
       id: `dc-item-${plId}-${index + 1}`,
       hsnSac: '3923',

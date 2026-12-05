@@ -249,13 +249,20 @@ export function translatePurchaseOrderSchemaError(error, contextName = 'purchase
     wrapped.hint = error.hint;
     return wrapped;
   }
-  const isMissingRpc = code === 'PGRST202' || code === '42883'
-    || (combined.includes('could not find the function') && (
-      contextName === 'allocate_indent_number'
-      || contextName === 'create_consolidated_order_po_with_indent'
-      || combined.includes('allocate_indent_number')
-      || combined.includes('create_consolidated_order_po_with_indent')
-    ));
+  const rpcContexts = new Set([
+    'allocate_indent_number',
+    'release_indent_number',
+    'save_material_indent',
+    'create_consolidated_order_po_with_indent',
+  ]);
+  const isRpcContext = rpcContexts.has(String(contextName || '').trim())
+    || combined.includes('allocate_indent_number')
+    || combined.includes('create_consolidated_order_po_with_indent');
+  const isMissingRpc = isRpcContext && (
+    code === 'PGRST202'
+    || code === '42883'
+    || combined.includes('could not find the function')
+  );
   if (isMissingRpc) {
     const wrapped = new Error(
       `Purchase order indent operation failed because database RPC ${contextName} is missing. Apply migrations 20261205100000_purchase_order_indents_and_numbering.sql and 20261205110000_tighten_indent_rpc_role_gates.sql before saving.`

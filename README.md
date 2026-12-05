@@ -4,7 +4,7 @@
 
 `supabase/migrations` is what the Supabase GitHub integration applies when `main` changes. Files whose version is already in production project `eamstsaqkbeiywfaanhi` are not run again.
 
-**Pre-deploy rule:** always **apply DB migrations before the Vercel deploy.** Run `npm run check:prod-schema` against the target Supabase project (`SUPABASE_URL` / `VITE_SUPABASE_URL` and anon or service key) before promoting frontend changes so no new column or RPC call hits `PGRST204` on live.
+**Pre-deploy rule:** always **apply DB migrations before the Vercel deploy.** Run `SUPABASE_URL=... SUPABASE_ANON_KEY=... npm run check:prod-schema` (reads env only; optional `EXTRA_RPCS=name1,name2`) against the target Supabase project before promoting frontend changes so no new column or RPC call hits `PGRST204` on live.
 
 The RLS lockdown is `supabase/migrations/20261024023000_auth_rls_lockdown.sql`. It runs with the identity guard, the secret-copy removal, and the private storage migration. `supabase/manual/20261019120000_auth_rls_lockdown.sql` is the earlier draft and must not be run again.
 

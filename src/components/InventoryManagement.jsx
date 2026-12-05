@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { anyAssignedRole } from '../assignedRoles';
 import { canDecideGrnQc } from '../approvalAccess';
 import { formatPlantDate, formatPlantDateTime } from '../utils/dbDates';
-import { cleanOrderIdToken, findUniqueOrderByJobName, recordBelongsToOrder } from '../utils/jobRouting';
+import { cleanOrderIdToken, recordBelongsToOrder, resolveDispatchOrderChoice } from '../utils/jobRouting';
 import { loggedInActorLabel, printablePersonName } from '../utils/recordedPerson';
 import { 
   Package, 
@@ -1302,10 +1302,15 @@ export default function InventoryManagement({
       return;
     }
 
-    const cleanDispatchOrder = cleanOrderIdToken(dispatchOrderId);
-    const matchedOrder = cleanDispatchOrder
-      ? (orders || []).find(o => o && cleanOrderIdToken(o.id) === cleanDispatchOrder)
-      : findUniqueOrderByJobName(orders || [], dispatchJobName);
+    const orderResolution = resolveDispatchOrderChoice(orders || [], {
+      orderId: dispatchOrderId,
+      jobName: dispatchJobName
+    });
+    if (orderResolution.error) {
+      alert(orderResolution.error);
+      return;
+    }
+    const matchedOrder = orderResolution.matchedOrder;
     let orderId = matchedOrder ? matchedOrder.id : '';
     if (!matchedOrder) {
       try {

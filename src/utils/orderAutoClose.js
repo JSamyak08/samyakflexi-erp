@@ -85,13 +85,17 @@ function itemKg(item) {
 
 function resolveAmbiguousNames(options = {}) {
   if (options?.ambiguousNames instanceof Set) return options.ambiguousNames;
-  return buildAmbiguousJobNames(options?.orders || options?.allOrders || []);
+  const ordersList = options?.orders || options?.allOrders;
+  if (!Array.isArray(ordersList) || ordersList.length === 0) return null;
+  return buildAmbiguousJobNames(ordersList);
 }
 
 function isUniqueOrderJobName(order, options = {}) {
   const orderName = cleanJobName(order?.jobName);
   if (!orderName) return false;
-  return !resolveAmbiguousNames(options).has(orderName);
+  const ambiguous = resolveAmbiguousNames(options);
+  if (!ambiguous) return false;
+  return !ambiguous.has(orderName);
 }
 
 function lineMatchesOrder(order, item, options = {}) {
@@ -164,8 +168,9 @@ function matchesOrder(order, doc, options = {}) {
 
 export function dispatchedKgForOrder(order, challans = [], shipments = [], options = {}) {
   const skip = new Set((options.exceptShipmentIds || []).map((id) => String(id || '').trim()).filter(Boolean));
+  const ordersList = options.orders || options.allOrders;
   const matchOptions = {
-    orders: options.orders || options.allOrders || [],
+    orders: Array.isArray(ordersList) && ordersList.length > 0 ? ordersList : null,
     ambiguousNames: resolveAmbiguousNames(options)
   };
   const eligibleChallans = (challans || []).filter(countsAsDispatchDocument);

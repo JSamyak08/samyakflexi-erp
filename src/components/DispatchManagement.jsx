@@ -1097,8 +1097,11 @@ export default function DispatchManagement({
 
   // Helper to extract technical specifications and attributes from Job Master / Order
   const resolveJobMasterDetails = (targetJobName, dcObj = {}) => {
+    const targetOrderId = dcObj?.orderId
+      || (Array.isArray(dcObj?.items) ? dcObj.items.find((it) => cleanOrderIdToken(it?.orderId))?.orderId : '')
+      || '';
     const matchedJm = (jobMasters || []).find(j => j.jobName === targetJobName) || {};
-    const matchedOrder = (orders || []).find(o => o.jobName === targetJobName) || {};
+    const matchedOrder = matchPackingOrder(orders || [], { orderId: targetOrderId, jobName: targetJobName }) || {};
 
     // 1. Film Type (from respective Job Master / Order)
     let filmType = matchedJm.filmType || matchedJm.substrateType || matchedJm.materialType || matchedJm.filmCategory || '';
@@ -1257,7 +1260,7 @@ export default function DispatchManagement({
     setCoaJobCode(matchedJm?.id ? String(matchedJm.id).replace('JM-', '') : '1');
     setCoaBatchLotNo(firstOrder?.poNo ? `Order Ref: ${firstOrder.poNo}` : 'Order Ref: N/A');
 
-    const details = resolveJobMasterDetails(firstJobName);
+    const details = resolveJobMasterDetails(firstJobName, { orderId: firstOrder?.id });
     setCoaFilmType(details.filmType || 'Printed Laminated Film');
     setCoaNetWeight(details.netWeightStr || '0 Kg');
     setCoaSpecification(details.structure || 'PET 12µ / METPET 12µ / Poly 50µ');
@@ -1542,8 +1545,8 @@ export default function DispatchManagement({
 
         jobGroupMap.forEach((grp, jName) => {
           const matchedJm = (jobMasters || []).find(j => j.jobName === jName);
-          const matchedOrder = (orders || []).find(o => o.jobName === jName);
-          const rate = Number(matchedJm?.sellingPricePerKg || matchedOrder?.rate || 185);
+          const matchedOrder = matchPackingOrder(orders || [], { orderId: grp.orderId || shipment.orderId, jobName: jName });
+          const rate = Number(matchedJm?.sellingPricePerKg || matchedOrder?.rate || matchedOrder?.sellingPricePerKg || 185);
           const netKg = Number(grp.netW.toFixed(2));
           const grossKg = Number(grp.grossW.toFixed(2));
 
@@ -1566,8 +1569,8 @@ export default function DispatchManagement({
       } else {
         const jName = shipment.jobName || 'Printed Roll Job';
         const matchedJm = (jobMasters || []).find(j => j.jobName === jName);
-        const matchedOrder = (orders || []).find(o => o.jobName === jName);
-        const rate = Number(matchedJm?.sellingPricePerKg || matchedOrder?.rate || 185);
+        const matchedOrder = matchPackingOrder(orders || [], { orderId: shipment.orderId, jobName: jName });
+        const rate = Number(matchedJm?.sellingPricePerKg || matchedOrder?.rate || matchedOrder?.sellingPricePerKg || 185);
         const netKg = Number(Number(shipment.totalNetWeightKg || 0).toFixed(2));
         const grossKg = Number(Number(shipment.totalGrossWeightKg || (netKg + 4.5)).toFixed(2));
         const count = Number(shipment.totalRolls) || 1;
