@@ -16,27 +16,71 @@ export const STANDARD_PIPELINE_STEPS = [
 ];
 
 export function cleanOrderIdToken(id) {
-  return String(id || '')
-    .replace(/^PR-/i, '')
-    .replace(/^REC-/i, '')
+  const token = String(id || '')
+    .trim()
+    .replace(/^(?:PR-|REC-)+/i, '')
     .trim()
     .toLowerCase();
+  return token === 'n/a' ? '' : token;
 }
 
 export function cleanJobText(value) {
   return String(value || '').split('|||')[0].trim().toLowerCase();
 }
 
+export function buildAmbiguousJobNames(orders = []) {
+  const counts = new Map();
+  (orders || []).forEach((order) => {
+    const key = cleanJobText(order?.jobName || order?.job_name);
+    if (!key) return;
+    counts.set(key, (counts.get(key) || 0) + 1);
+  });
+  const ambiguous = new Set();
+  counts.forEach((count, key) => {
+    if (count > 1) ambiguous.add(key);
+  });
+  return ambiguous;
+}
+
+export function findUniqueOrderByJobName(orders = [], jobName, options = {}) {
+  const target = cleanJobText(jobName);
+  if (!target) return null;
+  const ambiguous = options?.ambiguousNames instanceof Set ? options.ambiguousNames : null;
+  if (ambiguous && ambiguous.has(target)) return null;
+  const matches = (orders || []).filter((order) => order && cleanJobText(order.jobName || order.job_name) === target);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export function findOrderByRecordStrict(orders = [], record = {}, options = {}) {
+  if (!record || !Array.isArray(orders) || orders.length === 0) return null;
+  const recOrderId = cleanOrderIdToken(record.orderId || record.order_id);
+  if (recOrderId) {
+    return orders.find((order) => order && cleanOrderIdToken(order.id) === recOrderId) || null;
+  }
+  const recId = cleanOrderIdToken(record.id);
+  if (recId) {
+    const byId = orders.find((order) => order && cleanOrderIdToken(order.id) === recId);
+    if (byId) return byId;
+  }
+  return findUniqueOrderByJobName(orders, record.jobName || record.job_name, options);
+}
+
 /**
- * Matches a production record or SFG/FG lot strictly to an order:
- * 1. If the row carries an order_id / orderId, it belongs ONLY to that order.
- * 2. Otherwise (legacy rows without order_id), optional barcode/batch substring check,
- *    then exact cleaned jobCode or exact cleaned jobName match (no substring includes()).
+ * Matches a production record, transaction, or SFG/FG lot strictly to an order:
+ * 1. If the row carries a usable order_id / orderId, it belongs ONLY to that order.
+ * 2. Otherwise (legacy rows without order_id), optional barcode/batch check,
+ *    then optional exact jobCode or unique cleaned jobName match (no substring includes()).
  */
 export function recordBelongsToOrder(
   item,
   order,
-  { includeBatchId = true, matchJobName = true } = {}
+  {
+    includeBatchId = true,
+    matchJobName = true,
+    matchJobCode = true,
+    orders = null,
+    ambiguousNames = null
+  } = {}
 ) {
   if (!item || !order) return false;
   const oId = cleanOrderIdToken(order.id);
@@ -57,16 +101,22 @@ export function recordBelongsToOrder(
     return true;
   }
 
-  const oJobCode = cleanJobText(order.jobCode || order.job_code);
-  const itemJobCode = cleanJobText(item.jobCode || item.job_code);
-  if (oJobCode && itemJobCode && oJobCode === itemJobCode) {
-    return true;
+  if (matchJobCode) {
+    const oJobCode = cleanJobText(order.jobCode || order.job_code);
+    const itemJobCode = cleanJobText(item.jobCode || item.job_code);
+    if (oJobCode && itemJobCode && oJobCode === itemJobCode) {
+      return true;
+    }
   }
 
   if (!matchJobName) return false;
   const oJobName = cleanJobText(order.jobName || order.job_name);
   const itemJobName = cleanJobText(item.jobName || item.job_name);
-  return Boolean(oJobName && itemJobName && oJobName === itemJobName);
+  if (!oJobName || !itemJobName || oJobName !== itemJobName) return false;
+  const ambiguous = ambiguousNames instanceof Set
+    ? ambiguousNames
+    : (Array.isArray(orders) ? buildAmbiguousJobNames(orders) : null);
+  return ambiguous ? !ambiguous.has(oJobName) : true;
 }
 
 /**

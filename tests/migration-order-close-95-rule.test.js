@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import {
   NON_PENDING_STOCK_STATUSES,
+  ORDER_CLOSE_DISPATCH_PCT,
   evaluateOrderAutoClose,
+  normalizeAutoCloseSettings,
   remainingStockForOrder,
   reopenWarningMessage
 } from '../src/utils/orderAutoClose.js';
@@ -21,10 +23,21 @@ const close95Sql = fs.readFileSync(
   new URL('../supabase/migrations/20261207100000_order_close_95_rule.sql', import.meta.url),
   'utf8'
 );
+const strictSql = fs.readFileSync(
+  new URL('../supabase/migrations/20261208100000_strict_order_matching.sql', import.meta.url),
+  'utf8'
+);
 const manualReportSql = fs.readFileSync(
   new URL('../supabase/manual/20261207_report_orders_not_meeting_new_close_rule.sql', import.meta.url),
   'utf8'
 );
+
+function manualReportStatements() {
+  return manualReportSql
+    .split(/;\s*(?:\r?\n|$)/)
+    .map((s) => s.trim())
+    .filter((s) => s && !s.split(/\r?\n/).every((line) => !line.trim() || line.trim().startsWith('--')));
+}
 
 async function createDb({ seedPreMigration = null } = {}) {
   const db = new PGlite();
@@ -127,6 +140,7 @@ async function createDb({ seedPreMigration = null } = {}) {
   await db.exec(closeTriggerSql);
   if (seedPreMigration) await seedPreMigration(db);
   await db.exec(close95Sql);
+  await db.exec(strictSql);
   await db.exec(`
     GRANT USAGE ON SCHEMA auth, public, private TO authenticated;
     GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
@@ -266,6 +280,21 @@ test('sfg_goods statement triggers close the order when last FG is dispatched af
   assert.equal(afterCancel.rows[0].close_mode, null);
   assert.equal(afterCancel.rows[0].close_dispatched_kg, null);
 
+  // C4: Deleting the last pending sfg_goods row triggers refresh_order_status_on_sfg_delete and closes order (>95% dispatched)
+  await db.exec(`
+    INSERT INTO public.orders (id, job_name, order_qty_kg, status) VALUES ('ORD-DEL', 'Delete Stock Close', 1000, 'In Production');
+    INSERT INTO public.sfg_goods (id, order_id, sfg_batch_code, status, available_kg)
+    VALUES ('sfg-del-1', 'ORD-DEL', 'FG-BC-ORDDEL-1', 'Ready for Dispatch', 20);
+    INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload)
+    VALUES ('DC-DEL', 'SIL/DC/26-27/999', 'Sale of Goods', '{"challanNature":"Sale of Goods","orderId":"ORD-DEL","items":[{"orderId":"ORD-DEL","quantity":960,"unit":"Kg"}]}');
+  `);
+  const beforeDelete = await db.query(`SELECT status FROM public.orders WHERE id = 'ORD-DEL'`);
+  assert.equal(beforeDelete.rows[0].status, 'Balance Dispatch Pending');
+  await db.query(`DELETE FROM public.sfg_goods WHERE id = 'sfg-del-1'`);
+  const afterDelete = await db.query(`SELECT status, close_mode FROM public.orders WHERE id = 'ORD-DEL'`);
+  assert.equal(afterDelete.rows[0].status, 'Completed');
+  assert.equal(afterDelete.rows[0].close_mode, 'auto');
+
   // Manual sticky: never reopened by shipment updates
   await db.query(`SELECT 1`);
   await db.exec(`SELECT private.refresh_order_dispatch_status('ORD-MAN')`);
@@ -276,21 +305,37 @@ test('sfg_goods statement triggers close the order when last FG is dispatched af
   await db.close();
 });
 
-test('migration backfills close_dispatched_kg and never reopens existing Completed auto orders, and manual report lists them', async () => {
+test('migration backfills close_dispatched_kg and never reopens existing Completed auto orders, and C6 manual report works pre- and post-migration across all 3 sections', async () => {
+  const preReportResults = {};
   const db = await createDb({
     seedPreMigration: async (preDb) => {
       await preDb.exec(`
         INSERT INTO public.orders (id, job_name, order_qty_kg, status, close_mode, closed_by, closed_at)
-        VALUES ('ORD-2026-237', 'Existing Legacy Auto Close', 1000, 'Completed', 'auto', 'auto-close', now());
+        VALUES
+          ('ORD-2026-237', 'Existing Legacy Auto Close', 1000, 'Completed', 'auto', 'auto-close', now()),
+          ('ORD-ZERO-QTY', 'Zero Qty Order', 0, 'Completed', 'auto', 'auto-close', now());
         INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload)
         VALUES ('DC-237', 'SIL/DC/26-27/237', 'Sale of Goods', '{"challanNature":"Sale of Goods","orderId":"ORD-2026-237","items":[{"orderId":"ORD-2026-237","quantity":920,"unit":"Kg"}]}');
         INSERT INTO public.sfg_goods (id, order_id, sfg_batch_code, status, available_kg)
         VALUES
           ('sfg-237', 'ORD-2026-237', 'FG-BC-ORD2026237-1', 'Ready for Dispatch', 25),
-          ('sfg-null-ob', NULL, 'FG-BC-NULL-OPEN', 'Ready for Dispatch', 18);
+          ('sfg-null-ob', NULL, 'FG-BC-NULL-OPEN', 'Ready for Dispatch', 18),
+          ('sfg-orphan-1', 'ORD-2026-221', 'FG-BC-ORPHAN-1', 'Ready for Dispatch', 120);
       `);
+      const [s1, s2, s3] = manualReportStatements();
+      preReportResults.s1 = (await preDb.query(s1)).rows;
+      preReportResults.s2 = (await preDb.query(s2)).rows;
+      preReportResults.s3 = (await preDb.query(s3)).rows;
     }
   });
+
+  // Pre-migration C6 report ran with zero errors and flagged all 3 sections
+  assert.equal(preReportResults.s1.length, 2);
+  assert.equal(preReportResults.s1[0].order_id, 'ORD-2026-237');
+  assert.equal(preReportResults.s2.length, 1);
+  assert.equal(preReportResults.s2[0].sfg_batch_code, 'FG-BC-NULL-OPEN');
+  assert.equal(preReportResults.s3.length, 1);
+  assert.equal(preReportResults.s3[0].order_id, 'ORD-2026-221');
 
   // Legacy Completed order stayed Completed with backfilled close_dispatched_kg = 920
   const afterMig = await db.query(`SELECT status, close_mode, close_dispatched_kg FROM public.orders WHERE id = 'ORD-2026-237'`);
@@ -303,17 +348,23 @@ test('migration backfills close_dispatched_kg and never reopens existing Complet
   const afterRefresh = await db.query(`SELECT status FROM public.orders WHERE id = 'ORD-2026-237'`);
   assert.equal(afterRefresh.rows[0].status, 'Completed');
 
-  // SELECT-only manual report flags ORD-2026-237 and NULL-order open stock
-  const [stmt1, stmt2] = manualReportSql.split(/;\r?\n/).map((s) => s.trim()).filter(Boolean);
+  // Post-migration C6 report matches too (all 3 labelled sections)
+  const [stmt1, stmt2, stmt3] = manualReportStatements();
+  assert.ok(stmt1 && stmt2 && stmt3);
   const reportOrders = await db.query(stmt1);
-  assert.equal(reportOrders.rows.length, 1);
-  assert.equal(reportOrders.rows[0].order_id, 'ORD-2026-237');
-  assert.match(reportOrders.rows[0].reason, /dispatched <= 95%/);
-  assert.match(reportOrders.rows[0].reason, /pending stock 25\.00 kg/);
+  assert.equal(reportOrders.rows.length, 2);
+  const r237 = reportOrders.rows.find((r) => r.order_id === 'ORD-2026-237');
+  assert.match(r237.reason, /dispatched <= 95%/);
+  assert.match(r237.reason, /pending stock 25\.00 kg/);
 
   const reportNull = await db.query(stmt2);
   assert.equal(reportNull.rows.length, 1);
   assert.equal(reportNull.rows[0].sfg_batch_code, 'FG-BC-NULL-OPEN');
+
+  const reportOrphan = await db.query(stmt3);
+  assert.equal(reportOrphan.rows.length, 1);
+  assert.equal(reportOrphan.rows[0].order_id, 'ORD-2026-221');
+  assert.equal(Number(reportOrphan.rows[0].pending_kg), 120);
 
   await db.close();
 });
@@ -324,26 +375,64 @@ test('non-Admin cannot manually close while Admin via assigned_roles can close a
     INSERT INTO public.orders (id, job_name, order_qty_kg, status) VALUES
       ('ORD-ROLE', 'Role Guard Order', 1000, 'In Production'),
       ('ORD-CH95', 'Challan 95 Boundary', 1000, 'In Production'),
-      ('ORD-CH96', 'Challan 96 Over', 1000, 'In Production');
+      ('ORD-CH96', 'Challan 96 Over', 1000, 'In Production'),
+      ('ORD-ZQTY', 'Zero Qty Challan', 0, 'In Production');
+    INSERT INTO public.system_settings (setting_key, setting_value) VALUES
+      ('order_auto_close_enabled', 'true'),
+      ('order_close_tolerance_pct', '10')
+    ON CONFLICT (setting_key) DO NOTHING;
   `);
 
-  const switchRole = async (uid) => {
+  const resetRole = async () => {
     await db.exec('RESET ROLE');
+    await db.query(`SELECT set_config('request.jwt.claim.sub', '', false)`);
+    await db.query(`SELECT set_config('request.jwt.claim.role', '', false)`);
+  };
+  const switchRole = async (uid) => {
+    await resetRole();
     await db.query(`SELECT set_config('request.jwt.claim.sub', $1, false)`, [uid]);
     await db.query(`SELECT set_config('request.jwt.claim.role', 'authenticated', false)`);
     await db.exec('SET ROLE authenticated');
   };
 
-  // Plant Manager (no Admin) blocked from manual close
+  // Plant Manager (no Admin) blocked from manual close, settings writes (C5), and internal RPCs (C14)
   await switchRole('10000000-0000-0000-0000-000000000002');
   await assert.rejects(
     () => db.query(`UPDATE public.orders SET status = 'Completed', close_mode = 'manual', close_reason = 'skip' WHERE id = 'ORD-ROLE'`),
     /Only an Admin can manually close or reopen an order/
   );
-  // Plant Manager cannot edit order_close_dispatch_pct setting
+  // C5: Plant Manager blocked on INSERT, UPDATE, DELETE for all 3 order close settings keys
+  for (const key of ['order_close_dispatch_pct', 'order_auto_close_enabled', 'order_close_tolerance_pct']) {
+    await assert.rejects(
+      () => db.query(`UPDATE public.system_settings SET setting_value = '80' WHERE setting_key = $1`, [key]),
+      /Only an Admin can edit order close settings/
+    );
+    await assert.rejects(
+      () => db.query(`DELETE FROM public.system_settings WHERE setting_key = $1`, [key]),
+      /Only an Admin can edit order close settings/
+    );
+    await resetRole();
+    await db.query(`DELETE FROM public.system_settings WHERE setting_key = $1`, [key]);
+    await switchRole('10000000-0000-0000-0000-000000000002');
+    await assert.rejects(
+      () => db.query(`INSERT INTO public.system_settings (setting_key, setting_value) VALUES ($1, '95')`, [key]),
+      /Only an Admin can edit order close settings/
+    );
+    await resetRole();
+    await db.query(`INSERT INTO public.system_settings (setting_key, setting_value) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [
+      key,
+      key === 'order_auto_close_enabled' ? 'true' : (key === 'order_close_dispatch_pct' ? '95' : '10')
+    ]);
+    await switchRole('10000000-0000-0000-0000-000000000002');
+  }
+  // C14: authenticated cannot call private.order_pending_stock_kg or private.order_close_dispatch_pct directly
   await assert.rejects(
-    () => db.query(`UPDATE public.system_settings SET setting_value = '80' WHERE setting_key = 'order_close_dispatch_pct'`),
-    /Only an Admin/
+    () => db.query(`SELECT private.order_pending_stock_kg('ORD-ROLE')`),
+    /permission denied/
+  );
+  await assert.rejects(
+    () => db.query(`SELECT private.order_close_dispatch_pct()`),
+    /permission denied/
   );
 
   // Store Manager with Admin in assigned_roles CAN close and reopen
@@ -379,31 +468,57 @@ test('non-Admin cannot manually close while Admin via assigned_roles can close a
     /exceeds the close threshold/
   );
 
+  // C16: order_qty_kg <= 0 gets its own distinct error message
+  await db.query(`
+    INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload)
+    VALUES ('DC-ZQ1', 'SIL/DC/26-27/970', 'Sale of Goods', '{"challanNature":"Sale of Goods","orderId":"ORD-ZQTY","items":[{"orderId":"ORD-ZQTY","quantity":10,"unit":"Kg"}]}')
+  `);
+  await assert.rejects(
+    () => db.query(`
+      INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload)
+      VALUES ('DC-ZQ2', 'SIL/DC/26-27/971', 'Sale of Goods', '{"challanNature":"Sale of Goods","orderId":"ORD-ZQTY","items":[{"orderId":"ORD-ZQTY","quantity":5,"unit":"Kg"}]}')
+    `),
+    /Order quantity is missing, so a second Sale of Goods challan is not issued\./
+  );
+
   await db.close();
 });
 
-test('client/server parity table for NON_PENDING_STOCK_STATUSES, order_pending_stock_kg, and auto-close decisions', async () => {
+test('client/server parity table for C7 clamp, C8 stock rules, C10/C11/C12/C17 UI guards, and C19 237/276 strict match', async () => {
   const db = await createDb();
 
-  // Parity on status exclusion array
+  // C7 SQL vs JS setting clamp parity
+  for (const [raw, expected] of [['0', 95], ['120', 100], ['40', 50], ['abc', 95], ['1e2', 100]]) {
+    await db.query(
+      `INSERT INTO public.system_settings (setting_key, setting_value) VALUES ('order_close_dispatch_pct', $1)
+       ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value`,
+      [raw]
+    );
+    const sqlPct = await db.query(`SELECT private.order_close_dispatch_pct()::numeric AS pct`);
+    const jsPct = normalizeAutoCloseSettings({ order_close_dispatch_pct: raw }).dispatchPct;
+    assert.equal(Number(sqlPct.rows[0].pct), expected, `SQL pct mismatch for '${raw}'`);
+    assert.equal(jsPct, expected, `JS pct mismatch for '${raw}'`);
+  }
+  await db.query(`UPDATE public.system_settings SET setting_value = '95' WHERE setting_key = 'order_close_dispatch_pct'`);
+
+  // C8 Parity on status exclusion array + NULL available_kg + case-insensitive status + padded order_id
   const sqlStatusesRes = await db.query(`SELECT private.sfg_non_pending_statuses() AS list`);
   assert.deepEqual(sqlStatusesRes.rows[0].list, NON_PENDING_STOCK_STATUSES);
 
-  // Matrix for pending stock + boundary close
   const sfgFixture = [
     { id: 's1', orderId: 'ORD-M', sfgBatchCode: 'SFG-BC-1', status: 'In Stock (WIP)', availableKg: 10 },
     { id: 's2', orderId: 'ORD-M', sfgBatchCode: 'SFG-LOT-ORD-M', status: 'In Stock (WIP)', availableKg: 80 },
-    { id: 's3', orderId: 'ORD-M', sfgBatchCode: 'FG-BC-1', status: 'Dispatched', availableKg: 50 },
-    { id: 's4', orderId: 'ORD-M', sfgBatchCode: 'FG-BC-2', status: 'Fully Consumed', availableKg: 50 },
+    { id: 's3', orderId: 'ORD-M', sfgBatchCode: 'FG-BC-1', status: 'DISPATCHED', availableKg: 50 },
+    { id: 's4', orderId: 'ORD-M', sfgBatchCode: 'FG-BC-2', status: '  fully consumed  ', availableKg: 50 },
     { id: 's5', orderId: 'ORD-M', sfgBatchCode: 'FG-BC-3', status: 'Scrapped', availableKg: 50 },
-    { id: 's6', orderId: 'ORD-M', sfgBatchCode: 'FG-BC-4', status: 'Ready for Dispatch', availableKg: 5.5 },
-    { id: 's7', orderId: null,    sfgBatchCode: 'FG-BC-ORD-M-NULL', status: 'Ready for Dispatch', availableKg: 25 },
+    { id: 's6', orderId: ' ORD-M ', sfgBatchCode: 'FG-BC-4', status: 'Ready for Dispatch', availableKg: null, totalNetKg: 10, consumedKg: 4.5 },
+    { id: 's7', orderId: null, sfgBatchCode: 'FG-BC-ORD-M-NULL', status: 'Ready for Dispatch', availableKg: 25 },
     { id: 's8', orderId: 'ORD-M', sfgBatchCode: 'FG-DUST', status: 'Ready for Dispatch', availableKg: 0.05 }
   ];
   for (const row of sfgFixture) {
     await db.query(
-      `INSERT INTO public.sfg_goods (id, order_id, sfg_batch_code, status, available_kg) VALUES ($1, $2, $3, $4, $5)`,
-      [row.id, row.orderId, row.sfgBatchCode, row.status, row.availableKg]
+      `INSERT INTO public.sfg_goods (id, order_id, sfg_batch_code, status, available_kg, total_net_kg, consumed_kg) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [row.id, row.orderId, row.sfgBatchCode, row.status, row.availableKg, row.totalNetKg ?? null, row.consumedKg ?? null]
     );
   }
   const sqlPending = await db.query(`SELECT private.order_pending_stock_kg('ORD-M') AS kg`);
@@ -440,16 +555,37 @@ test('client/server parity table for NON_PENDING_STOCK_STATUSES, order_pending_s
     assert.equal(jsRes.order.status, c.expectedStatus, `JS status mismatch for ${c.id}`);
   }
 
-  // UI checks: OrderManagement removed Complete button and calls promptAdminCloseOrder/promptAdminReopenOrder;
-  // ProductionRecordManagement exposes Admin close button wired from App.jsx
+  // C19: With close95Sql + strictSql layered, 237/276 same job_name does NOT auto-close 276 from 237 shipments
+  await db.exec(`
+    INSERT INTO public.orders (id, job_name, order_qty_kg, status) VALUES
+      ('ORD-2026-237', 'Chocovalley Double Dairy Inner', 2500, 'In Production'),
+      ('ORD-2026-276', 'Chocovalley Double Dairy Inner', 1000, 'In Production');
+    INSERT INTO public.dispatch_shipments (id, dispatch_id, order_id, job_name, packing_status, total_net_weight_kg, items)
+    VALUES ('PL-237-C19', 'PL-237-C19', 'ORD-2026-237', 'Chocovalley Double Dairy Inner', 'Finalised', 2785.55,
+      '[{"barcodeId":"FG-237-1","jobName":"Chocovalley Double Dairy Inner","netWeightKg":2785.55}]'::jsonb);
+  `);
+  await db.exec(`SELECT private.refresh_order_dispatch_status('ORD-2026-276')`);
+  const d276 = await db.query(`SELECT private.order_dispatched_kg('ORD-2026-276', 'Chocovalley Double Dairy Inner') AS kg`);
+  const r276 = await db.query(`SELECT status, close_mode FROM public.orders WHERE id = 'ORD-2026-276'`);
+  assert.equal(Number(d276.rows[0].kg), 0);
+  assert.equal(r276.rows[0].status, 'In Production');
+  assert.equal(r276.rows[0].close_mode, null);
+
+  // UI checks (C10, C11, C12, C17)
   const orderMgmtSrc = fs.readFileSync(new URL('../src/components/OrderManagement.jsx', import.meta.url), 'utf8');
   const prodMgmtSrc = fs.readFileSync(new URL('../src/components/ProductionRecordManagement.jsx', import.meta.url), 'utf8');
+  const dispatchMgmtSrc = fs.readFileSync(new URL('../src/components/DispatchManagement.jsx', import.meta.url), 'utf8');
   const appSrc = fs.readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
   assert.doesNotMatch(orderMgmtSrc, /handleMarkJobCompleted/);
+  assert.match(orderMgmtSrc, /canShowAdminClose\(order, currentUser\)/);
   assert.match(orderMgmtSrc, /promptAdminCloseOrder/);
   assert.match(orderMgmtSrc, /promptAdminReopenOrder/);
+  assert.match(orderMgmtSrc, /The current job summary will be marked superseded\./);
   assert.match(prodMgmtSrc, /data-testid="production-record-admin-close"/);
+  assert.match(prodMgmtSrc, /canShowAdminClose\(ord, currentUser\)/);
   assert.match(prodMgmtSrc, /promptAdminCloseOrder/);
+  assert.match(dispatchMgmtSrc, new RegExp(`dispatchPct:\\s*ORDER_CLOSE_DISPATCH_PCT`));
+  assert.equal(ORDER_CLOSE_DISPATCH_PCT, 95);
   assert.match(appSrc, /onManualCloseOrder=\{handleManualCloseOrder\}/);
   assert.equal(reopenWarningMessage('ORD-1').includes('superseded'), true);
 

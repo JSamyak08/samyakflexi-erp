@@ -2651,7 +2651,7 @@ export default function JobMasterDirectory({
 
             <div className="glass-panel" style={{ padding: '20px' }}>
               <h3 style={{ fontSize: '1.1rem', fontWeight: '700', marginBottom: '16px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Clock size={18} /> Shop Floor Production History ({jobHistory.length})
+                <Clock size={18} /> Shop Floor Production History — all runs of this job ({jobHistory.length})
               </h3>
               {jobHistory.length === 0 ? (
                 <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>No previous production records.</p>

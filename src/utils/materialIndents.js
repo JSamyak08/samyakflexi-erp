@@ -231,3 +231,39 @@ export async function createConsolidatedPoWithIndentTransactional({
     throw new Error(`The consolidated PO and material indent were not saved: ${poError.message || poError}`);
   }
 }
+
+export function translatePurchaseOrderSchemaError(error, contextName = 'purchase_orders') {
+  if (!error) return error;
+  const code = String(error.code || '');
+  const message = String(error.message || '');
+  const details = String(error.details || '');
+  const combined = `${message} ${details}`.toLowerCase();
+  const isSchemaCache = code === 'PGRST204' || combined.includes('schema cache') || combined.includes('could not find the');
+  if (isSchemaCache && (combined.includes('indent_date') || combined.includes('indent_number'))) {
+    const col = combined.includes('indent_date') ? 'indent_date' : 'indent_number';
+    const wrapped = new Error(
+      `Purchase order could not be saved because the database is missing column purchase_orders.${col} (PostgREST ${code || 'PGRST204'} / schema cache). Apply migration 20261205100000_purchase_order_indents_and_numbering.sql (and 20261205110000_tighten_indent_rpc_role_gates.sql) so the indent link is not lost.`
+    );
+    wrapped.code = error.code || 'PGRST204';
+    wrapped.details = error.details;
+    wrapped.hint = error.hint;
+    return wrapped;
+  }
+  const isMissingRpc = code === 'PGRST202' || code === '42883'
+    || (combined.includes('could not find the function') && (
+      contextName === 'allocate_indent_number'
+      || contextName === 'create_consolidated_order_po_with_indent'
+      || combined.includes('allocate_indent_number')
+      || combined.includes('create_consolidated_order_po_with_indent')
+    ));
+  if (isMissingRpc) {
+    const wrapped = new Error(
+      `Purchase order indent operation failed because database RPC ${contextName} is missing. Apply migrations 20261205100000_purchase_order_indents_and_numbering.sql and 20261205110000_tighten_indent_rpc_role_gates.sql before saving.`
+    );
+    wrapped.code = error.code;
+    wrapped.details = error.details;
+    wrapped.hint = error.hint;
+    return wrapped;
+  }
+  return error;
+}

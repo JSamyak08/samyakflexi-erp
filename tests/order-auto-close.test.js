@@ -13,7 +13,9 @@ import {
   normalizeAutoCloseSettings,
   promptAdminCloseOrder,
   promptAdminReopenOrder,
-  reopenWarningMessage
+  reopenWarningMessage,
+  canShowAdminClose,
+  remainingStockForOrder
 } from '../src/utils/orderAutoClose.js';
 
 function order(qty = 1000) {
@@ -202,15 +204,16 @@ test('a short challan that is cancelled clears Balance Dispatch Pending', () => 
   assert.equal(cleared.order.closeMode || null, null);
 });
 
-test('cancelled challan reopens only an auto-closed order', () => {
+test('cancelled challan reopens only an auto-closed order when closeDispatchedKg is recorded', () => {
   const settings = { enabled: true };
   const reopened = evaluateOrderAutoClose({
-    order: { ...order(), status: 'Completed', closeMode: 'auto', closedBy: 'auto-close' },
+    order: { ...order(), status: 'Completed', closeMode: 'auto', closedBy: 'auto-close', closeDispatchedKg: 1000 },
     challans: [{ ...challan(1000), status: 'Cancelled' }],
     settings
   });
   assert.equal(reopened.action, 'reopen');
   assert.equal(reopened.order.closeMode, null);
+  assert.equal(reopened.order.closeDispatchedKg, null);
   assert.notEqual(reopened.order.status, 'Completed');
 });
 
@@ -305,4 +308,115 @@ test('admin reopen shows exact superseded-summary warning and close helper enfor
   );
   assert.equal(confirmPrompt, reopenWarningMessage('ORD-2026-237'));
   assert.deepEqual(reopenedPayload, { id: 'ORD-2026-237', reason: 'Need correction' });
+});
+
+test('C1 float drift: 523.46 vs 260.23 + 263.23 stays none and closeReason uses 2 decimals', () => {
+  const settings = { enabled: true, dispatchPct: 95 };
+  // 260.23 + 263.23 = 523.4599999999999 in IEEE 754 floating point
+  const driftDecision = evaluateOrderAutoClose({
+    order: { id: 'ORD-2026-236', jobName: 'Drift Job', orderQtyKg: 600, status: 'Completed', closeMode: 'auto', closedBy: 'auto-close', closeDispatchedKg: 523.46 },
+    challans: [{ id: 'DC-236', orderId: 'ORD-2026-236', status: 'Issued', items: [{ quantity: 260.23, unit: 'Kg' }, { quantity: 263.23, unit: 'Kg' }] }],
+    settings
+  });
+  assert.equal(driftDecision.action, 'none');
+  assert.equal(driftDecision.changed, false);
+  assert.equal(driftDecision.order.status, 'Completed');
+  assert.equal(driftDecision.reason, 'auto-closed-dispatch-not-dropped');
+
+  // A real drop (> 0.01 below recorded 523.46) reopens
+  const realDrop = evaluateOrderAutoClose({
+    order: { id: 'ORD-2026-236', jobName: 'Drift Job', orderQtyKg: 600, status: 'Completed', closeMode: 'auto', closedBy: 'auto-close', closeDispatchedKg: 523.46 },
+    challans: [{ id: 'DC-236', orderId: 'ORD-2026-236', status: 'Issued', items: [{ quantity: 523.44, unit: 'Kg' }] }],
+    settings
+  });
+  assert.equal(realDrop.action, 'reopen');
+
+  // closeReason uses .toFixed(2) matching server text, and sameClose treats <= 0.01 drift as unchanged
+  const freshClose = evaluateOrderAutoClose({
+    order: order(1000),
+    challans: [challan(950.1)],
+    settings
+  });
+  assert.equal(freshClose.order.closeDispatchedKg, 950.1);
+  assert.equal(
+    freshClose.order.closeReason,
+    'Dispatched 950.10 kg is above 95% of order quantity 1000.00 kg with no pending SFG/FG stock.'
+  );
+  const idempotent = evaluateOrderAutoClose({
+    order: { ...freshClose.order, closeDispatchedKg: 950.11 },
+    challans: [challan(950.1)],
+    settings
+  });
+  assert.equal(idempotent.action, 'none');
+  assert.equal(idempotent.reason, 'already-auto-closed');
+});
+
+test('C2 null/undefined closeDispatchedKg never reopens an existing auto-closed order', () => {
+  const settings = { enabled: true, dispatchPct: 95 };
+  for (const closeDispatchedKg of [null, undefined, '']) {
+    const res = evaluateOrderAutoClose({
+      order: { id: 'ORD-2026-203', jobName: 'Legacy Close', orderQtyKg: 1000, status: 'Completed', closeMode: 'auto', closedBy: 'auto-close', closeDispatchedKg },
+      challans: [],
+      shipments: [],
+      settings
+    });
+    assert.equal(res.action, 'none');
+    assert.equal(res.changed, false);
+    assert.equal(res.order.status, 'Completed');
+    assert.equal(res.reason, 'auto-closed-no-recorded-kg');
+  }
+});
+
+test('C7/C8/C9/C11 settings clamp, stock case/trim, reopen closeDispatchedKg null, and canShowAdminClose visibility', () => {
+  assert.equal(normalizeAutoCloseSettings({ order_close_dispatch_pct: '0' }).dispatchPct, 95);
+  assert.equal(normalizeAutoCloseSettings({ order_close_dispatch_pct: '120' }).dispatchPct, 100);
+  assert.equal(normalizeAutoCloseSettings({ order_close_dispatch_pct: '40' }).dispatchPct, 50);
+  assert.equal(normalizeAutoCloseSettings({ order_close_dispatch_pct: 'abc' }).dispatchPct, 95);
+  assert.equal(normalizeAutoCloseSettings({ order_close_dispatch_pct: '1e2' }).dispatchPct, 100);
+  assert.equal(normalizeAutoCloseSettings({ order_close_dispatch_pct: true }).dispatchPct, 95);
+
+  const stock = remainingStockForOrder({ id: ' ORD-1 ' }, [
+    { orderId: '  ORD-1 ', sfgBatchCode: 'FG-1', status: '  DISPATCHED  ', availableKg: 50 },
+    { orderId: 'PR-ORD-1', sfgBatchCode: 'FG-2', status: 'Fully Consumed', availableKg: 50 },
+    { orderId: 'ord-1', sfgBatchCode: 'FG-3', status: 'Ready for Dispatch', totalNetKg: 10, consumedKg: 4 }
+  ]);
+  assert.equal(stock.fgKg, 6);
+
+  const reopenRes = buildManualReopen(
+    { id: 'ORD-1', status: 'Completed', closeMode: 'manual', closeDispatchedKg: 980 },
+    { user: { role: 'Admin', name: 'Samyak' }, reason: 'Check balance' }
+  );
+  assert.equal(reopenRes.ok, true);
+  assert.equal(reopenRes.order.closeDispatchedKg, null);
+
+  assert.equal(canShowAdminClose({ id: 'O1', status: 'In Production' }, { role: 'Admin' }), true);
+  assert.equal(canShowAdminClose({ id: 'O1', status: 'In Production' }, { role: 'Store Manager', assigned_roles: ['Admin'] }), true);
+  assert.equal(canShowAdminClose({ id: 'O1', status: 'Cancelled' }, { role: 'Admin' }), false);
+  assert.equal(canShowAdminClose({ id: 'O1', status: 'Completed' }, { role: 'Admin' }), false);
+  assert.equal(canShowAdminClose({ id: 'O1', status: 'In Production', orderType: 'Rotogravure Cylinder' }, { role: 'Admin' }), false);
+  assert.equal(canShowAdminClose({ id: 'O1', status: 'In Production', isCylinderOrder: true }, { role: 'Admin' }), false);
+  assert.equal(canShowAdminClose({ id: 'O1', status: 'In Production' }, { role: 'Plant Manager' }), false);
+});
+
+test('C19 237/276 strict matching under 95% rule ignores completed order shipments of the same jobName', () => {
+  const o237 = { id: 'ORD-2026-237', jobName: 'Chocovalley Double Dairy Inner', orderQtyKg: 2500, status: 'Completed', closeMode: 'auto', closeDispatchedKg: 2785.55 };
+  const o276 = { id: 'ORD-2026-276', jobName: 'Chocovalley Double Dairy Inner', orderQtyKg: 1000, status: 'In Production' };
+  const ship237 = {
+    id: 'PL-237',
+    dispatchId: 'PL-237',
+    orderId: 'ORD-2026-237',
+    jobName: 'Chocovalley Double Dairy Inner',
+    packingStatus: 'Finalised',
+    totalNetWeightKg: 2785.55,
+    items: [{ barcodeId: 'FG-237', jobName: 'Chocovalley Double Dairy Inner', netWeightKg: 2785.55, unit: 'Kg' }]
+  };
+  const decision = evaluateOrderAutoClose({
+    order: o276,
+    orders: [o237, o276],
+    shipments: [ship237],
+    settings: { enabled: true, dispatchPct: 95 }
+  });
+  assert.equal(decision.action, 'none');
+  assert.equal(decision.changed, false);
+  assert.equal(decision.order.status, 'In Production');
 });
