@@ -181,6 +181,7 @@ import {
   ORDER_CLOSE_DISPATCH_SETTING
 } from './utils/orderAutoClose';
 import { cleanOrderIdToken, recordBelongsToOrder } from './utils/jobRouting';
+import { matchPackingOrder } from './utils/packingListPrint';
 import { alertOrderSaveError } from './utils/alertOnce';
 import { recordsAfterDataLoad } from './utils/loadedRecords';
 import { reportBackgroundFailure } from './utils/backgroundFailure';
@@ -4049,12 +4050,12 @@ export default function App() {
     const isEngraving = (cyl.status || '').toLowerCase().includes('engraving');
     if (!isEngraving) return;
 
-    const targetJob = (cyl.jobName || '').trim().toLowerCase();
+    const targetOrderId = cleanOrderIdToken(cyl.orderId || cyl.order_id);
     const targetSku = (cyl.sku || '').trim().toLowerCase();
 
     const existingOrder = (orders || []).find(o =>
-      (o.cylinderDetails && o.cylinderDetails.sku && o.cylinderDetails.sku.trim().toLowerCase() === targetSku) ||
-      (o.jobName && targetJob && o.jobName.trim().toLowerCase() === targetJob)
+      (targetOrderId && cleanOrderIdToken(o?.id) === targetOrderId) ||
+      (targetSku && o?.cylinderDetails?.sku && o.cylinderDetails.sku.trim().toLowerCase() === targetSku)
     );
 
     if (!existingOrder) {
@@ -4465,9 +4466,9 @@ export default function App() {
     let nextChallans = deliveryChallans;
     try {
       const linked = syncChallansForShipment(shipmentToSave, deliveryChallans, {
-        rateFor: (jobName) => {
+        rateFor: (jobName, orderId) => {
           const matchedJm = (jobMasters || []).find((job) => String(job.jobName || '').split(' ||| ')[0] === jobName);
-          const matchedOrder = (orders || []).find((order) => String(order.jobName || '').split(' ||| ')[0] === jobName);
+          const matchedOrder = matchPackingOrder(orders, { orderId: orderId || shipmentToSave.orderId, jobName });
           return Number(matchedJm?.sellingPricePerKg || matchedOrder?.rate || matchedOrder?.sellingPricePerKg || 0);
         }
       });

@@ -177,6 +177,7 @@ test('a sale challan moves a slitting job to dispatch or balance dispatch pendin
   const records = [{ orderId: 'ORD-SLIT', qtySlitting: '1100' }];
   assert.equal(getOrderStageInfo(order, slitting, records).stage, 'Slitting & Rewinding');
   const over = getOrderStageInfo(order, [], records, {
+    orders: [order],
     challans: [{ id: 'DC-K', jobName: 'Kasa Creamy Donuts', challanNature: 'Sale of Goods', items: [{ quantity: 1137.1, unit: 'Kg' }] }],
     shipments: [],
     settings: { enabled: true, dispatchPct: 95 },
@@ -184,6 +185,7 @@ test('a sale challan moves a slitting job to dispatch or balance dispatch pendin
   assert.equal(over.stage, 'Completed');
   assert.match(over.stageLabel, /Completed/);
   const heldByStock = getOrderStageInfo(order, slitting, records, {
+    orders: [order],
     challans: [{ id: 'DC-K', jobName: 'Kasa Creamy Donuts', challanNature: 'Sale of Goods', items: [{ quantity: 1137.1, unit: 'Kg' }] }],
     shipments: [],
     settings: { enabled: true, dispatchPct: 95 },

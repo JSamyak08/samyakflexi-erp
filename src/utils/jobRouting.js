@@ -65,11 +65,43 @@ export function findOrderByRecordStrict(orders = [], record = {}, options = {}) 
   return findUniqueOrderByJobName(orders, record.jobName || record.job_name, options);
 }
 
+export function batchCodeMatchesOrderId(batchCode, orderId) {
+  const batch = String(batchCode || '').trim().toLowerCase();
+  const oId = cleanOrderIdToken(orderId);
+  if (!batch || !oId) return false;
+  const escaped = oId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[-_])${escaped}(?=$|[-_])(?![0-9])`).test(batch);
+}
+
+export function resolveDispatchOrderChoice(orders = [], { orderId = '', jobName = '' } = {}) {
+  const cleanId = cleanOrderIdToken(orderId);
+  if (cleanId) {
+    const matched = (orders || []).find((order) => order && cleanOrderIdToken(order.id) === cleanId) || null;
+    return { matchedOrder: matched, ambiguous: false, error: '' };
+  }
+  const cleanName = cleanJobText(jobName);
+  if (cleanName) {
+    const matches = (orders || []).filter((order) => order && cleanJobText(order.jobName || order.job_name) === cleanName);
+    if (matches.length > 1) {
+      const displayName = String(jobName || '').split('|||')[0].trim();
+      return {
+        matchedOrder: null,
+        ambiguous: true,
+        error: `More than one order has job name ${displayName}. Pick the order before saving.`
+      };
+    }
+    if (matches.length === 1) {
+      return { matchedOrder: matches[0], ambiguous: false, error: '' };
+    }
+  }
+  return { matchedOrder: null, ambiguous: false, error: '' };
+}
+
 /**
  * Matches a production record, transaction, or SFG/FG lot strictly to an order:
  * 1. If the row carries a usable order_id / orderId, it belongs ONLY to that order.
- * 2. Otherwise (legacy rows without order_id), optional barcode/batch check,
- *    then optional exact jobCode or unique cleaned jobName match (no substring includes()).
+ * 2. Otherwise (legacy rows without order_id), optional whole-token barcode/batch check,
+ *    then optional exact jobCode or unique cleaned jobName match (requires orders or ambiguousNames; fails closed).
  */
 export function recordBelongsToOrder(
   item,
@@ -91,10 +123,8 @@ export function recordBelongsToOrder(
   }
 
   if (includeBatchId) {
-    const itemBatch = String(item.sfgBatchCode || item.barcodeId || item.barcode || item.id || '')
-      .trim()
-      .toLowerCase();
-    if (oId && itemBatch && itemBatch.includes(oId)) {
+    const itemBatch = item.sfgBatchCode || item.barcodeId || item.barcode || item.id || '';
+    if (batchCodeMatchesOrderId(itemBatch, oId)) {
       return true;
     }
   } else if (oId && cleanOrderIdToken(item.id) === oId) {
@@ -115,8 +145,8 @@ export function recordBelongsToOrder(
   if (!oJobName || !itemJobName || oJobName !== itemJobName) return false;
   const ambiguous = ambiguousNames instanceof Set
     ? ambiguousNames
-    : (Array.isArray(orders) ? buildAmbiguousJobNames(orders) : null);
-  return ambiguous ? !ambiguous.has(oJobName) : true;
+    : (Array.isArray(orders) && orders.length > 0 ? buildAmbiguousJobNames(orders) : null);
+  return ambiguous ? !ambiguous.has(oJobName) : false;
 }
 
 /**

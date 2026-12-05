@@ -12,9 +12,8 @@
  *
  * Usage:
  *   SUPABASE_URL=... SUPABASE_ANON_KEY=... npm run check:prod-schema
- *   VITE_SUPABASE_URL=... VITE_SUPABASE_ANON_KEY=... npm run check:prod-schema
+ *   SUPABASE_URL=... SUPABASE_ANON_KEY=... EXTRA_RPCS=made_up_rpc npm run check:prod-schema
  */
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -100,7 +99,7 @@ export const REQUIRED_TABLES = {
   vendors: { columns: ['id', 'name'] },
   cylinders: { columns: ['id', 'sku', 'is_locked'] },
   inventory: { columns: ['id'] },
-  inventory_ledger_entries: { columns: ['id'] },
+  inventory_ledger_entries: { columns: ['id', 'category'] },
   barcode_registry: { columns: ['barcode'] },
   deleted_barcodes: { columns: ['barcode'] },
   job_datasheets: { columns: ['id'] },
@@ -179,31 +178,23 @@ export const REQUIRED_RPCS = {
   record_audit_log: '20261103041322_audit_reads_and_one_print_run.sql'
 };
 
-export function loadEnvFiles(cwd = process.cwd()) {
-  for (const filename of ['.env.local', '.env']) {
-    const filePath = path.join(cwd, filename);
-    if (!fs.existsSync(filePath)) continue;
-    const raw = fs.readFileSync(filePath, 'utf8');
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const eq = trimmed.indexOf('=');
-      if (eq <= 0) continue;
-      const key = trimmed.slice(0, eq).trim();
-      let val = trimmed.slice(eq + 1).trim();
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1);
-      }
-      if (process.env[key] === undefined) {
-        process.env[key] = val;
-      }
-    }
-  }
+export function parseExtraRpcs(raw) {
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : String(raw).split(',');
+  return items
+    .map((item) => String(item || '').trim().replace(/^\/?rpc\//, ''))
+    .filter(Boolean);
 }
 
-export function checkOpenApiSpec(spec, { tables = REQUIRED_TABLES, rpcs = REQUIRED_RPCS } = {}) {
+export function checkOpenApiSpec(spec, { tables = REQUIRED_TABLES, rpcs = REQUIRED_RPCS, extraRpcs = [] } = {}) {
   const definitions = spec?.definitions && typeof spec.definitions === 'object' ? spec.definitions : {};
   const paths = spec?.paths && typeof spec.paths === 'object' ? spec.paths : {};
+  const mergedRpcs = { ...rpcs };
+  for (const extra of parseExtraRpcs(extraRpcs)) {
+    if (!Object.prototype.hasOwnProperty.call(mergedRpcs, extra)) {
+      mergedRpcs[extra] = 'extra RPC (EXTRA_RPCS)';
+    }
+  }
   const missingTables = [];
   const missingColumns = [];
   const missingRpcs = [];
@@ -227,7 +218,7 @@ export function checkOpenApiSpec(spec, { tables = REQUIRED_TABLES, rpcs = REQUIR
     }
   }
 
-  for (const [rpc, hint] of Object.entries(rpcs)) {
+  for (const [rpc, hint] of Object.entries(mergedRpcs)) {
     if (!Object.prototype.hasOwnProperty.call(paths, `/rpc/${rpc}`)) {
       missingRpcs.push({ rpc, hint });
     }
@@ -246,12 +237,20 @@ export async function checkProdSchema({
   supabaseKey,
   fetchFn = globalThis.fetch,
   tables = REQUIRED_TABLES,
-  rpcs = REQUIRED_RPCS
+  rpcs = REQUIRED_RPCS,
+  extraRpcs = []
 } = {}) {
   const url = String(supabaseUrl || '').trim().replace(/\/+$/, '');
   const key = String(supabaseKey || '').trim();
   if (!url || !key) {
-    throw new Error('SUPABASE_URL / VITE_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY / VITE_SUPABASE_ANON_KEY are required.');
+    throw new Error('SUPABASE_URL and SUPABASE_ANON_KEY are required.');
+  }
+
+  const mergedRpcs = { ...rpcs };
+  for (const extra of parseExtraRpcs(extraRpcs)) {
+    if (!Object.prototype.hasOwnProperty.call(mergedRpcs, extra)) {
+      mergedRpcs[extra] = 'extra RPC (EXTRA_RPCS)';
+    }
   }
 
   const headers = {
@@ -260,11 +259,104 @@ export async function checkProdSchema({
     Accept: 'application/json'
   };
 
+  const isNoAccessResponse = (status, body = {}) => (
+    status === 401
+    || status === 403
+    || String(body?.code || '') === '42501'
+    || /permission denied/i.test(`${body?.message || ''} ${body?.details || ''}`)
+  );
+
+  const checks = [];
+  const restrictedTables = [];
+
+  const probeTable = async (table, meta, missingTables, missingColumns) => {
+    const cols = (meta.columns && meta.columns.length > 0 ? meta.columns : ['*']).join(',');
+    const res = await fetchFn(`${url}/rest/v1/${table}?select=${encodeURIComponent(cols)}&limit=0`, {
+      method: 'GET',
+      headers
+    });
+    if (res.ok) {
+      checks.push({ name: table, status: 'exists', httpStatus: res.status || 200 });
+      return;
+    }
+    let body = {};
+    try { body = await res.json(); } catch { /* ignore */ }
+    const msg = `${body?.message || ''} ${body?.details || ''}`;
+    if (isNoAccessResponse(res.status, body)) {
+      restrictedTables.push(table);
+      checks.push({ name: table, status: 'exists-no-access', httpStatus: res.status || 401 });
+    } else if (res.status === 404 || body?.code === 'PGRST205' || /could not find the table/i.test(msg)) {
+      missingTables.push({ table, hint: meta?.migrationHint?._table || null });
+      checks.push({ name: table, status: 'missing', httpStatus: res.status || 404 });
+    } else if (body?.code === 'PGRST204' || /could not find the ['"]?([a-z0-9_]+)['"]? column/i.test(msg)) {
+      const match = msg.match(/could not find the ['"]?([a-z0-9_]+)['"]? column/i);
+      const col = match?.[1] || cols;
+      missingColumns.push({ table, column: col, hint: meta?.migrationHint?.[col] || null });
+      checks.push({ name: `${table}.${col}`, status: 'missing', httpStatus: res.status || 400 });
+    } else {
+      throw new Error(`Unexpected response checking ${table}: HTTP ${res.status} ${msg}`);
+    }
+  };
+
+  const probeRpcOptions = async (rpc, hint, missingRpcs) => {
+    const res = await fetchFn(`${url}/rest/v1/rpc/${rpc}`, { method: 'OPTIONS', headers });
+    const httpStatus = res.status || 0;
+    if (httpStatus === 404) {
+      missingRpcs.push({ rpc, hint });
+      checks.push({ name: `rpc/${rpc}`, status: 'missing', httpStatus });
+    } else if (isNoAccessResponse(httpStatus)) {
+      checks.push({ name: `rpc/${rpc}`, status: 'exists-no-access', httpStatus });
+    } else {
+      checks.push({ name: `rpc/${rpc}`, status: 'exists', httpStatus });
+    }
+  };
+
   const openApiRes = await fetchFn(`${url}/rest/v1/`, { method: 'GET', headers });
   if (openApiRes.ok) {
     const spec = await openApiRes.json();
     if (spec && spec.definitions && spec.paths) {
-      return checkOpenApiSpec(spec, { tables, rpcs });
+      const specStatus = openApiRes.status || 200;
+      const initial = checkOpenApiSpec(spec, { tables, rpcs: mergedRpcs });
+      const missingSet = new Set(initial.missingTables.map((item) => item.table));
+      const missingColsByTable = new Map();
+      for (const colItem of initial.missingColumns) {
+        const list = missingColsByTable.get(colItem.table) || [];
+        list.push(colItem);
+        missingColsByTable.set(colItem.table, list);
+      }
+
+      const missingTables = [];
+      const missingColumns = [...initial.missingColumns];
+      for (const [table, meta] of Object.entries(tables)) {
+        if (missingSet.has(table)) {
+          await probeTable(table, meta, missingTables, missingColumns);
+        } else if (missingColsByTable.has(table)) {
+          for (const colItem of missingColsByTable.get(table)) {
+            checks.push({ name: `${table}.${colItem.column}`, status: 'missing', httpStatus: specStatus });
+          }
+        } else {
+          checks.push({ name: table, status: 'exists', httpStatus: specStatus });
+        }
+      }
+
+      const missingRpcMap = new Map(initial.missingRpcs.map((item) => [item.rpc, item.hint]));
+      const missingRpcs = [];
+      for (const [rpc, hint] of Object.entries(mergedRpcs)) {
+        if (missingRpcMap.has(rpc)) {
+          await probeRpcOptions(rpc, hint, missingRpcs);
+        } else {
+          checks.push({ name: `rpc/${rpc}`, status: 'exists', httpStatus: specStatus });
+        }
+      }
+
+      return {
+        ok: missingTables.length === 0 && missingColumns.length === 0 && missingRpcs.length === 0,
+        missingTables,
+        missingColumns,
+        missingRpcs,
+        restrictedTables,
+        checks
+      };
     }
   }
 
@@ -274,58 +366,48 @@ export async function checkProdSchema({
   const missingRpcs = [];
 
   for (const [table, meta] of Object.entries(tables)) {
-    const cols = (meta.columns && meta.columns.length > 0 ? meta.columns : ['*']).join(',');
-    const res = await fetchFn(`${url}/rest/v1/${table}?select=${encodeURIComponent(cols)}&limit=0`, {
-      method: 'GET',
-      headers
-    });
-    if (res.ok) continue;
-    let body = {};
-    try { body = await res.json(); } catch { /* ignore */ }
-    const msg = `${body?.message || ''} ${body?.details || ''}`;
-    if (res.status === 404 || body?.code === 'PGRST205' || /could not find the table/i.test(msg)) {
-      missingTables.push({ table, hint: meta?.migrationHint?._table || null });
-    } else if (body?.code === 'PGRST204' || /could not find the ['"]?([a-z0-9_]+)['"]? column/i.test(msg)) {
-      const match = msg.match(/could not find the ['"]?([a-z0-9_]+)['"]? column/i);
-      const col = match?.[1] || cols;
-      missingColumns.push({ table, column: col, hint: meta?.migrationHint?.[col] || null });
-    } else {
-      throw new Error(`Unexpected response checking ${table}: HTTP ${res.status} ${msg}`);
-    }
+    await probeTable(table, meta, missingTables, missingColumns);
   }
 
-  for (const [rpc, hint] of Object.entries(rpcs)) {
-    const res = await fetchFn(`${url}/rest/v1/rpc/${rpc}`, { method: 'OPTIONS', headers });
-    if (res.status === 404) {
-      missingRpcs.push({ rpc, hint });
-    }
+  for (const [rpc, hint] of Object.entries(mergedRpcs)) {
+    await probeRpcOptions(rpc, hint, missingRpcs);
   }
 
   return {
     ok: missingTables.length === 0 && missingColumns.length === 0 && missingRpcs.length === 0,
     missingTables,
     missingColumns,
-    missingRpcs
+    missingRpcs,
+    restrictedTables,
+    checks
   };
 }
 
 async function main() {
-  loadEnvFiles();
-  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY;
+  const url = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_ANON_KEY;
   if (!url || !key) {
-    console.error('Error: set SUPABASE_URL (or VITE_SUPABASE_URL) and SUPABASE_SERVICE_ROLE_KEY / VITE_SUPABASE_ANON_KEY.');
+    console.error('Error: set SUPABASE_URL and SUPABASE_ANON_KEY (reads env only).');
     process.exit(1);
   }
-  const result = await checkProdSchema({ supabaseUrl: url, supabaseKey: key });
+  const result = await checkProdSchema({
+    supabaseUrl: url,
+    supabaseKey: key,
+    extraRpcs: process.env.EXTRA_RPCS || ''
+  });
+  for (const check of result.checks || []) {
+    console.log(`${check.name} | ${check.status} | ${check.httpStatus}`);
+  }
+  const restrictedCount = result.restrictedTables?.length || 0;
+  const restrictedNote = restrictedCount > 0 ? ` (${restrictedCount} exists, no anon access)` : '';
   if (result.ok) {
     console.log(
-      `Schema check PASSED for ${url}: ${Object.keys(REQUIRED_TABLES).length} tables and ${Object.keys(REQUIRED_RPCS).length} RPCs verified.`
+      `Schema check PASSED for ${url}: ${Object.keys(REQUIRED_TABLES).length} tables and ${Object.keys(REQUIRED_RPCS).length} RPCs verified${restrictedNote}.`
     );
     return;
   }
 
-  console.error(`Schema check FAILED for ${url}:`);
+  console.error(`Schema check FAILED for ${url}${restrictedNote}:`);
   for (const item of result.missingTables) {
     console.error(`  - Missing table: ${item.table}${item.hint ? ` (migration: ${item.hint})` : ''}`);
   }

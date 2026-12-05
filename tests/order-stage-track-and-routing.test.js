@@ -138,10 +138,10 @@ test('Part 1: own order_id advances stage cleanly and legacy row without order_i
   assert.equal(ownInfo.stage, 'Printing (Pass 1)');
   assert.equal(ownInfo.stageIndex, 1);
 
-  // Legacy record with NO order_id and '|||' metadata suffix on exact jobName
+  // Legacy record with NO order_id and '|||' metadata suffix on exact jobName (requires orders list)
   const legacyNameInfo = getOrderStageInfo(order, [], [
     { id: 'REC-OLD-1', jobName: '  masala sev standy ||| {"notes":"legacy"} ', qtyLaminationL1: '250' },
-  ]);
+  ], { orders: [order] });
   assert.equal(legacyNameInfo.stage, 'Lamination (Pass 1)');
   assert.equal(legacyNameInfo.stageIndex, 2);
 

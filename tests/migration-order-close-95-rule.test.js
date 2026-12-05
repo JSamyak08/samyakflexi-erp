@@ -24,7 +24,7 @@ const close95Sql = fs.readFileSync(
   'utf8'
 );
 const strictSql = fs.readFileSync(
-  new URL('../supabase/migrations/20261208100000_strict_order_matching.sql', import.meta.url),
+  new URL('../supabase/migrations/20261205120000_strict_order_matching.sql', import.meta.url),
   'utf8'
 );
 const manualReportSql = fs.readFileSync(

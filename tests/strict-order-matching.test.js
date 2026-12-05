@@ -9,6 +9,7 @@ import {
   planAutoCloseUpdates,
   remainingStockForOrder,
 } from '../src/utils/orderAutoClose.js';
+import { itemsForShipment } from '../src/utils/deliveryChallanGuard.js';
 import {
   activeSaleChallansForOrder,
   dispatchMeetsLowerBound,
@@ -19,7 +20,8 @@ import {
 } from '../src/utils/deliveryChallanGuard.js';
 import { dispatchQuantityKg, planJobWastage } from '../src/utils/jobWastage.js';
 import { getOrderStageInfo } from '../src/factoryStore.js';
-import { findOrderByRecordStrict, recordBelongsToOrder } from '../src/utils/jobRouting.js';
+import { findOrderByRecordStrict, recordBelongsToOrder, resolveDispatchOrderChoice } from '../src/utils/jobRouting.js';
+import { buildOrderReportRows } from '../src/utils/orderCsvReport.js';
 import { matchPackingOrder } from '../src/utils/packingListPrint.js';
 import { planDispatchRollDeductions, planDispatchSfgDeductions } from '../src/services/guardedWrite.js';
 import { buildYieldReconciliation } from '../src/utils/yieldReconciliation.js';
@@ -30,6 +32,7 @@ import {
   REQUIRED_TABLES,
   checkOpenApiSpec,
   checkProdSchema,
+  parseExtraRpcs,
 } from '../scripts/check-prod-schema.mjs';
 
 const dcOnceSql = fs.readFileSync(
@@ -37,7 +40,7 @@ const dcOnceSql = fs.readFileSync(
   'utf8'
 );
 const strictSql = fs.readFileSync(
-  new URL('../supabase/migrations/20261208100000_strict_order_matching.sql', import.meta.url),
+  new URL('../supabase/migrations/20261205120000_strict_order_matching.sql', import.meta.url),
   'utf8'
 );
 
@@ -410,16 +413,238 @@ test('5 & 6 PO schema error translation and read-only pre-deploy schema checker'
   assert.deepEqual(broken.missingColumns.map((m) => `${m.table}.${m.column}`), ['purchase_orders.indent_date']);
   assert.deepEqual(broken.missingRpcs.map((m) => m.rpc), ['allocate_indent_number']);
 
-  // Read-only fetch Check (verifies only GET methods are sent against /rest/v1/)
+  // Read-only fetch Check (OpenAPI missing table/RPC falls back to read-only GET/OPTIONS; never writes)
   const methods = [];
   const res = await checkProdSchema({
     supabaseUrl: 'https://example.supabase.co',
     supabaseKey: 'anon-key',
-    fetchFn: async (_url, init) => {
+    fetchFn: async (targetUrl, init) => {
       methods.push(init.method);
+      if (init.method === 'OPTIONS') {
+        return { ok: false, status: targetUrl.includes('allocate_indent_number') ? 404 : 200, json: async () => ({}) };
+      }
       return { ok: true, json: async () => ({ definitions, paths }) };
     },
   });
   assert.equal(res.ok, false);
-  assert.deepEqual(methods, ['GET']);
+  assert.equal(methods[0], 'GET');
+  assert.deepEqual(res.missingRpcs.map((m) => m.rpc), ['allocate_indent_number']);
+});
+
+test('Q1 fail-closed name matching & orderCsvReport caller forwarding', () => {
+  const recSameName = { id: 'PR-X', orderId: '', jobName: 'Unique Coffee Pouch', qtySlitting: '200' };
+  const unique = { id: 'ORD-UNIQ', jobName: 'Unique Coffee Pouch', orderQtyKg: 300, status: 'In Production' };
+
+  // With no orders list and no ambiguousNames, name match fails CLOSED
+  assert.equal(recordBelongsToOrder(recSameName, unique, { matchJobCode: false }), false);
+  assert.equal(recordBelongsToOrder(recSameName, unique, { matchJobCode: false, orders: [] }), false);
+  assert.equal(recordBelongsToOrder(recSameName, unique, { matchJobCode: false, orders: [unique] }), true);
+
+  // orderAutoClose fails CLOSED with no orders / empty orders list
+  const unnamedDoc = { id: 'DC-UNIQ', challanNature: 'Sale of Goods', jobName: 'Unique Coffee Pouch', items: [{ quantity: 300, unit: 'Kg' }] };
+  assert.equal(dispatchedKgForOrder(unique, [unnamedDoc], []).kg, 0);
+  assert.equal(dispatchedKgForOrder(unique, [unnamedDoc], [], { orders: [] }).kg, 0);
+  assert.equal(dispatchedKgForOrder(unique, [unnamedDoc], [], { orders: [unique] }).kg, 300);
+
+  // orderCsvReport passes non-empty includeOrders/orders through even when options.orders is []
+  const rows = buildOrderReportRows({
+    orders: [],
+    includeOrders: [unique],
+    productionRecords: [recSameName],
+    deliveryChallans: [],
+    dispatchShipments: [],
+    sfgGoods: [],
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]['Current Stage'], 'Slitting & Rewinding');
+  assert.equal(rows[0]['Stage Qty Produced (kg)'], 200);
+});
+
+test('Q2 whole-token batch match prevents ORD-2026-27 from matching ORD-2026-276 batches', () => {
+  const ord27 = { id: 'ORD-2026-27', jobName: 'Alpha Pack' };
+  const matchOpts = { matchJobName: false, matchJobCode: false, includeBatchId: true };
+
+  assert.equal(recordBelongsToOrder({ sfgBatchCode: 'SFG-ORD-2026-276-R1' }, ord27, matchOpts), false);
+  assert.equal(recordBelongsToOrder({ sfgBatchCode: 'SFG-ORD-2026-276' }, ord27, matchOpts), false);
+  assert.equal(recordBelongsToOrder({ sfgBatchCode: 'SFG-ORD-2026-270-1' }, ord27, matchOpts), false);
+  assert.equal(recordBelongsToOrder({ sfgBatchCode: 'ORD-2026-27' }, ord27, matchOpts), true);
+  assert.equal(recordBelongsToOrder({ sfgBatchCode: 'SFG-ORD-2026-27-R1' }, ord27, matchOpts), true);
+  assert.equal(recordBelongsToOrder({ sfgBatchCode: 'SFG-ORD-2026-27_01' }, ord27, matchOpts), true);
+  assert.equal(recordBelongsToOrder({ sfgBatchCode: 'SFG-ORD-2026-27-1' }, ord27, matchOpts), true);
+});
+
+test('Q3, Q4, Q11, Q12 challan rate by orderId, inventory ambiguous block, exact JMD history, and cylinder orderId lookup', () => {
+  const orders = [
+    { ...ord237, rate: 210, sellingPricePerKg: 210 },
+    { ...ord276, rate: 340, sellingPricePerKg: 340 },
+  ];
+
+  // Q3: itemsForShipment forwards group.orderId to rateFor(jobName, orderId)
+  const items = itemsForShipment(
+    {
+      dispatchId: 'PL-276-RATE',
+      orderId: 'ORD-2026-276',
+      jobName: JOB_NAME,
+      items: [{ jobName: JOB_NAME, orderId: 'ORD-2026-276', netWeightKg: 100, grossWeightKg: 105 }],
+    },
+    {
+      rateFor: (jobName, orderId) => {
+        const matched = matchPackingOrder(orders, { orderId, jobName });
+        return Number(matched?.rate || matched?.sellingPricePerKg || 0);
+      },
+    }
+  );
+  assert.equal(items[0].rate, 340);
+  assert.equal(items[0].amount, 34000);
+
+  // Q4: ambiguous jobName with no order picked blocks allocateOrderIdFromServer
+  const ambigRes = resolveDispatchOrderChoice(orders, { orderId: '', jobName: JOB_NAME });
+  assert.equal(ambigRes.ambiguous, true);
+  assert.equal(ambigRes.error, `More than one order has job name ${JOB_NAME}. Pick the order before saving.`);
+  assert.equal(ambigRes.matchedOrder, null);
+  assert.equal(resolveDispatchOrderChoice(orders, { orderId: 'ORD-2026-276', jobName: JOB_NAME }).matchedOrder?.id, 'ORD-2026-276');
+
+  const invSrc = fs.readFileSync(new URL('../src/components/InventoryManagement.jsx', import.meta.url), 'utf8');
+  assert.match(invSrc, /resolveDispatchOrderChoice/);
+
+  // Q11: JobMasterDirectory history uses cleanJobText exact match, not substring includes
+  const jmdSrc = fs.readFileSync(new URL('../src/components/JobMasterDirectory.jsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(jmdSrc, /r\.jobName\.includes\(job\.jobName\)/);
+  assert.match(jmdSrc, /cleanJobText\(r\.jobName\) === targetName/);
+
+  // Q12: App.jsx syncCylinderToOrderManagement uses orderId/sku, not o.jobName === targetJob
+  const appSrc = fs.readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
+  assert.match(appSrc, /matchPackingOrder\(orders, \{ orderId: orderId \|\| shipmentToSave\.orderId, jobName \}\)/);
+  const cylFn = appSrc.slice(
+    appSrc.indexOf('const syncCylinderToOrderManagement'),
+    appSrc.indexOf('const handleAddCylinder')
+  );
+  assert.doesNotMatch(cylFn, /targetJob/);
+  assert.match(cylFn, /targetOrderId/);
+});
+
+test('Q7 guard_delivery_challan_write trigger allows 276 when 237 has 2 Sale challans, blocks 3rd on 237, and ignores ambiguous blank-orderId challan', async () => {
+  const db = await createStrictDb();
+  await db.exec(`
+    INSERT INTO public.orders (id, job_name, client_name, order_qty_kg, status) VALUES
+      ('ORD-2026-237', 'Chocovalley Double Dairy Inner', 'Choco', 2500, 'In Production'),
+      ('ORD-2026-276', 'Chocovalley Double Dairy Inner', 'Choco', 1000, 'In Production');
+    INSERT INTO public.dispatch_shipments (id, dispatch_id, order_id, job_name, packing_status, total_net_weight_kg, items) VALUES
+      ('PL-237-1', 'PL-237-1', 'ORD-2026-237', 'Chocovalley Double Dairy Inner', 'Finalised', 1200, '[{"orderId":"ORD-2026-237","netWeightKg":1200}]'::jsonb),
+      ('PL-237-2', 'PL-237-2', 'ORD-2026-237', 'Chocovalley Double Dairy Inner', 'Finalised', 1100, '[{"orderId":"ORD-2026-237","netWeightKg":1100}]'::jsonb);
+  `);
+
+  // First two Sale challans on ORD-2026-237 total 2000 / 2500 (80%, below 90% close band so balance allowed)
+  await db.exec(`
+    UPDATE public.dispatch_shipments SET total_net_weight_kg = 800, items = '[{"orderId":"ORD-2026-237","netWeightKg":800}]'::jsonb WHERE id = 'PL-237-2';
+    INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload) VALUES
+      ('DC-237-1', 'SIL/DC/26-27/1', 'Sale of Goods', '{"challanNature":"Sale of Goods","orderId":"ORD-2026-237","jobName":"Chocovalley Double Dairy Inner","linkedPackingListIds":["PL-237-1"],"items":[{"orderId":"ORD-2026-237","quantity":1200,"unit":"Kg","packingListId":"PL-237-1"}]}'::jsonb),
+      ('DC-237-2', 'SIL/DC/26-27/2', 'Sale of Goods', '{"challanNature":"Sale of Goods","orderId":"ORD-2026-237","jobName":"Chocovalley Double Dairy Inner","linkedPackingListIds":["PL-237-2"],"items":[{"orderId":"ORD-2026-237","quantity":800,"unit":"Kg","packingListId":"PL-237-2"}]}'::jsonb);
+  `);
+
+  // Third Sale challan for ORD-2026-237 is BLOCKED by guard_delivery_challan_write trigger
+  await assert.rejects(
+    () => db.exec(`
+      INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload) VALUES
+        ('DC-237-3', 'SIL/DC/26-27/3', 'Sale of Goods', '{"challanNature":"Sale of Goods","orderId":"ORD-2026-237","jobName":"Chocovalley Double Dairy Inner","items":[{"orderId":"ORD-2026-237","quantity":100,"unit":"Kg"}]}'::jsonb);
+    `),
+    /already has two Sale of Goods delivery challans/i
+  );
+
+  // Blank-orderId challan with ambiguous name covers NO orders
+  const coveredAmb = await db.query(`
+    SELECT * FROM private.orders_covered_by_document('{"challanNature":"Sale of Goods","jobName":"Chocovalley Double Dairy Inner","items":[{"jobName":"Chocovalley Double Dairy Inner","quantity":500,"unit":"Kg"}]}'::jsonb)
+  `);
+  assert.deepEqual(coveredAmb.rows, []);
+
+  // Even inserting that blank-orderId ambiguous challan does not touch 276 or block 276's Sale challan
+  await db.exec(`
+    INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload) VALUES
+      ('DC-AMB', 'SIL/DC/26-27/99', 'Sale of Goods', '{"challanNature":"Sale of Goods","jobName":"Chocovalley Double Dairy Inner","items":[{"jobName":"Chocovalley Double Dairy Inner","quantity":500,"unit":"Kg"}]}'::jsonb);
+  `);
+
+  // Sale challan for ORD-2026-276 is ALLOWED
+  await db.exec(`
+    INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload) VALUES
+      ('DC-276-1', 'SIL/DC/26-27/100', 'Sale of Goods', '{"challanNature":"Sale of Goods","orderId":"ORD-2026-276","jobName":"Chocovalley Double Dairy Inner","items":[{"orderId":"ORD-2026-276","quantity":300,"unit":"Kg"}]}'::jsonb);
+  `);
+
+  const o276 = await db.query(`SELECT status FROM public.orders WHERE id = 'ORD-2026-276'`);
+  assert.equal(o276.rows[0].status, 'Balance Dispatch Pending');
+  await db.close();
+});
+
+test('Q8 & Q9(a)(b)(d) PO error 42883 non-RPC stays untouched, anon-only schema check handles 401/403/42501 & checks inventory_ledger_entries.category', () => {
+  // Q8: 42883 from a table context (e.g. purchase_orders trigger) must NOT say "RPC purchase_orders is missing"
+  const triggerErr = { code: '42883', message: 'function private.some_helper() does not exist' };
+  const passthrough = translatePurchaseOrderSchemaError(triggerErr, 'purchase_orders');
+  assert.equal(passthrough, triggerErr);
+  assert.doesNotMatch(passthrough.message, /RPC purchase_orders is missing/);
+
+  const rpcErr = translatePurchaseOrderSchemaError({ code: '42883', message: 'function public.allocate_indent_number() does not exist' }, 'allocate_indent_number');
+  assert.match(rpcErr.message, /database RPC allocate_indent_number is missing/);
+
+  // Q9(a)(d): no service-role references, no .env reading, env-only SUPABASE_URL/SUPABASE_ANON_KEY + EXTRA_RPCS
+  const scriptSrc = fs.readFileSync(new URL('../scripts/check-prod-schema.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(scriptSrc, /SUPABASE_SERVICE_ROLE_KEY/);
+  assert.doesNotMatch(scriptSrc, /VITE_SUPABASE_URL|VITE_SUPABASE_ANON_KEY|loadEnvFiles/);
+  assert.deepEqual(parseExtraRpcs(' made_up_one , /rpc/made_up_two ,, '), ['made_up_one', 'made_up_two']);
+  const readmeSrc = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  assert.match(readmeSrc, /SUPABASE_ANON_KEY/);
+  assert.doesNotMatch(readmeSrc, /anon or service key/);
+  assert.ok(REQUIRED_TABLES.inventory_ledger_entries.columns.includes('category'));
+});
+
+test('Q9(b) checkProdSchema treats 401/403/42501 as exists-no-access, supports EXTRA_RPCS, and returns per-check statuses', async () => {
+  const definitions = Object.fromEntries(
+    Object.entries(REQUIRED_TABLES).map(([t, meta]) => [
+      t,
+      { properties: Object.fromEntries((meta.columns || []).map((c) => [c, { type: 'text' }])) },
+    ])
+  );
+  // Hide audit_logs and users from OpenAPI spec as PostgREST does for anon
+  delete definitions.audit_logs;
+  delete definitions.users;
+  const paths = Object.fromEntries(Object.keys(REQUIRED_RPCS).map((rpc) => [`/rpc/${rpc}`, {}]));
+
+  const res = await checkProdSchema({
+    supabaseUrl: 'https://example.supabase.co',
+    supabaseKey: 'anon-key',
+    extraRpcs: 'made_up_rpc_xyz',
+    fetchFn: async (targetUrl, init) => {
+      if (targetUrl.endsWith('/rest/v1/') && init.method === 'GET') {
+        return { ok: true, status: 200, json: async () => ({ definitions, paths }) };
+      }
+      if (targetUrl.includes('/rest/v1/audit_logs')) {
+        return { ok: false, status: 401, json: async () => ({ code: '42501', message: 'permission denied for table audit_logs' }) };
+      }
+      if (targetUrl.includes('/rest/v1/users')) {
+        return { ok: false, status: 403, json: async () => ({ message: 'permission denied' }) };
+      }
+      if (targetUrl.includes('/rest/v1/rpc/made_up_rpc_xyz') && init.method === 'OPTIONS') {
+        return { ok: false, status: 404, json: async () => ({}) };
+      }
+      return { ok: true, status: 200, json: async () => ([]) };
+    },
+  });
+  assert.equal(res.ok, false);
+  assert.deepEqual(res.missingTables, []);
+  assert.deepEqual(res.restrictedTables.sort(), ['audit_logs', 'users']);
+  assert.deepEqual(res.missingRpcs.map((r) => r.rpc), ['made_up_rpc_xyz']);
+  assert.deepEqual(
+    res.checks.find((c) => c.name === 'audit_logs'),
+    { name: 'audit_logs', status: 'exists-no-access', httpStatus: 401 }
+  );
+  assert.deepEqual(
+    res.checks.find((c) => c.name === 'users'),
+    { name: 'users', status: 'exists-no-access', httpStatus: 403 }
+  );
+  assert.deepEqual(
+    res.checks.find((c) => c.name === 'rpc/made_up_rpc_xyz'),
+    { name: 'rpc/made_up_rpc_xyz', status: 'missing', httpStatus: 404 }
+  );
+  assert.deepEqual(
+    res.checks.find((c) => c.name === 'purchase_orders'),
+    { name: 'purchase_orders', status: 'exists', httpStatus: 200 }
+  );
 });

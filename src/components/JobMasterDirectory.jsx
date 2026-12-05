@@ -3,6 +3,7 @@ import { formatPlantDate } from '../utils/dbDates';
 import SearchableSelect from './SearchableSelect';
 import TablePagination, { usePagination } from './TablePagination';
 import { allocateJobMasterIds } from '../utils/jobMasterId';
+import { cleanJobText } from '../utils/jobRouting';
 import { cylindersLinkedToJobMaster, skuWhenLinkingCylinder } from '../utils/jobMasterLink';
 import { allocateCylinderSkusFromServer, allocateJobMasterIdsFromServer, releaseCylinderSkuReservation } from '../services/supabaseDataService';
 import { reportBackgroundFailure } from '../utils/backgroundFailure';
@@ -1237,10 +1238,10 @@ export default function JobMasterDirectory({
 
   const getJobProductionRecords = (job) => {
     if (!job || !productionRecords) return [];
-    return productionRecords.filter(r => 
-      r.jobName === job.jobName || 
-      r.orderId === job.skuCode ||
-      (r.jobName && r.jobName.includes(job.jobName))
+    const targetName = cleanJobText(job.jobName);
+    return productionRecords.filter(r =>
+      (targetName && cleanJobText(r.jobName) === targetName) ||
+      (job.skuCode && r.orderId === job.skuCode)
     );
   };
 
