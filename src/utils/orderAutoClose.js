@@ -28,15 +28,17 @@ export const ORDER_CLOSE_DISPATCH_SETTING = 'order_close_dispatch_pct';
 export const STOCK_DUST_KG = 0.05;
 export const ORDER_CLOSED_STOCK_FLAG = 'Order closed';
 export const NON_PENDING_STOCK_STATUSES = [
-  'Dispatched',
-  'Fully Consumed',
-  'Consumed',
-  'Reversed',
-  'Reverted',
-  'Scrapped'
+  'dispatched',
+  'fully consumed',
+  'consumed',
+  'reversed',
+  'reverted',
+  'scrapped'
 ];
 
 const NON_PENDING_STOCK_STATUS_SET = new Set(NON_PENDING_STOCK_STATUSES);
+
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
 export function isAdminRole(roleOrUser) {
   return rawRoleNames(roleOrUser).includes('Admin');
@@ -47,6 +49,9 @@ export function cleanJobName(name) {
 }
 
 function clampDispatchPct(value) {
+  if (value === null || value === undefined || typeof value === 'boolean' || String(value).trim() === '') {
+    return ORDER_CLOSE_DISPATCH_PCT;
+  }
   const num = Number(value);
   if (!Number.isFinite(num) || num <= 0) return ORDER_CLOSE_DISPATCH_PCT;
   return Math.min(ORDER_CLOSE_DISPATCH_MAX_PCT, Math.max(ORDER_CLOSE_DISPATCH_MIN_PCT, num));
@@ -189,17 +194,17 @@ export function remainingStockForOrder(order, sfgGoods = []) {
   (sfgGoods || []).forEach((item) => {
     if (!stockMatchesStrict(order, item)) return;
     if (isSfgLotBarcode(item)) return;
-    const status = String(item?.status || '').trim();
+    const status = String(item?.status || '').trim().toLowerCase();
     if (NON_PENDING_STOCK_STATUS_SET.has(status)) return;
     const kg = availableKg(item);
     if (!(kg > STOCK_DUST_KG)) return;
     if (isFgLot(item)) fgKg += kg;
     else sfgKg += kg;
   });
-  const pendingKg = sfgKg + fgKg;
+  const pendingKg = round2(sfgKg + fgKg);
   return {
-    sfgKg,
-    fgKg,
+    sfgKg: round2(sfgKg),
+    fgKg: round2(fgKg),
     pendingKg,
     hasLeftover: pendingKg > STOCK_DUST_KG
   };
@@ -213,12 +218,22 @@ function unchanged(order, reason) {
   return { action: 'none', changed: false, order, audit: null, reason };
 }
 
+function sameCloseKg(a, b) {
+  const aMissing = a === null || a === undefined || a === '';
+  const bMissing = b === null || b === undefined || b === '';
+  if (aMissing && bMissing) return true;
+  if (aMissing || bMissing) return false;
+  const numA = round2(a);
+  const numB = round2(b);
+  return Number.isFinite(numA) && Number.isFinite(numB) && Math.abs(numA - numB) <= 0.01;
+}
+
 function sameClose(order, next) {
   return order.status === next.status
     && (order.closeMode || null) === (next.closeMode || null)
     && (order.overDispatchWarning || null) === (next.overDispatchWarning || null)
     && (order.closedBy || null) === (next.closedBy || null)
-    && (order.closeDispatchedKg ?? order.close_dispatched_kg ?? null) === (next.closeDispatchedKg ?? null);
+    && sameCloseKg(order.closeDispatchedKg ?? order.close_dispatched_kg ?? order.jobDetails?.closeDispatchedKg ?? null, next.closeDispatchedKg ?? null);
 }
 
 export function evaluateOrderAutoClose({
@@ -243,14 +258,15 @@ export function evaluateOrderAutoClose({
 
   const orderQty = Number(order.orderQtyKg) || 0;
   const dispatched = dispatchedKgForOrder(order, challans, shipments);
+  const dispatchedKg = round2(dispatched.kg);
   const remaining = remainingStockForOrder(order, sfgGoods);
   const threshold = config.dispatchPct / 100;
-  const ratio = orderQty > 0 ? dispatched.kg / orderQty : null;
+  const ratio = orderQty > 0 ? dispatchedKg / orderQty : null;
   const aboveThreshold = Boolean(
     dispatched.hasDocument && orderQty > 0 && ratio !== null && ratio > threshold
   );
   const qualifies = aboveThreshold && !remaining.hasLeftover;
-  const closeReason = `Dispatched ${dispatched.kg} kg is above ${config.dispatchPct}% of order quantity ${orderQty} kg with no pending SFG/FG stock.`;
+  const closeReason = `Dispatched ${dispatchedKg.toFixed(2)} kg is above ${config.dispatchPct}% of order quantity ${orderQty.toFixed(2)} kg with no pending SFG/FG stock.`;
 
   if (qualifies) {
     const next = {
@@ -261,7 +277,7 @@ export function evaluateOrderAutoClose({
       closedBy: 'auto-close',
       closedAt: order.closeMode === 'auto' && order.closedAt ? order.closedAt : now,
       closeReason,
-      closeDispatchedKg: dispatched.kg,
+      closeDispatchedKg: dispatchedKg,
       overDispatchWarning: null
     };
     if (sameClose(order, next)) return unchanged(order, 'already-auto-closed');
@@ -276,13 +292,14 @@ export function evaluateOrderAutoClose({
 
   if (order.status === 'Completed' && order.closeMode === 'auto') {
     const recordedAtClose = order.closeDispatchedKg ?? order.close_dispatched_kg ?? order.jobDetails?.closeDispatchedKg;
-    const droppedSinceClose = recordedAtClose !== null && recordedAtClose !== undefined
-      ? dispatched.kg < Number(recordedAtClose)
-      : !aboveThreshold;
+    if (recordedAtClose === null || recordedAtClose === undefined || recordedAtClose === '') {
+      return unchanged(order, 'auto-closed-no-recorded-kg');
+    }
+    const droppedSinceClose = round2(dispatched.kg) < round2(recordedAtClose) - 0.01;
     if (!droppedSinceClose) {
       return unchanged(order, 'auto-closed-dispatch-not-dropped');
     }
-    const nextStatus = dispatched.kg > 0 ? BALANCE_DISPATCH_PENDING : 'In Production';
+    const nextStatus = dispatchedKg > 0 ? BALANCE_DISPATCH_PENDING : 'In Production';
     const next = {
       ...order,
       status: nextStatus,
@@ -303,14 +320,14 @@ export function evaluateOrderAutoClose({
     };
   }
 
-  const hasUnqualifiedDispatch = dispatched.kg > 0 && orderQty > 0;
+  const hasUnqualifiedDispatch = dispatchedKg > 0 && orderQty > 0;
   if (hasUnqualifiedDispatch && order.status !== 'On Hold' && order.status !== BALANCE_DISPATCH_PENDING) {
     const next = { ...order, status: BALANCE_DISPATCH_PENDING, overDispatchWarning: null };
     return {
       action: 'partial',
       changed: true,
       order: next,
-      audit: `Order ${order.id} stays open as Balance Dispatch Pending (${dispatched.kg} kg of ${orderQty} kg).`,
+      audit: `Order ${order.id} stays open as Balance Dispatch Pending (${dispatchedKg} kg of ${orderQty} kg).`,
       reason: 'pending-dispatch-or-stock'
     };
   }
@@ -386,6 +403,7 @@ export function buildManualReopen(order, { user, reason, now = new Date().toISOS
     closedBy: null,
     closedAt: null,
     closeReason: null,
+    closeDispatchedKg: null,
     reopenedBy: actor,
     reopenedAt: now,
     reopenReason: text
@@ -408,6 +426,12 @@ export function manualCloseGuard(previous, next, user) {
     return 'Only Admin can reopen a manually closed order.';
   }
   return '';
+}
+
+export function canShowAdminClose(order, user) {
+  if (!order || !isAdminRole(user)) return false;
+  if (isCylinderOrder(order)) return false;
+  return order.status !== 'Completed' && order.status !== 'Cancelled';
 }
 
 export function reopenWarningMessage(orderId) {

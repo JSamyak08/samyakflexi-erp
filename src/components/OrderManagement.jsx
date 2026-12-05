@@ -45,10 +45,12 @@ import {
 import {
   readyForDispatchLots,
   isAdminRole,
+  canShowAdminClose,
+  buildManualClose,
+  buildManualReopen,
   ORDER_CLOSE_DISPATCH_PCT,
   promptAdminCloseOrder,
-  promptAdminReopenOrder,
-  reopenWarningMessage
+  promptAdminReopenOrder
 } from '../utils/orderAutoClose';
 import { anyAssignedRole } from '../assignedRoles';
 import { receiptKg } from '../services/grnLifecycle';
@@ -620,37 +622,25 @@ export default function OrderManagement({
     };
 
     if (editStatus === 'Completed' && editingOrder.closeMode !== 'manual' && editingOrder.status !== 'Completed') {
-      if (!isAdminRole(currentUser)) {
-        alert('Only Admin can manually close an order.');
-        return;
-      }
-      const dispatchPct = orderCloseSettings?.dispatchPct ?? ORDER_CLOSE_DISPATCH_PCT;
-      const reason = window.prompt(`Close order ${editingOrder.id}?\nEnter the reason. This overrides the >${dispatchPct}% auto-close rule.`);
-      if (!reason || !reason.trim()) return;
-      updatedOrder.closeMode = 'manual';
-      updatedOrder.closeWrite = true;
-      updatedOrder.closedBy = currentUser?.name || currentUser?.fullName || 'Admin';
-      updatedOrder.closedAt = new Date().toISOString();
-      updatedOrder.closeReason = reason.trim();
-      updatedOrder.overDispatchWarning = null;
+      const ok = promptAdminCloseOrder(updatedOrder, {
+        currentUser,
+        dispatchPct: orderCloseSettings?.dispatchPct ?? ORDER_CLOSE_DISPATCH_PCT,
+        onManualCloseOrder: (_ord, reason) => {
+          const res = buildManualClose(updatedOrder, { user: currentUser, reason });
+          if (res.ok) Object.assign(updatedOrder, res.order);
+        }
+      });
+      if (!ok) return;
     }
     if (editingOrder.status === 'Completed' && editStatus !== 'Completed') {
-      if (!isAdminRole(currentUser)) {
-        alert('Only Admin can reopen a closed order.');
-        return;
-      }
-      const reason = window.prompt(`Reopen order ${editingOrder.id}?\nEnter the reason.`);
-      if (!reason || !reason.trim()) return;
-      if (!window.confirm(reopenWarningMessage(editingOrder.id))) return;
-      updatedOrder.closeMode = null;
-      updatedOrder.closeWrite = true;
-      updatedOrder.closedBy = null;
-      updatedOrder.closedAt = null;
-      updatedOrder.closeReason = null;
-      updatedOrder.closeDispatchedKg = null;
-      updatedOrder.reopenedBy = currentUser?.name || currentUser?.fullName || 'Admin';
-      updatedOrder.reopenedAt = new Date().toISOString();
-      updatedOrder.reopenReason = reason.trim();
+      const ok = promptAdminReopenOrder(editingOrder, {
+        currentUser,
+        onManualReopenOrder: (_ord, reason) => {
+          const res = buildManualReopen(updatedOrder, { user: currentUser, reason });
+          if (res.ok) Object.assign(updatedOrder, res.order, { status: editStatus });
+        }
+      });
+      if (!ok) return;
     }
 
     try {
@@ -2178,7 +2168,7 @@ export default function OrderManagement({
                             style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
                             onClick={e => e.stopPropagation()}
                           >
-                            {isAdminRole(currentUser) && order.status !== 'Completed' && (
+                            {canShowAdminClose(order, currentUser) && (
                               <button
                                 className="btn-secondary"
                                 data-testid="order-admin-close"
@@ -2194,7 +2184,7 @@ export default function OrderManagement({
                                 className="btn-secondary"
                                 style={{ padding: '6px 12px', fontSize: '0.78rem', borderRadius: '6px', fontWeight: '700', whiteSpace: 'nowrap' }}
                                 onClick={(e) => handleAdminReopen(order, e)}
-                                title="Admin only. Reopen is a default and can be changed."
+                                title="Admin only. Reopens the order (reason required). The current job summary will be marked superseded."
                               >
                                 Reopen
                               </button>

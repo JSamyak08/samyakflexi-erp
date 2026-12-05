@@ -10,16 +10,14 @@
 --    so migration reopens nothing, and rewrites private.refresh_order_dispatch_status
 --    to close strictly above pct% dispatched with pending <= 0.05 and only reopen an
 --    auto-closed order when dispatched kg drops below close_dispatched_kg.
--- 4. Adds statement-level AFTER INSERT and AFTER UPDATE triggers on public.sfg_goods
---    (REFERENCING transition tables) to refresh order close status when stock clears.
+-- 4. Adds statement-level AFTER INSERT, AFTER UPDATE, and AFTER DELETE triggers on
+--    public.sfg_goods (REFERENCING transition tables) to refresh order close status
+--    when stock changes or is deleted.
 -- 5. Updates private.guard_delivery_challan_write to use private.order_close_dispatch_pct().
 -- 6. Aligns public.guard_manual_order_close with private.app_roles() (assigned_roles).
 
 ALTER TABLE public.orders
   ADD COLUMN IF NOT EXISTS close_dispatched_kg numeric;
-
-ALTER TABLE public.sfg_goods
-  ADD COLUMN IF NOT EXISTS status text DEFAULT 'In Stock (WIP)';
 
 DO $$
 BEGIN
@@ -40,7 +38,7 @@ DECLARE
   v_key text;
 BEGIN
   v_key := lower(COALESCE(CASE WHEN TG_OP = 'DELETE' THEN OLD.setting_key ELSE NEW.setting_key END, ''));
-  IF v_key <> 'order_close_dispatch_pct' THEN
+  IF v_key NOT IN ('order_close_dispatch_pct', 'order_auto_close_enabled', 'order_close_tolerance_pct') THEN
     IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
     RETURN NEW;
   END IF;
@@ -55,7 +53,7 @@ BEGIN
     IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
     RETURN NEW;
   END IF;
-  RAISE EXCEPTION 'Only an Admin can edit order close dispatch threshold'
+  RAISE EXCEPTION 'Only an Admin can edit order close settings'
     USING ERRCODE = '42501';
 END;
 $$;
@@ -98,8 +96,11 @@ BEGIN
     FROM public.system_settings
     WHERE setting_key = 'order_close_dispatch_pct';
   END IF;
-  IF btrim(COALESCE(raw_val, '')) ~ '^[0-9]+(\.[0-9]+)?$' THEN
+  IF btrim(COALESCE(raw_val, '')) ~ '^[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$' THEN
     parsed := btrim(raw_val)::numeric;
+    IF parsed <= 0 THEN
+      RETURN 95::numeric;
+    END IF;
     RETURN GREATEST(50::numeric, LEAST(100::numeric, parsed));
   END IF;
   RETURN 95::numeric;
@@ -112,7 +113,7 @@ LANGUAGE sql
 IMMUTABLE
 SET search_path = ''
 AS $$
-  SELECT ARRAY['Dispatched', 'Fully Consumed', 'Consumed', 'Reversed', 'Reverted', 'Scrapped']::text[];
+  SELECT ARRAY['dispatched', 'fully consumed', 'consumed', 'reversed', 'reverted', 'scrapped']::text[];
 $$;
 
 CREATE OR REPLACE FUNCTION private.order_pending_stock_kg(p_order_id text)
@@ -124,16 +125,19 @@ SET search_path = ''
 AS $$
 DECLARE
   total_pending numeric := 0;
+  v_order_id text := btrim(COALESCE(p_order_id, ''));
 BEGIN
-  IF p_order_id IS NULL OR btrim(p_order_id) = '' THEN
+  IF v_order_id = '' THEN
     RETURN 0::numeric;
   END IF;
-  SELECT COALESCE(SUM(COALESCE(s.available_kg, 0)), 0)
+  SELECT COALESCE(SUM(
+    COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0))
+  ), 0)
   INTO total_pending
   FROM public.sfg_goods AS s
-  WHERE s.order_id = p_order_id
-    AND COALESCE(s.available_kg, 0) > 0.05
-    AND NOT (COALESCE(btrim(s.status), '') = ANY (private.sfg_non_pending_statuses()))
+  WHERE btrim(COALESCE(s.order_id, '')) = v_order_id
+    AND COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0)) > 0.05
+    AND NOT (lower(btrim(COALESCE(s.status, ''))) = ANY (private.sfg_non_pending_statuses()))
     AND COALESCE(s.sfg_batch_code, '') NOT LIKE 'SFG-LOT-%';
   RETURN COALESCE(total_pending, 0::numeric);
 END;
@@ -364,7 +368,7 @@ AS $$
 DECLARE
   v_order_ids text[];
 BEGIN
-  SELECT COALESCE(array_agg(DISTINCT n.order_id), ARRAY[]::text[])
+  SELECT COALESCE(array_agg(DISTINCT btrim(n.order_id)), ARRAY[]::text[])
   INTO v_order_ids
   FROM new_rows AS n
   WHERE nullif(btrim(n.order_id), '') IS NOT NULL;
@@ -385,7 +389,7 @@ BEGIN
   SELECT COALESCE(array_agg(DISTINCT oid), ARRAY[]::text[])
   INTO v_order_ids
   FROM (
-    SELECT n.order_id AS oid
+    SELECT btrim(n.order_id) AS oid
     FROM new_rows AS n
     JOIN old_rows AS o ON o.id = n.id
     WHERE (n.available_kg IS DISTINCT FROM o.available_kg
@@ -393,12 +397,30 @@ BEGIN
            OR n.order_id IS DISTINCT FROM o.order_id)
       AND nullif(btrim(n.order_id), '') IS NOT NULL
     UNION
-    SELECT o.order_id AS oid
+    SELECT btrim(o.order_id) AS oid
     FROM old_rows AS o
     JOIN new_rows AS n ON n.id = o.id
     WHERE n.order_id IS DISTINCT FROM o.order_id
       AND nullif(btrim(o.order_id), '') IS NOT NULL
   ) AS changed;
+  PERFORM private.refresh_orders_dispatch_status(v_order_ids);
+  RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION private.refresh_sfg_goods_delete_order_status()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_order_ids text[];
+BEGIN
+  SELECT COALESCE(array_agg(DISTINCT btrim(o.order_id)), ARRAY[]::text[])
+  INTO v_order_ids
+  FROM old_rows AS o
+  WHERE nullif(btrim(o.order_id), '') IS NOT NULL;
   PERFORM private.refresh_orders_dispatch_status(v_order_ids);
   RETURN NULL;
 END;
@@ -417,6 +439,13 @@ CREATE TRIGGER refresh_order_status_on_sfg_update
   REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
   FOR EACH STATEMENT
   EXECUTE FUNCTION private.refresh_sfg_goods_update_order_status();
+
+DROP TRIGGER IF EXISTS refresh_order_status_on_sfg_delete ON public.sfg_goods;
+CREATE TRIGGER refresh_order_status_on_sfg_delete
+  AFTER DELETE ON public.sfg_goods
+  REFERENCING OLD TABLE AS old_rows
+  FOR EACH STATEMENT
+  EXECUTE FUNCTION private.refresh_sfg_goods_delete_order_status();
 
 CREATE OR REPLACE FUNCTION private.guard_delivery_challan_write()
 RETURNS trigger
@@ -531,8 +560,11 @@ BEGIN
       ) AS ids
       WHERE nullif(btrim(value), '') IS NOT NULL;
       dispatched := COALESCE(private.order_dispatched_kg_except(added, order_label, except_ids), 0);
-      IF COALESCE(order_qty, 0) <= 0
-         OR (dispatched > 0 AND (dispatched / order_qty) > (pct / 100.0)) THEN
+      IF COALESCE(order_qty, 0) <= 0 THEN
+        RAISE EXCEPTION 'Order quantity is missing, so a second Sale of Goods challan is not issued.'
+          USING ERRCODE = '23514';
+      END IF;
+      IF dispatched > 0 AND (dispatched / order_qty) > (pct / 100.0) THEN
         RAISE EXCEPTION 'Job order % (%) already has Sale of Goods delivery challan %. Dispatch exceeds the close threshold, so another challan is not issued.',
           COALESCE(existing_order, added), COALESCE(order_label, added), existing_no
           USING ERRCODE = '23505';
@@ -606,6 +638,7 @@ REVOKE ALL ON FUNCTION private.order_pending_stock_kg(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION private.write_order_dispatch_status(text, text, text, text, timestamptz, text, text, numeric) FROM PUBLIC;
 REVOKE ALL ON FUNCTION private.refresh_sfg_goods_insert_order_status() FROM PUBLIC;
 REVOKE ALL ON FUNCTION private.refresh_sfg_goods_update_order_status() FROM PUBLIC;
+REVOKE ALL ON FUNCTION private.refresh_sfg_goods_delete_order_status() FROM PUBLIC;
 
 DO $$
 BEGIN
@@ -615,10 +648,11 @@ BEGIN
     REVOKE ALL ON FUNCTION private.order_pending_stock_kg(text) FROM anon;
     REVOKE ALL ON FUNCTION private.refresh_sfg_goods_insert_order_status() FROM anon;
     REVOKE ALL ON FUNCTION private.refresh_sfg_goods_update_order_status() FROM anon;
+    REVOKE ALL ON FUNCTION private.refresh_sfg_goods_delete_order_status() FROM anon;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
-    GRANT EXECUTE ON FUNCTION private.order_close_dispatch_pct() TO authenticated;
+    REVOKE ALL ON FUNCTION private.order_close_dispatch_pct() FROM authenticated;
+    REVOKE ALL ON FUNCTION private.order_pending_stock_kg(text) FROM authenticated;
     GRANT EXECUTE ON FUNCTION private.sfg_non_pending_statuses() TO authenticated;
-    GRANT EXECUTE ON FUNCTION private.order_pending_stock_kg(text) TO authenticated;
   END IF;
 END $$;

@@ -109,7 +109,7 @@ import { buildYieldReconciliation, YIELD_BAND_SETTING_KEY } from '../utils/yield
 import { canSeeServerCheckFlags, getServerChecksForRecord, isRecordFlagged } from '../utils/serverValidationRules';
 import { canSeeWastageAllowances } from '../utils/wastageAllowances';
 import { userHasAnyRole } from '../assignedRoles';
-import { isAdminRole, ORDER_CLOSE_DISPATCH_PCT, promptAdminCloseOrder } from '../utils/orderAutoClose';
+import { canShowAdminClose, ORDER_CLOSE_DISPATCH_PCT, promptAdminCloseOrder } from '../utils/orderAutoClose';
 
 function measureInputValue(value, fallback) {
   const primary = finiteNumber(value);
@@ -2596,7 +2596,7 @@ export default function ProductionRecordManagement({
                             >
                               <Play size={13} fill="currentColor" /> {existingRecord ? 'View Locked Record 🔒' : 'Start Production'}
                             </button>
-                            {isAdminRole(currentUser) && ord.status !== 'Completed' && onManualCloseOrder && (
+                            {canShowAdminClose(ord, currentUser) && onManualCloseOrder && (
                               <button
                                 type="button"
                                 className="btn-secondary"

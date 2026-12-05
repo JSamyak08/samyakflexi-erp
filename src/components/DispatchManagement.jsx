@@ -50,6 +50,7 @@ import {
   rollWithTare,
   saleChallanConflicts,
 } from '../utils/deliveryChallanGuard';
+import { ORDER_CLOSE_DISPATCH_PCT } from '../utils/orderAutoClose';
 import PackingGainLossReport from './PackingGainLossReport';
 import {
   canSeePackingGainLoss,
@@ -200,7 +201,7 @@ export default function DispatchManagement({
   sfgGoods = [],
   productionRecords = [],
   inventoryRolls = [],
-  orderCloseSettings = { enabled: true, dispatchPct: 95 },
+  orderCloseSettings = { enabled: true, dispatchPct: ORDER_CLOSE_DISPATCH_PCT },
   currentUser,
   onSaveDeliveryChallan,
   onDeleteDeliveryChallan,

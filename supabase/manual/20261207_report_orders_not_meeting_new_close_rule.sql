@@ -1,11 +1,38 @@
--- SELECT-only diagnostic report:
--- 1. Existing auto-closed Completed orders that do not meet the new >95% dispatched
---    and zero pending SFG/FG stock rule (reported only; nothing is reopened).
--- 2. Open sfg_goods rows with NULL/blank order_id that still have available_kg > 0.05
---    and are not non-pending or SFG-LOT-% reusable lots, so operators/admins can review.
+-- SELECT-only diagnostic report (safe to run BEFORE or AFTER migration 20261207100000).
+-- Uses only pre-migration objects (orders, sfg_goods, system_settings,
+-- private.clean_job_name, private.order_dispatched_kg) and inlines the pending-stock
+-- and >95% threshold rules (does NOT reference order_pending_stock_kg,
+-- sfg_non_pending_statuses, order_close_dispatch_pct, or close_dispatched_kg).
 
+-- Section 1: Completed auto-closed orders not meeting dispatched > threshold% AND pending <= 0.05 kg (reported only; nothing is reopened)
 WITH pct_cfg AS (
-  SELECT private.order_close_dispatch_pct() AS pct
+  SELECT COALESCE((
+    SELECT CASE
+      WHEN btrim(COALESCE(setting_value, '')) ~ '^[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$' THEN
+        CASE WHEN btrim(setting_value)::numeric <= 0 THEN 95::numeric
+             ELSE GREATEST(50::numeric, LEAST(100::numeric, btrim(setting_value)::numeric))
+        END
+      ELSE 95::numeric
+    END
+    FROM public.system_settings
+    WHERE setting_key = 'order_close_dispatch_pct'
+    LIMIT 1
+  ), 95::numeric) AS pct
+),
+pending_by_order AS (
+  SELECT
+    btrim(s.order_id) AS order_id,
+    COALESCE(SUM(
+      COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0))
+    ), 0) AS pending_stock_kg
+  FROM public.sfg_goods AS s
+  WHERE nullif(btrim(COALESCE(s.order_id, '')), '') IS NOT NULL
+    AND COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0)) > 0.05
+    AND lower(btrim(COALESCE(s.status, ''))) NOT IN (
+      'dispatched', 'fully consumed', 'consumed', 'reversed', 'reverted', 'scrapped'
+    )
+    AND COALESCE(s.sfg_batch_code, '') NOT LIKE 'SFG-LOT-%'
+  GROUP BY btrim(s.order_id)
 ),
 order_eval AS (
   SELECT
@@ -15,12 +42,12 @@ order_eval AS (
     o.close_mode,
     o.order_qty_kg,
     COALESCE(private.order_dispatched_kg(o.id, private.clean_job_name(o.job_name)), 0) AS dispatched_kg,
-    COALESCE(private.order_pending_stock_kg(o.id), 0) AS pending_stock_kg,
-    o.close_dispatched_kg,
+    COALESCE(p.pending_stock_kg, 0) AS pending_stock_kg,
     o.closed_at,
     cfg.pct AS close_dispatch_pct
   FROM public.orders AS o
   CROSS JOIN pct_cfg AS cfg
+  LEFT JOIN pending_by_order AS p ON p.order_id = btrim(o.id)
   WHERE o.status = 'Completed'
     AND COALESCE(o.close_mode, '') = 'auto'
 )
@@ -35,7 +62,6 @@ SELECT
     ELSE NULL
   END AS dispatched_pct,
   pending_stock_kg,
-  close_dispatched_kg,
   closed_at,
   concat_ws(
     '; ',
@@ -53,7 +79,7 @@ WHERE COALESCE(order_qty_kg, 0) <= 0
    OR pending_stock_kg > 0.05
 ORDER BY order_id;
 
--- NULL/blank order_id sfg_goods lots with pending stock > 0.05 kg (excluding reusable SFG-LOT-*)
+-- Section 2: Open sfg_goods lots with NULL/blank order_id and available_kg > 0.05 (excluding SFG-LOT-% and terminal statuses)
 SELECT
   'sfg_goods_null_order_with_stock'::text AS report_section,
   s.id,
@@ -61,11 +87,37 @@ SELECT
   s.order_id,
   s.job_name,
   s.status,
-  s.available_kg,
+  COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0)) AS pending_kg,
   s.total_net_kg
 FROM public.sfg_goods AS s
-WHERE (s.order_id IS NULL OR btrim(s.order_id) = '')
-  AND COALESCE(s.available_kg, 0) > 0.05
-  AND NOT (COALESCE(btrim(s.status), '') = ANY (private.sfg_non_pending_statuses()))
+WHERE nullif(btrim(COALESCE(s.order_id, '')), '') IS NULL
+  AND COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0)) > 0.05
+  AND lower(btrim(COALESCE(s.status, ''))) NOT IN (
+    'dispatched', 'fully consumed', 'consumed', 'reversed', 'reverted', 'scrapped'
+  )
   AND COALESCE(s.sfg_batch_code, '') NOT LIKE 'SFG-LOT-%'
 ORDER BY s.sfg_batch_code, s.id;
+
+-- Section 3: Open sfg_goods lots whose non-blank order_id has no matching row in public.orders
+SELECT
+  'sfg_goods_orphan_order_with_stock'::text AS report_section,
+  s.id,
+  s.sfg_batch_code,
+  s.order_id,
+  s.job_name,
+  s.status,
+  COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0)) AS pending_kg,
+  s.total_net_kg
+FROM public.sfg_goods AS s
+WHERE nullif(btrim(COALESCE(s.order_id, '')), '') IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1
+    FROM public.orders AS o
+    WHERE btrim(o.id) = btrim(s.order_id)
+  )
+  AND COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0)) > 0.05
+  AND lower(btrim(COALESCE(s.status, ''))) NOT IN (
+    'dispatched', 'fully consumed', 'consumed', 'reversed', 'reverted', 'scrapped'
+  )
+  AND COALESCE(s.sfg_batch_code, '') NOT LIKE 'SFG-LOT-%'
+ORDER BY s.order_id, s.sfg_batch_code, s.id;
