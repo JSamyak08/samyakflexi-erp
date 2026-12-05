@@ -3,6 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { MAX_VARIANT_NO, MIN_VARIANT_NO, variantCode } from '../src/utils/variantCode.js';
+import {
+  invoiceNoDuplicateMessage,
+  isInvoiceNoConflict,
+  packingListDuplicateMessage,
+  resolveDispatchShipmentError
+} from '../src/utils/dispatchShipmentErrors.js';
 
 const laminationRoleSql = fs.readFileSync(
   new URL('../supabase/migrations/20261204130000_lamination_role_and_module.sql', import.meta.url),
@@ -16,6 +22,22 @@ const variantV0Sql = fs.readFileSync(
   new URL('../supabase/migrations/20261207110000_variants_v0_data_model.sql', import.meta.url),
   'utf8'
 );
+const manualCleanupSql = fs.readFileSync(
+  new URL('../supabase/manual/20261207_variants_v0_preview_and_test_invoice_cleanup.sql', import.meta.url),
+  'utf8'
+);
+
+function extractManualPartCSql() {
+  const marker = '-- Part C';
+  const start = manualCleanupSql.indexOf(marker);
+  assert.ok(start >= 0, 'Part C marker must exist in manual cleanup script');
+  return manualCleanupSql
+    .slice(start)
+    .split('\n')
+    .slice(1)
+    .map((line) => (line.startsWith('-- ') ? line.slice(3) : line === '--' ? '' : line))
+    .join('\n');
+}
 
 async function createVariantDb({ seedBeforeMigration = null } = {}) {
   const db = new PGlite();
@@ -65,9 +87,11 @@ async function createVariantDb({ seedBeforeMigration = null } = {}) {
     );
     CREATE TABLE public.dispatch_shipments (
       dispatch_id text PRIMARY KEY,
+      id text,
       order_id text,
       job_name text,
-      invoice_no text
+      invoice_no text,
+      created_at timestamptz DEFAULT now()
     );
     CREATE TABLE public.packing_list_consumptions (
       id text PRIMARY KEY,
@@ -159,6 +183,7 @@ async function createVariantDb({ seedBeforeMigration = null } = {}) {
     GRANT EXECUTE ON FUNCTION private.has_role(text[]) TO authenticated;
     GRANT EXECUTE ON FUNCTION private.can_any(text[]) TO authenticated;
     GRANT SELECT ON public.orders TO authenticated;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON public.system_settings TO authenticated;
   `);
   return db;
 }
@@ -336,10 +361,16 @@ test('per-role RLS probes match orders read access and restrict writes to order-
     }
   });
 
-  const switchUser = async (uid) => {
+  const resetRole = async () => {
     await db.exec('RESET ROLE');
+    await db.query(`SELECT set_config('request.jwt.claim.sub', '', false)`);
+    await db.query(`SELECT set_config('request.jwt.claim.role', '', false)`);
+  };
+
+  const switchUser = async (uid, jwtRole = 'authenticated') => {
+    await resetRole();
     await db.query(`SELECT set_config('request.jwt.claim.sub', $1, false)`, [uid]);
-    await db.query(`SELECT set_config('request.jwt.claim.role', 'authenticated', false)`);
+    await db.query(`SELECT set_config('request.jwt.claim.role', $1, false)`, [jwtRole]);
     await db.exec('SET ROLE authenticated');
   };
 
@@ -405,13 +436,263 @@ test('per-role RLS probes match orders read access and restrict writes to order-
     }
   }
 
-  // Test deleting/skipping never reuses previously assigned variant_no (monotonic 1 -> 2 -> 3)
+  // V5: omitting an existing variant raises 22023 and rolls back without changing rows
   await switchUser('20000000-0000-0000-0000-000000000001');
+  await assert.rejects(
+    () => db.query(
+      `SELECT * FROM public.sync_order_variants('ORD-PROBE', $1::jsonb)`,
+      [JSON.stringify([{ id: 'var-p1', variantName: 'Mint', allocatedQtyKg: 300 }])]
+    ),
+    (err) => err?.code === '22023' && /Removing a variant is not supported yet \(variant Chocolate\)/.test(err.message)
+  );
+
+  // V3: duplicate labels in one payload (case-insensitive, trimmed) raise 23505
+  await assert.rejects(
+    () => db.query(
+      `SELECT * FROM public.sync_order_variants('ORD-PROBE', $1::jsonb)`,
+      [JSON.stringify([
+        { id: 'var-p1', variantName: 'Mint', allocatedQtyKg: 300 },
+        { id: 'ORD-PROBE-V02', variantName: 'Chocolate', allocatedQtyKg: 200 },
+        { variantName: 'Berry', allocatedQtyKg: 50 },
+        { variantName: ' berry ', allocatedQtyKg: 75 }
+      ])]
+    ),
+    (err) => err?.code === '23505' && /Variant name berry appears twice/i.test(err.message)
+  );
+
+  // V4: omitting allocatedQtyKg/allocated_kg keeps existing allocated_kg instead of setting NULL
+  const keepAlloc = await db.query(
+    `SELECT * FROM public.sync_order_variants('ORD-PROBE', $1::jsonb)`,
+    [JSON.stringify([
+      { id: 'var-p1', variantName: 'Mint' },
+      { id: 'ORD-PROBE-V02', variantName: 'Chocolate', allocatedQtyKg: 200 }
+    ])]
+  );
+  assert.equal(Number(keepAlloc.rows[0].allocated_kg), 300);
+
+  // V6: rename collision against another existing variant id on the same order raises 23505 cleanly
+  await assert.rejects(
+    () => db.query(
+      `SELECT * FROM public.sync_order_variants('ORD-PROBE', $1::jsonb)`,
+      [JSON.stringify([
+        { id: 'var-p1', variantName: 'Chocolate', allocatedQtyKg: 300 },
+        { id: 'ORD-PROBE-V02', variantName: 'Caramel', allocatedQtyKg: 200 }
+      ])]
+    ),
+    (err) => err?.code === '23505' && /Variant name Chocolate already exists on order ORD-PROBE/.test(err.message)
+  );
+
+  // Adding Strawberry assigns V03 (1 -> 2 -> 3), and deleting V02 never reuses slot 2 (next is V04)
   const third = await db.query(
-    `SELECT * FROM public.sync_order_variants('ORD-PROBE', '[{"variantName":"Strawberry","allocatedQtyKg":150}]'::jsonb)`
+    `SELECT * FROM public.sync_order_variants('ORD-PROBE', $1::jsonb)`,
+    [JSON.stringify([
+      { id: 'var-p1', variantName: 'Mint', allocatedQtyKg: 300 },
+      { id: 'ORD-PROBE-V02', variantName: 'Chocolate', allocatedQtyKg: 200 },
+      { variantName: 'Strawberry', allocatedQtyKg: 150 }
+    ])]
   );
   assert.equal(third.rows[2].variant_no, 3);
   assert.equal(third.rows[2].id, 'ORD-PROBE-V03');
 
+  await resetRole();
+  await db.query(`DELETE FROM public.order_variants WHERE id = 'ORD-PROBE-V02'`);
+  await switchUser('20000000-0000-0000-0000-000000000001');
+  const fourth = await db.query(
+    `SELECT * FROM public.sync_order_variants('ORD-PROBE', $1::jsonb)`,
+    [JSON.stringify([
+      { id: 'var-p1', variantName: 'Mint', allocatedQtyKg: 300 },
+      { id: 'ORD-PROBE-V03', variantName: 'Strawberry', allocatedQtyKg: 150 },
+      { variantName: 'Orange', allocatedQtyKg: 100 }
+    ])]
+  );
+  assert.deepEqual(fourth.rows.map((r) => r.variant_no), [1, 3, 4]);
+  assert.equal(fourth.rows[2].id, 'ORD-PROBE-V04');
+
+  // V12: current_user IN ('authenticated', 'anon') still enforces end-user checks even when request.jwt.claim.role is blank
+  await switchUser('20000000-0000-0000-0000-000000000005', '');
+  await assert.rejects(
+    () => db.query(`SELECT * FROM public.sync_order_variants('ORD-PROBE', '[{"variantName":"Blocked"}]'::jsonb)`),
+    (err) => err?.code === '42501' && /Only order-entry roles/.test(err.message)
+  );
+
   await db.close();
+});
+
+test('V2 guard_variant_v0_settings enforces Admin-only INSERT/UPDATE/DELETE and validates/normalizes values', async () => {
+  const db = await createVariantDb();
+
+  const resetRole = async () => {
+    await db.exec('RESET ROLE');
+    await db.query(`SELECT set_config('request.jwt.claim.sub', '', false)`);
+    await db.query(`SELECT set_config('request.jwt.claim.role', '', false)`);
+  };
+
+  const switchUser = async (uid, jwtRole = 'authenticated') => {
+    await resetRole();
+    await db.query(`SELECT set_config('request.jwt.claim.sub', $1, false)`, [uid]);
+    await db.query(`SELECT set_config('request.jwt.claim.role', $1, false)`, [jwtRole]);
+    await db.exec('SET ROLE authenticated');
+  };
+
+  // Service/postgres role bypasses Admin check, normalizes order_close_scope, and validates over_production_warn_pct (0..100)
+  await db.query(`UPDATE public.system_settings SET setting_value = '  VARIANT  ' WHERE setting_key = 'order_close_scope'`);
+  const scopeRow = await db.query(`SELECT setting_value FROM public.system_settings WHERE setting_key = 'order_close_scope'`);
+  assert.equal(scopeRow.rows[0].setting_value, 'variant');
+
+  await db.query(`UPDATE public.system_settings SET setting_value = ' 12.5 ' WHERE setting_key = 'over_production_warn_pct'`);
+  const pctRow = await db.query(`SELECT setting_value FROM public.system_settings WHERE setting_key = 'over_production_warn_pct'`);
+  assert.equal(pctRow.rows[0].setting_value, '12.5');
+
+  for (const bad of ['-1', '101', 'abc', '1e2', '']) {
+    await assert.rejects(
+      () => db.query(`UPDATE public.system_settings SET setting_value = $1 WHERE setting_key = 'over_production_warn_pct'`, [bad]),
+      /over_production_warn_pct must be numeric between 0 and 100/
+    );
+  }
+
+  // Sales Manager (non-Admin, even with blank jwt role claim via V12) is rejected with 42501 on UPDATE, DELETE, and INSERT
+  for (const jwtRole of ['authenticated', '']) {
+    await switchUser('20000000-0000-0000-0000-000000000004', jwtRole);
+    for (const key of ['order_close_scope', 'over_production_warn_pct']) {
+      await assert.rejects(
+        () => db.query(`UPDATE public.system_settings SET setting_value = 'order' WHERE setting_key = $1`, [key]),
+        (err) => err?.code === '42501'
+      );
+      await assert.rejects(
+        () => db.query(`DELETE FROM public.system_settings WHERE setting_key = $1`, [key]),
+        (err) => err?.code === '42501'
+      );
+    }
+    await assert.rejects(
+      () => db.query(`INSERT INTO public.system_settings (setting_key, setting_value) VALUES ('ORDER_CLOSE_SCOPE', 'order')`),
+      (err) => err?.code === '42501'
+    );
+  }
+
+  // Admin succeeds on UPDATE, DELETE, and INSERT
+  await switchUser('20000000-0000-0000-0000-000000000001');
+  await db.query(`UPDATE public.system_settings SET setting_value = '0' WHERE setting_key = 'over_production_warn_pct'`);
+  await db.query(`UPDATE public.system_settings SET setting_value = '100' WHERE setting_key = 'over_production_warn_pct'`);
+  await db.query(`DELETE FROM public.system_settings WHERE setting_key = 'order_close_scope'`);
+  await db.query(`INSERT INTO public.system_settings (setting_key, setting_value) VALUES ('order_close_scope', ' ORDER ')`);
+  const restored = await db.query(`SELECT setting_value FROM public.system_settings WHERE setting_key = 'order_close_scope'`);
+  assert.equal(restored.rows[0].setting_value, 'order');
+
+  await db.close();
+});
+
+test('V7 manual TEST invoice cleanup aborts unless exact 6 rows exist and cleans duplicates safely when present', async () => {
+  const partCSql = extractManualPartCSql();
+
+  // Negative 1: missing one expected row aborts with 0 updates
+  const missingDb = await createVariantDb({
+    seedBeforeMigration: async (pre) => {
+      await pre.exec(`
+        INSERT INTO public.dispatch_shipments (dispatch_id, id, invoice_no) VALUES
+          ('PL-1', 'DISP-PL-1794627481423', 'inv-admin'),
+          ('PL-2', 'DISP-PL-1794627535609', 'inv-admin'),
+          ('PL-3', 'DISP-PL-1794627601198', 'inv-admin'),
+          ('PL-5', 'DISP-PL-1794627632354', 'inv-plant'),
+          ('PL-6', 'DISP-PL-1794627715864', 'inv-plant');
+      `);
+      await assert.rejects(() => pre.exec(partCSql), /TEST-only invoice cleanup aborted/);
+      // Clean manually so createVariantDb migration passes after negative assertion
+      await pre.exec(`DELETE FROM public.dispatch_shipments`);
+    }
+  });
+  await missingDb.close();
+
+  // Negative 2: an unexpected 7th duplicate row aborts cleanly
+  const extraDb = await createVariantDb({
+    seedBeforeMigration: async (pre) => {
+      await pre.exec(`
+        INSERT INTO public.dispatch_shipments (dispatch_id, id, invoice_no) VALUES
+          ('PL-1', 'DISP-PL-1794627481423', 'inv-admin'),
+          ('PL-2', 'DISP-PL-1794627535609', 'inv-admin'),
+          ('PL-3', 'DISP-PL-1794627601198', 'inv-admin'),
+          ('PL-4', 'DISP-PL-1794627702128', 'inv-admin'),
+          ('PL-5', 'DISP-PL-1794627632354', 'inv-plant'),
+          ('PL-6', 'DISP-PL-1794627715864', 'inv-plant'),
+          ('PL-EXTRA', 'DISP-PL-9999999999999', 'inv-admin');
+      `);
+      await assert.rejects(() => pre.exec(partCSql), /TEST-only invoice cleanup aborted/);
+      await pre.exec(`DELETE FROM public.dispatch_shipments`);
+    }
+  });
+  await extraDb.close();
+
+  // Positive: exact 6 TEST fixture rows are cleaned so V-0 migration unique index creation succeeds
+  const cleanDb = await createVariantDb({
+    seedBeforeMigration: async (pre) => {
+      await pre.exec(`
+        INSERT INTO public.dispatch_shipments (dispatch_id, id, invoice_no) VALUES
+          ('PL-2026-101', 'DISP-PL-1794627481423', 'inv-admin'),
+          ('PL-2026-102', 'DISP-PL-1794627535609', 'inv-admin'),
+          ('PL-2026-103', 'DISP-PL-1794627601198', 'inv-admin'),
+          ('PL-2026-104', 'DISP-PL-1794627702128', 'inv-admin'),
+          ('PL-2026-105', 'DISP-PL-1794627632354', 'inv-plant'),
+          ('PL-2026-106', 'DISP-PL-1794627715864', 'inv-plant');
+      `);
+      await pre.exec(partCSql);
+    }
+  });
+  const after = await cleanDb.query(`SELECT id, invoice_no FROM public.dispatch_shipments ORDER BY id`);
+  assert.deepEqual(
+    after.rows.map((r) => r.invoice_no),
+    ['inv-admin', 'inv-admin-test-2', 'inv-admin-test-3', 'inv-plant', 'inv-admin-test-4', 'inv-plant-test-2']
+  );
+  await cleanDb.close();
+});
+
+test('V9 backfill ON CONFLICT DO NOTHING skip counter handles conflicting fallback id cleanly and V13 maps invoice_no 23505 errors', async () => {
+  assert.match(variantV0Sql, /RAISE NOTICE 'order_variants backfill skipped % conflicting row\(s\)/);
+
+  // Trigger ON CONFLICT DO NOTHING path cleanly when computed fallback id already exists on another order
+  const db = await createVariantDb({
+    seedBeforeMigration: async (pre) => {
+      await pre.exec(`
+        INSERT INTO public.orders (id, job_name, order_qty_kg, job_details) VALUES
+          ('ORD-01-HOLDER', 'Holder', 100, '{"variants":[{"id":"ORD-CONFLICT-V01","variantName":"Occupied"}]}'::jsonb),
+          ('ORD-CONFLICT', 'Conflict Order', 100, '{"variants":[{"variantName":"SkippedDueToIdConflict"}]}'::jsonb);
+      `);
+    }
+  });
+  const rows = await db.query(`SELECT order_id, id, label FROM public.order_variants ORDER BY order_id`);
+  assert.deepEqual(rows.rows, [
+    { order_id: 'ORD-01-HOLDER', id: 'ORD-CONFLICT-V01', label: 'Occupied' }
+  ]);
+  await db.close();
+
+  // V13: dispatch_shipments_invoice_no_uniq 23505 maps to a clear invoice error citing the conflicting packing list
+  const invoiceErr = {
+    code: '23505',
+    message: 'duplicate key value violates unique constraint "dispatch_shipments_invoice_no_uniq"',
+    details: 'Key (lower(btrim(invoice_no)))=(inv-2026-099) already exists.'
+  };
+  assert.equal(isInvoiceNoConflict(invoiceErr), true);
+  assert.equal(
+    invoiceNoDuplicateMessage('INV-2026-099', 'PL-2026-001'),
+    'Invoice number INV-2026-099 is already used on packing list PL-2026-001.'
+  );
+  const mappedInvoiceErr = await resolveDispatchShipmentError(
+    invoiceErr,
+    { dispatch_id: 'PL-2026-002', invoice_no: 'INV-2026-099' },
+    { findConflict: async () => 'PL-2026-001' }
+  );
+  assert.equal(
+    mappedInvoiceErr?.message,
+    'Invoice number INV-2026-099 is already used on packing list PL-2026-001.'
+  );
+
+  // Primary-key 23505 still maps to packingListDuplicateMessage
+  const pkErr = {
+    code: '23505',
+    message: 'duplicate key value violates unique constraint "dispatch_shipments_pkey"'
+  };
+  assert.equal(isInvoiceNoConflict(pkErr), false);
+  const mappedPkErr = await resolveDispatchShipmentError(
+    pkErr,
+    { dispatch_id: 'PL-2026-002', invoice_no: 'INV-2026-099' }
+  );
+  assert.equal(mappedPkErr?.message, packingListDuplicateMessage('PL-2026-002'));
 });

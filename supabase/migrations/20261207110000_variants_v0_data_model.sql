@@ -1,6 +1,6 @@
 -- Variants V-0 Data Model (schema, helpers, idempotent backfill, settings, invoice_no index).
 -- Safe, additive migration only: no UI or workflow behavior changes.
--- Leaves legacy shared rows (e.g. PR-ORD-2026-128, PR-ORD-2026-196, SFG-LOT-ORD-2026-196)
+-- Leaves legacy shared rows (e.g. PROD-ORD-2026-128-8096, PR-ORD-2026-196, SFG-LOT-ORD-2026-196)
 -- with NULL variant_id / variant_label.
 
 -- 1. private.variant_code(n int) -> 'V01'..'V99' (rejects NULL, <= 0, >= 100)
@@ -93,13 +93,17 @@ DECLARE
   v_item jsonb;
   v_req_id text;
   v_label text;
+  v_has_alloc boolean;
   v_alloc_raw text;
   v_alloc numeric;
   v_existing public.order_variants%ROWTYPE;
   v_new_id text;
+  v_seen_labels text[] := ARRAY[]::text[];
+  v_matched_ids text[] := ARRAY[]::text[];
+  v_missing_label text;
 BEGIN
   IF auth.uid() IS NOT NULL
-     OR COALESCE(current_setting('request.jwt.claim.role', true), '') IN ('authenticated', 'anon') THEN
+     OR current_user IN ('authenticated', 'anon') THEN
     v_end_user := true;
   END IF;
 
@@ -140,6 +144,13 @@ BEGIN
         USING ERRCODE = '23514';
     END IF;
 
+    IF lower(v_label) = ANY(v_seen_labels) THEN
+      RAISE EXCEPTION 'Variant name % appears twice', v_label
+        USING ERRCODE = '23505';
+    END IF;
+    v_seen_labels := array_append(v_seen_labels, lower(v_label));
+
+    v_has_alloc := (v_item ? 'allocatedQtyKg') OR (v_item ? 'allocated_kg');
     v_alloc_raw := nullif(pg_catalog.btrim(COALESCE(v_item->>'allocatedQtyKg', v_item->>'allocated_kg', '')), '');
     IF v_alloc_raw IS NOT NULL THEN
       IF v_alloc_raw !~ '^[0-9]+(\.[0-9]+)?$' THEN
@@ -166,9 +177,22 @@ BEGIN
     END IF;
 
     IF v_existing.id IS NOT NULL THEN
+      v_matched_ids := array_append(v_matched_ids, v_existing.id);
+
+      IF EXISTS (
+        SELECT 1
+        FROM public.order_variants AS ov
+        WHERE ov.order_id = p_order_id
+          AND ov.id <> v_existing.id
+          AND lower(pg_catalog.btrim(ov.label)) = lower(v_label)
+      ) THEN
+        RAISE EXCEPTION 'Variant name % already exists on order %', v_label, p_order_id
+          USING ERRCODE = '23505';
+      END IF;
+
       UPDATE public.order_variants
       SET label = v_label,
-          allocated_kg = v_alloc
+          allocated_kg = CASE WHEN v_has_alloc THEN v_alloc ELSE v_existing.allocated_kg END
       WHERE id = v_existing.id;
     ELSE
       v_next_no := v_next_no + 1;
@@ -183,8 +207,22 @@ BEGIN
       END IF;
       INSERT INTO public.order_variants (id, order_id, variant_no, label, allocated_kg)
       VALUES (v_new_id, p_order_id, v_next_no, v_label, v_alloc);
+      v_matched_ids := array_append(v_matched_ids, v_new_id);
     END IF;
   END LOOP;
+
+  SELECT ov.label
+  INTO v_missing_label
+  FROM public.order_variants AS ov
+  WHERE ov.order_id = p_order_id
+    AND NOT (ov.id = ANY(v_matched_ids))
+  ORDER BY ov.variant_no
+  LIMIT 1;
+
+  IF v_missing_label IS NOT NULL THEN
+    RAISE EXCEPTION 'Removing a variant is not supported yet (variant %)', v_missing_label
+      USING ERRCODE = '22023';
+  END IF;
 
   RETURN QUERY
   SELECT *
@@ -217,6 +255,9 @@ DECLARE
   v_fallback_id text;
   v_replaced_report text := '';
   v_replaced_count integer := 0;
+  v_skipped_report text := '';
+  v_skipped_count integer := 0;
+  v_inserted integer := 0;
   v_next_no integer;
 BEGIN
   FOR rec IN
@@ -294,11 +335,23 @@ BEGIN
     INSERT INTO public.order_variants (id, order_id, variant_no, label, allocated_kg)
     VALUES (v_fallback_id, rec.order_id, v_next_no, rec.label, rec.allocated_kg)
     ON CONFLICT DO NOTHING;
+    GET DIAGNOSTICS v_inserted = ROW_COUNT;
+    IF v_inserted = 0 THEN
+      v_skipped_count := v_skipped_count + 1;
+      v_skipped_report := v_skipped_report || format(
+        '%s[%s] id=%L label=%L; ',
+        rec.order_id, rec.ord, v_fallback_id, rec.label
+      );
+    END IF;
   END LOOP;
 
   IF v_replaced_count > 0 THEN
     RAISE NOTICE 'order_variants backfill replaced % missing/duplicate JSON id(s): %',
       v_replaced_count, v_replaced_report;
+  END IF;
+  IF v_skipped_count > 0 THEN
+    RAISE NOTICE 'order_variants backfill skipped % conflicting row(s): %',
+      v_skipped_count, v_skipped_report;
   END IF;
 END
 $backfill$;
@@ -346,17 +399,47 @@ DECLARE
   v_key text;
   v_val text;
 BEGIN
+  v_key := lower(COALESCE(
+    CASE WHEN TG_OP = 'DELETE' THEN OLD.setting_key ELSE NEW.setting_key END,
+    ''
+  ));
+  IF v_key NOT IN ('order_close_scope', 'over_production_warn_pct') THEN
+    IF TG_OP = 'DELETE' THEN
+      RETURN OLD;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF auth.uid() IS NOT NULL OR current_user IN ('authenticated', 'anon') THEN
+    IF NOT ('Admin' = ANY(private.app_roles())) THEN
+      RAISE EXCEPTION 'Only an Admin can modify % setting', v_key
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
   IF TG_OP = 'DELETE' THEN
     RETURN OLD;
   END IF;
-  v_key := lower(COALESCE(NEW.setting_key, ''));
+
   IF v_key = 'order_close_scope' THEN
     v_val := lower(pg_catalog.btrim(COALESCE(NEW.setting_value, '')));
     IF v_val NOT IN ('order', 'variant') THEN
       RAISE EXCEPTION 'order_close_scope must be order or variant (got %)', NEW.setting_value
         USING ERRCODE = '23514';
     END IF;
+    NEW.setting_value := v_val;
+  ELSIF v_key = 'over_production_warn_pct' THEN
+    v_val := pg_catalog.btrim(COALESCE(NEW.setting_value, ''));
+    IF v_val = ''
+       OR v_val !~ '^[0-9]+(\.[0-9]+)?$'
+       OR v_val::numeric < 0
+       OR v_val::numeric > 100 THEN
+      RAISE EXCEPTION 'over_production_warn_pct must be numeric between 0 and 100 (got %)', NEW.setting_value
+        USING ERRCODE = '23514';
+    END IF;
+    NEW.setting_value := v_val;
   END IF;
+
   RETURN NEW;
 END;
 $$;
@@ -377,7 +460,7 @@ BEGIN
   IF to_regclass('public.system_settings') IS NOT NULL THEN
     DROP TRIGGER IF EXISTS system_settings_guard_variant_v0 ON public.system_settings;
     CREATE TRIGGER system_settings_guard_variant_v0
-      BEFORE INSERT OR UPDATE ON public.system_settings
+      BEFORE INSERT OR UPDATE OR DELETE ON public.system_settings
       FOR EACH ROW
       EXECUTE FUNCTION public.guard_variant_v0_settings();
   END IF;

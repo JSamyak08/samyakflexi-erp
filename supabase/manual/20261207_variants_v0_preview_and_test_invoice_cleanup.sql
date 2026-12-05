@@ -52,7 +52,7 @@ ORDER BY rv.order_id, rv.variant_no;
 SELECT
   lower(btrim(invoice_no)) AS invoice_key,
   count(*) AS cnt,
-  string_agg(dispatch_id, ', ' ORDER BY dispatch_id) AS dispatch_ids
+  string_agg(COALESCE(id, dispatch_id) || ' (' || dispatch_id || ')', ', ' ORDER BY dispatch_id) AS dispatch_ids
 FROM public.dispatch_shipments
 WHERE nullif(btrim(invoice_no), '') IS NOT NULL
 GROUP BY 1
@@ -60,15 +60,68 @@ HAVING count(*) > 1
 ORDER BY 1;
 
 -- Part C (TEST ONLY — exact match, never ILIKE; uncomment only when cleaning TEST before V-0):
--- WITH ranked AS (
---   SELECT dispatch_id, invoice_no,
---          row_number() OVER (PARTITION BY invoice_no ORDER BY created_at NULLS FIRST, dispatch_id) AS rn
+-- DO $$
+-- DECLARE
+--   v_expected_admin constant text[] := ARRAY[
+--     'DISP-PL-1794627481423',
+--     'DISP-PL-1794627535609',
+--     'DISP-PL-1794627601198',
+--     'DISP-PL-1794627702128'
+--   ];
+--   v_expected_plant constant text[] := ARRAY[
+--     'DISP-PL-1794627632354',
+--     'DISP-PL-1794627715864'
+--   ];
+--   v_expected_all constant text[] := v_expected_admin || v_expected_plant;
+--   v_admin_count integer;
+--   v_plant_count integer;
+--   v_extra_count integer;
+--   v_updated integer;
+-- BEGIN
+--   SELECT
+--     count(*) FILTER (WHERE id = ANY(v_expected_admin) AND invoice_no = 'inv-admin'),
+--     count(*) FILTER (WHERE id = ANY(v_expected_plant) AND invoice_no = 'inv-plant'),
+--     count(*) FILTER (WHERE NOT (id = ANY(v_expected_all)))
+--   INTO v_admin_count, v_plant_count, v_extra_count
 --   FROM public.dispatch_shipments
---   WHERE invoice_no IN ('inv-admin', 'inv-plant')
--- )
--- UPDATE public.dispatch_shipments AS d
--- SET invoice_no = d.invoice_no || '-test-' || r.rn::text
--- FROM ranked AS r
--- WHERE d.dispatch_id = r.dispatch_id
---   AND d.invoice_no IN ('inv-admin', 'inv-plant')
---   AND r.rn > 1;
+--   WHERE invoice_no IN ('inv-admin', 'inv-plant');
+--
+--   IF v_admin_count <> 4 OR v_plant_count <> 2 OR v_extra_count <> 0 THEN
+--     RAISE EXCEPTION 'TEST-only invoice cleanup aborted: expected exactly 4 inv-admin rows and 2 inv-plant rows by exact id (got admin=%, plant=%, extra=%)',
+--       v_admin_count, v_plant_count, v_extra_count;
+--   END IF;
+--
+--   WITH ranked AS (
+--     SELECT id, invoice_no,
+--            row_number() OVER (PARTITION BY invoice_no ORDER BY created_at NULLS FIRST, id) AS rn
+--     FROM public.dispatch_shipments
+--     WHERE id IN (
+--         'DISP-PL-1794627481423',
+--         'DISP-PL-1794627535609',
+--         'DISP-PL-1794627601198',
+--         'DISP-PL-1794627702128',
+--         'DISP-PL-1794627632354',
+--         'DISP-PL-1794627715864'
+--       )
+--       AND invoice_no IN ('inv-admin', 'inv-plant')
+--   )
+--   UPDATE public.dispatch_shipments AS d
+--   SET invoice_no = d.invoice_no || '-test-' || r.rn::text
+--   FROM ranked AS r
+--   WHERE d.id = r.id
+--     AND d.id IN (
+--       'DISP-PL-1794627481423',
+--       'DISP-PL-1794627535609',
+--       'DISP-PL-1794627601198',
+--       'DISP-PL-1794627702128',
+--       'DISP-PL-1794627632354',
+--       'DISP-PL-1794627715864'
+--     )
+--     AND d.invoice_no IN ('inv-admin', 'inv-plant')
+--     AND r.rn > 1;
+--
+--   GET DIAGNOSTICS v_updated = ROW_COUNT;
+--   IF v_updated <> 4 THEN
+--     RAISE EXCEPTION 'Expected 4 duplicate rows updated, got %', v_updated;
+--   END IF;
+-- END $$;
