@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { MAX_VARIANT_NO, MIN_VARIANT_NO, variantCode } from '../src/utils/variantCode.js';
 import {
+  escapeIlikePattern,
   invoiceNoDuplicateMessage,
   isInvoiceNoConflict,
+  lookupInvoiceConflictingPackingListWithClient,
   packingListDuplicateMessage,
   resolveDispatchShipmentError
 } from '../src/utils/dispatchShipmentErrors.js';
@@ -508,7 +510,15 @@ test('per-role RLS probes match orders read access and restrict writes to order-
   assert.deepEqual(fourth.rows.map((r) => r.variant_no), [1, 3, 4]);
   assert.equal(fourth.rows[2].id, 'ORD-PROBE-V04');
 
-  // V12: current_user IN ('authenticated', 'anon') still enforces end-user checks even when request.jwt.claim.role is blank
+  // V12: authenticated session with blank request.jwt.claim.sub and blank claim.role MUST still raise 42501 inside SECURITY DEFINER sync_order_variants
+  await resetRole();
+  await db.exec('SET ROLE authenticated');
+  await assert.rejects(
+    () => db.query(`SELECT * FROM public.sync_order_variants('ORD-PROBE', '[{"variantName":"NoSubBlocked"}]'::jsonb)`),
+    (err) => err?.code === '42501' && /Only order-entry roles/.test(err.message)
+  );
+
+  // V12: current_setting('role', true) IN ('authenticated', 'anon') still enforces end-user checks even when request.jwt.claim.role is blank
   await switchUser('20000000-0000-0000-0000-000000000005', '');
   await assert.rejects(
     () => db.query(`SELECT * FROM public.sync_order_variants('ORD-PROBE', '[{"variantName":"Blocked"}]'::jsonb)`),
@@ -589,11 +599,11 @@ test('V7 manual TEST invoice cleanup aborts unless exact 6 rows exist and cleans
     seedBeforeMigration: async (pre) => {
       await pre.exec(`
         INSERT INTO public.dispatch_shipments (dispatch_id, id, invoice_no) VALUES
-          ('PL-1', 'DISP-PL-1794627481423', 'inv-admin'),
-          ('PL-2', 'DISP-PL-1794627535609', 'inv-admin'),
-          ('PL-3', 'DISP-PL-1794627601198', 'inv-admin'),
-          ('PL-5', 'DISP-PL-1794627632354', 'inv-plant'),
-          ('PL-6', 'DISP-PL-1794627715864', 'inv-plant');
+          ('PL-1', 'DISP-PL-1794627481423', 'INV-admin'),
+          ('PL-2', 'DISP-PL-1794627535609', 'INV-admin'),
+          ('PL-3', 'DISP-PL-1794627601198', 'INV-admin'),
+          ('PL-5', 'DISP-PL-1794627632354', 'INV-plant'),
+          ('PL-6', 'DISP-PL-1794627715864', 'INV-plant');
       `);
       await assert.rejects(() => pre.exec(partCSql), /TEST-only invoice cleanup aborted/);
       // Clean manually so createVariantDb migration passes after negative assertion
@@ -602,17 +612,17 @@ test('V7 manual TEST invoice cleanup aborts unless exact 6 rows exist and cleans
   });
   await missingDb.close();
 
-  // Negative 2: an unexpected 7th duplicate row aborts cleanly
+  // Negative 2: an unexpected 7th duplicate row (even different casing 'inv-admin') aborts cleanly
   const extraDb = await createVariantDb({
     seedBeforeMigration: async (pre) => {
       await pre.exec(`
         INSERT INTO public.dispatch_shipments (dispatch_id, id, invoice_no) VALUES
-          ('PL-1', 'DISP-PL-1794627481423', 'inv-admin'),
-          ('PL-2', 'DISP-PL-1794627535609', 'inv-admin'),
-          ('PL-3', 'DISP-PL-1794627601198', 'inv-admin'),
-          ('PL-4', 'DISP-PL-1794627702128', 'inv-admin'),
-          ('PL-5', 'DISP-PL-1794627632354', 'inv-plant'),
-          ('PL-6', 'DISP-PL-1794627715864', 'inv-plant'),
+          ('PL-1', 'DISP-PL-1794627481423', 'INV-admin'),
+          ('PL-2', 'DISP-PL-1794627535609', 'INV-admin'),
+          ('PL-3', 'DISP-PL-1794627601198', 'INV-admin'),
+          ('PL-4', 'DISP-PL-1794627702128', 'INV-admin'),
+          ('PL-5', 'DISP-PL-1794627632354', 'INV-plant'),
+          ('PL-6', 'DISP-PL-1794627715864', 'INV-plant'),
           ('PL-EXTRA', 'DISP-PL-9999999999999', 'inv-admin');
       `);
       await assert.rejects(() => pre.exec(partCSql), /TEST-only invoice cleanup aborted/);
@@ -626,20 +636,27 @@ test('V7 manual TEST invoice cleanup aborts unless exact 6 rows exist and cleans
     seedBeforeMigration: async (pre) => {
       await pre.exec(`
         INSERT INTO public.dispatch_shipments (dispatch_id, id, invoice_no) VALUES
-          ('PL-2026-101', 'DISP-PL-1794627481423', 'inv-admin'),
-          ('PL-2026-102', 'DISP-PL-1794627535609', 'inv-admin'),
-          ('PL-2026-103', 'DISP-PL-1794627601198', 'inv-admin'),
-          ('PL-2026-104', 'DISP-PL-1794627702128', 'inv-admin'),
-          ('PL-2026-105', 'DISP-PL-1794627632354', 'inv-plant'),
-          ('PL-2026-106', 'DISP-PL-1794627715864', 'inv-plant');
+          ('PL-2026-101', 'DISP-PL-1794627481423', 'INV-admin'),
+          ('PL-2026-102', 'DISP-PL-1794627535609', 'INV-admin'),
+          ('PL-2026-103', 'DISP-PL-1794627601198', 'INV-admin'),
+          ('PL-2026-104', 'DISP-PL-1794627702128', 'INV-admin'),
+          ('PL-2026-105', 'DISP-PL-1794627632354', 'INV-plant'),
+          ('PL-2026-106', 'DISP-PL-1794627715864', 'INV-plant');
       `);
       await pre.exec(partCSql);
     }
   });
   const after = await cleanDb.query(`SELECT id, invoice_no FROM public.dispatch_shipments ORDER BY id`);
   assert.deepEqual(
-    after.rows.map((r) => r.invoice_no),
-    ['inv-admin', 'inv-admin-test-2', 'inv-admin-test-3', 'inv-plant', 'inv-admin-test-4', 'inv-plant-test-2']
+    after.rows,
+    [
+      { id: 'DISP-PL-1794627481423', invoice_no: 'INV-admin' },
+      { id: 'DISP-PL-1794627535609', invoice_no: 'INV-admin-test-2' },
+      { id: 'DISP-PL-1794627601198', invoice_no: 'INV-admin-test-3' },
+      { id: 'DISP-PL-1794627632354', invoice_no: 'INV-plant' },
+      { id: 'DISP-PL-1794627702128', invoice_no: 'INV-admin-test-4' },
+      { id: 'DISP-PL-1794627715864', invoice_no: 'INV-plant-test-2' }
+    ]
   );
   await cleanDb.close();
 });
@@ -683,6 +700,46 @@ test('V9 backfill ON CONFLICT DO NOTHING skip counter handles conflicting fallba
     mappedInvoiceErr?.message,
     'Invoice number INV-2026-099 is already used on packing list PL-2026-001.'
   );
+
+  // V13 candidate lookup escapes % _ \ and queries ilike + neq + limit(5) only (never full table download)
+  assert.equal(escapeIlikePattern(' INV_2026%01\\A '), 'INV\\_2026\\%01\\\\A');
+  const calls = [];
+  const fakeClient = {
+    from(table) {
+      calls.push(['from', table]);
+      return this;
+    },
+    select(cols) {
+      calls.push(['select', cols]);
+      return this;
+    },
+    ilike(col, pattern) {
+      calls.push(['ilike', col, pattern]);
+      return this;
+    },
+    neq(col, val) {
+      calls.push(['neq', col, val]);
+      return this;
+    },
+    limit(n) {
+      calls.push(['limit', n]);
+      return Promise.resolve({
+        data: [
+          { dispatch_id: 'PL-2026-002', invoice_no: 'INV_2026%01\\A' },
+          { dispatch_id: 'PL-2026-009', invoice_no: '  inv_2026%01\\a ' }
+        ]
+      });
+    }
+  };
+  const foundId = await lookupInvoiceConflictingPackingListWithClient(fakeClient, ' INV_2026%01\\A ', 'PL-2026-002');
+  assert.equal(foundId, 'PL-2026-009');
+  assert.deepEqual(calls, [
+    ['from', 'dispatch_shipments'],
+    ['select', 'dispatch_id, invoice_no'],
+    ['ilike', 'invoice_no', 'INV\\_2026\\%01\\\\A'],
+    ['neq', 'dispatch_id', 'PL-2026-002'],
+    ['limit', 5]
+  ]);
 
   // Primary-key 23505 still maps to packingListDuplicateMessage
   const pkErr = {

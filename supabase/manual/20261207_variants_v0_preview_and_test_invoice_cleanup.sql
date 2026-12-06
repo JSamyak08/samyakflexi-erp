@@ -76,51 +76,38 @@ ORDER BY 1;
 --   v_admin_count integer;
 --   v_plant_count integer;
 --   v_extra_count integer;
---   v_updated integer;
+--   v_step integer;
+--   v_updated integer := 0;
 -- BEGIN
 --   SELECT
---     count(*) FILTER (WHERE id = ANY(v_expected_admin) AND invoice_no = 'inv-admin'),
---     count(*) FILTER (WHERE id = ANY(v_expected_plant) AND invoice_no = 'inv-plant'),
+--     count(*) FILTER (WHERE id = ANY(v_expected_admin) AND invoice_no = 'INV-admin'),
+--     count(*) FILTER (WHERE id = ANY(v_expected_plant) AND invoice_no = 'INV-plant'),
 --     count(*) FILTER (WHERE NOT (id = ANY(v_expected_all)))
 --   INTO v_admin_count, v_plant_count, v_extra_count
 --   FROM public.dispatch_shipments
---   WHERE invoice_no IN ('inv-admin', 'inv-plant');
+--   WHERE lower(btrim(invoice_no)) IN ('inv-admin', 'inv-plant');
 --
 --   IF v_admin_count <> 4 OR v_plant_count <> 2 OR v_extra_count <> 0 THEN
---     RAISE EXCEPTION 'TEST-only invoice cleanup aborted: expected exactly 4 inv-admin rows and 2 inv-plant rows by exact id (got admin=%, plant=%, extra=%)',
+--     RAISE EXCEPTION 'TEST-only invoice cleanup aborted: expected exactly 4 INV-admin rows and 2 INV-plant rows by exact id (got admin=%, plant=%, extra=%)',
 --       v_admin_count, v_plant_count, v_extra_count;
 --   END IF;
 --
---   WITH ranked AS (
---     SELECT id, invoice_no,
---            row_number() OVER (PARTITION BY invoice_no ORDER BY created_at NULLS FIRST, id) AS rn
---     FROM public.dispatch_shipments
---     WHERE id IN (
---         'DISP-PL-1794627481423',
---         'DISP-PL-1794627535609',
---         'DISP-PL-1794627601198',
---         'DISP-PL-1794627702128',
---         'DISP-PL-1794627632354',
---         'DISP-PL-1794627715864'
---       )
---       AND invoice_no IN ('inv-admin', 'inv-plant')
---   )
---   UPDATE public.dispatch_shipments AS d
---   SET invoice_no = d.invoice_no || '-test-' || r.rn::text
---   FROM ranked AS r
---   WHERE d.id = r.id
---     AND d.id IN (
---       'DISP-PL-1794627481423',
---       'DISP-PL-1794627535609',
---       'DISP-PL-1794627601198',
---       'DISP-PL-1794627702128',
---       'DISP-PL-1794627632354',
---       'DISP-PL-1794627715864'
---     )
---     AND d.invoice_no IN ('inv-admin', 'inv-plant')
---     AND r.rn > 1;
+--   UPDATE public.dispatch_shipments SET invoice_no = 'INV-admin-test-2' WHERE id = 'DISP-PL-1794627535609' AND invoice_no = 'INV-admin';
+--   GET DIAGNOSTICS v_step = ROW_COUNT;
+--   v_updated := v_updated + v_step;
 --
---   GET DIAGNOSTICS v_updated = ROW_COUNT;
+--   UPDATE public.dispatch_shipments SET invoice_no = 'INV-admin-test-3' WHERE id = 'DISP-PL-1794627601198' AND invoice_no = 'INV-admin';
+--   GET DIAGNOSTICS v_step = ROW_COUNT;
+--   v_updated := v_updated + v_step;
+--
+--   UPDATE public.dispatch_shipments SET invoice_no = 'INV-admin-test-4' WHERE id = 'DISP-PL-1794627702128' AND invoice_no = 'INV-admin';
+--   GET DIAGNOSTICS v_step = ROW_COUNT;
+--   v_updated := v_updated + v_step;
+--
+--   UPDATE public.dispatch_shipments SET invoice_no = 'INV-plant-test-2' WHERE id = 'DISP-PL-1794627715864' AND invoice_no = 'INV-plant';
+--   GET DIAGNOSTICS v_step = ROW_COUNT;
+--   v_updated := v_updated + v_step;
+--
 --   IF v_updated <> 4 THEN
 --     RAISE EXCEPTION 'Expected 4 duplicate rows updated, got %', v_updated;
 --   END IF;
