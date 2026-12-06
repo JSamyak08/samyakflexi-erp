@@ -41,9 +41,12 @@ export const REQUIRED_TABLES = {
   orders: {
     columns: [
       'id', 'job_name', 'order_qty_kg', 'status',
-      'close_mode', 'closed_by', 'closed_at', 'close_reason', 'over_dispatch_warning',
+      'close_mode', 'closed_by', 'closed_at', 'close_reason', 'close_dispatched_kg', 'over_dispatch_warning',
       'job_details', 'print_active_slot'
-    ]
+    ],
+    migrationHint: {
+      close_dispatched_kg: '20261207100000_order_close_95_rule.sql'
+    }
   },
   production_records: {
     columns: [

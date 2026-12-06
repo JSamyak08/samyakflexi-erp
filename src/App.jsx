@@ -6798,7 +6798,6 @@ export default function App() {
             onSaveSFGGood={handleSaveSFGGood}
             onApproveProductionRecord={handleApproveProductionRecord}
             onUpdateJobMaster={handleUpdateJobMaster}
-            onUpdateJobMaster={handleUpdateJobMaster}
             onUpdateCylinder={handleUpdateCylinder}
             onAddRoll={handleAddRoll}
             onManualCloseOrder={handleManualCloseOrder}

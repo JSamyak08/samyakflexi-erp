@@ -21,18 +21,18 @@ WITH pct_cfg AS (
 ),
 pending_by_order AS (
   SELECT
-    btrim(s.order_id) AS order_id,
+    NULLIF(NULLIF(btrim(regexp_replace(lower(btrim(coalesce(s.order_id, ''))), '^(pr-|rec-)+', '')), ''), 'n/a') AS order_id,
     COALESCE(SUM(
       COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0))
     ), 0) AS pending_stock_kg
   FROM public.sfg_goods AS s
-  WHERE nullif(btrim(COALESCE(s.order_id, '')), '') IS NOT NULL
+  WHERE NULLIF(NULLIF(btrim(regexp_replace(lower(btrim(coalesce(s.order_id, ''))), '^(pr-|rec-)+', '')), ''), 'n/a') IS NOT NULL
     AND COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0)) > 0.05
     AND lower(btrim(COALESCE(s.status, ''))) NOT IN (
       'dispatched', 'fully consumed', 'consumed', 'reversed', 'reverted', 'scrapped'
     )
     AND COALESCE(s.sfg_batch_code, '') NOT LIKE 'SFG-LOT-%'
-  GROUP BY btrim(s.order_id)
+  GROUP BY 1
 ),
 order_eval AS (
   SELECT
@@ -47,7 +47,8 @@ order_eval AS (
     cfg.pct AS close_dispatch_pct
   FROM public.orders AS o
   CROSS JOIN pct_cfg AS cfg
-  LEFT JOIN pending_by_order AS p ON p.order_id = btrim(o.id)
+  LEFT JOIN pending_by_order AS p
+    ON p.order_id = NULLIF(NULLIF(btrim(regexp_replace(lower(btrim(coalesce(o.id, ''))), '^(pr-|rec-)+', '')), ''), 'n/a')
   WHERE o.status = 'Completed'
     AND COALESCE(o.close_mode, '') = 'auto'
 )
@@ -109,11 +110,12 @@ SELECT
   COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0)) AS pending_kg,
   s.total_net_kg
 FROM public.sfg_goods AS s
-WHERE nullif(btrim(COALESCE(s.order_id, '')), '') IS NOT NULL
+WHERE NULLIF(NULLIF(btrim(regexp_replace(lower(btrim(coalesce(s.order_id, ''))), '^(pr-|rec-)+', '')), ''), 'n/a') IS NOT NULL
   AND NOT EXISTS (
     SELECT 1
     FROM public.orders AS o
-    WHERE btrim(o.id) = btrim(s.order_id)
+    WHERE NULLIF(NULLIF(btrim(regexp_replace(lower(btrim(coalesce(o.id, ''))), '^(pr-|rec-)+', '')), ''), 'n/a')
+        = NULLIF(NULLIF(btrim(regexp_replace(lower(btrim(coalesce(s.order_id, ''))), '^(pr-|rec-)+', '')), ''), 'n/a')
   )
   AND COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0)) > 0.05
   AND lower(btrim(COALESCE(s.status, ''))) NOT IN (

@@ -42,7 +42,7 @@ BEGIN
     IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
     RETURN NEW;
   END IF;
-  IF auth.uid() IS NULL AND current_user NOT IN ('authenticated', 'anon') THEN
+  IF auth.uid() IS NULL AND COALESCE(current_setting('role', true), '') NOT IN ('authenticated', 'anon') THEN
     IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
     RETURN NEW;
   END IF;
@@ -125,7 +125,7 @@ SET search_path = ''
 AS $$
 DECLARE
   total_pending numeric := 0;
-  v_order_id text := btrim(COALESCE(p_order_id, ''));
+  v_order_id text := private.clean_order_id(p_order_id);
 BEGIN
   IF v_order_id = '' THEN
     RETURN 0::numeric;
@@ -135,7 +135,7 @@ BEGIN
   ), 0)
   INTO total_pending
   FROM public.sfg_goods AS s
-  WHERE btrim(COALESCE(s.order_id, '')) = v_order_id
+  WHERE private.clean_order_id(s.order_id) = v_order_id
     AND COALESCE(s.available_kg, GREATEST(COALESCE(s.total_net_kg, 0) - COALESCE(s.consumed_kg, 0), 0)) > 0.05
     AND NOT (lower(btrim(COALESCE(s.status, ''))) = ANY (private.sfg_non_pending_statuses()))
     AND COALESCE(s.sfg_batch_code, '') NOT LIKE 'SFG-LOT-%';
@@ -239,13 +239,15 @@ BEGIN
 END;
 $$;
 
--- Backfill close_dispatched_kg for existing auto-closed Completed orders so
--- installing this migration never reopens them.
+-- Backfill close_dispatched_kg ONLY where strict dispatched kg > 0 so existing
+-- valid auto-closed Completed orders stay closed; orders with 0 strict dispatch
+-- stay NULL and are re-checked below by private.refresh_order_dispatch_status.
 UPDATE public.orders AS o
-SET close_dispatched_kg = COALESCE(private.order_dispatched_kg(o.id, private.clean_job_name(o.job_name)), 0)
+SET close_dispatched_kg = private.order_dispatched_kg(o.id, private.clean_job_name(o.job_name))
 WHERE o.status = 'Completed'
   AND COALESCE(o.close_mode, '') = 'auto'
-  AND o.close_dispatched_kg IS NULL;
+  AND o.close_dispatched_kg IS NULL
+  AND COALESCE(private.order_dispatched_kg(o.id, private.clean_job_name(o.job_name)), 0) > 0;
 
 CREATE OR REPLACE FUNCTION private.refresh_order_dispatch_status(p_order_id text)
 RETURNS void
@@ -332,8 +334,10 @@ BEGIN
   END IF;
 
   IF row.status = 'Completed' AND row.close_mode = 'auto' THEN
-    IF row.close_dispatched_kg IS NOT NULL AND dispatched < row.close_dispatched_kg THEN
-      next_status := CASE WHEN dispatched > 0 THEN 'Balance Dispatch Pending' ELSE 'In Production' END;
+    IF COALESCE(row.close_dispatched_kg, 0) <= 0
+       OR dispatched <= 0
+       OR dispatched < row.close_dispatched_kg THEN
+      next_status := CASE WHEN dispatched > 0 AND order_qty > 0 THEN 'Balance Dispatch Pending' ELSE 'In Production' END;
       PERFORM private.write_order_dispatch_status(row.id, next_status, NULL, NULL, NULL, NULL, NULL, NULL);
     END IF;
     RETURN;
@@ -359,6 +363,23 @@ BEGIN
 END;
 $$;
 
+-- Re-check any auto-closed Completed order whose strict dispatch is 0 (close_dispatched_kg NULL/0)
+-- so bogus cross-order auto-closes (e.g. ORD-2026-276) reopen cleanly on migration apply.
+DO $$
+DECLARE
+  v_order record;
+BEGIN
+  FOR v_order IN
+    SELECT id
+    FROM public.orders
+    WHERE status = 'Completed'
+      AND COALESCE(close_mode, '') = 'auto'
+      AND COALESCE(close_dispatched_kg, 0) <= 0
+  LOOP
+    PERFORM private.refresh_order_dispatch_status(v_order.id);
+  END LOOP;
+END $$;
+
 CREATE OR REPLACE FUNCTION private.refresh_sfg_goods_insert_order_status()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -368,10 +389,12 @@ AS $$
 DECLARE
   v_order_ids text[];
 BEGIN
-  SELECT COALESCE(array_agg(DISTINCT btrim(n.order_id)), ARRAY[]::text[])
+  SELECT COALESCE(array_agg(DISTINCT o.id), ARRAY[]::text[])
   INTO v_order_ids
   FROM new_rows AS n
-  WHERE nullif(btrim(n.order_id), '') IS NOT NULL;
+  JOIN public.orders AS o
+    ON private.clean_order_id(o.id) = private.clean_order_id(n.order_id)
+  WHERE private.clean_order_id(n.order_id) <> '';
   PERFORM private.refresh_orders_dispatch_status(v_order_ids);
   RETURN NULL;
 END;
@@ -389,19 +412,23 @@ BEGIN
   SELECT COALESCE(array_agg(DISTINCT oid), ARRAY[]::text[])
   INTO v_order_ids
   FROM (
-    SELECT btrim(n.order_id) AS oid
+    SELECT o.id AS oid
     FROM new_rows AS n
-    JOIN old_rows AS o ON o.id = n.id
-    WHERE (n.available_kg IS DISTINCT FROM o.available_kg
-           OR n.status IS DISTINCT FROM o.status
-           OR n.order_id IS DISTINCT FROM o.order_id)
-      AND nullif(btrim(n.order_id), '') IS NOT NULL
+    JOIN old_rows AS old_r ON old_r.id = n.id
+    JOIN public.orders AS o
+      ON private.clean_order_id(o.id) = private.clean_order_id(n.order_id)
+    WHERE (n.available_kg IS DISTINCT FROM old_r.available_kg
+           OR n.status IS DISTINCT FROM old_r.status
+           OR n.order_id IS DISTINCT FROM old_r.order_id)
+      AND private.clean_order_id(n.order_id) <> ''
     UNION
-    SELECT btrim(o.order_id) AS oid
-    FROM old_rows AS o
-    JOIN new_rows AS n ON n.id = o.id
-    WHERE n.order_id IS DISTINCT FROM o.order_id
-      AND nullif(btrim(o.order_id), '') IS NOT NULL
+    SELECT o.id AS oid
+    FROM old_rows AS old_r
+    JOIN new_rows AS n ON n.id = old_r.id
+    JOIN public.orders AS o
+      ON private.clean_order_id(o.id) = private.clean_order_id(old_r.order_id)
+    WHERE n.order_id IS DISTINCT FROM old_r.order_id
+      AND private.clean_order_id(old_r.order_id) <> ''
   ) AS changed;
   PERFORM private.refresh_orders_dispatch_status(v_order_ids);
   RETURN NULL;
@@ -417,10 +444,12 @@ AS $$
 DECLARE
   v_order_ids text[];
 BEGIN
-  SELECT COALESCE(array_agg(DISTINCT btrim(o.order_id)), ARRAY[]::text[])
+  SELECT COALESCE(array_agg(DISTINCT o.id), ARRAY[]::text[])
   INTO v_order_ids
-  FROM old_rows AS o
-  WHERE nullif(btrim(o.order_id), '') IS NOT NULL;
+  FROM old_rows AS old_r
+  JOIN public.orders AS o
+    ON private.clean_order_id(o.id) = private.clean_order_id(old_r.order_id)
+  WHERE private.clean_order_id(old_r.order_id) <> '';
   PERFORM private.refresh_orders_dispatch_status(v_order_ids);
   RETURN NULL;
 END;

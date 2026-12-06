@@ -10,6 +10,7 @@ import {
   remainingStockForOrder,
   reopenWarningMessage
 } from '../src/utils/orderAutoClose.js';
+import { REQUIRED_TABLES } from '../scripts/check-prod-schema.mjs';
 
 const dcOnceSql = fs.readFileSync(
   new URL('../supabase/migrations/20261114020000_delivery_challan_once.sql', import.meta.url),
@@ -139,8 +140,8 @@ async function createDb({ seedPreMigration = null } = {}) {
   await db.exec(dcOnceSql);
   await db.exec(closeTriggerSql);
   if (seedPreMigration) await seedPreMigration(db);
-  await db.exec(close95Sql);
   await db.exec(strictSql);
+  await db.exec(close95Sql);
   await db.exec(`
     GRANT USAGE ON SCHEMA auth, public, private TO authenticated;
     GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
@@ -348,11 +349,17 @@ test('migration backfills close_dispatched_kg and never reopens existing Complet
   const afterRefresh = await db.query(`SELECT status FROM public.orders WHERE id = 'ORD-2026-237'`);
   assert.equal(afterRefresh.rows[0].status, 'Completed');
 
-  // Post-migration C6 report matches too (all 3 labelled sections)
+  // Post-migration C6 report: ORD-2026-237 stays Completed (dispatched 920 > 0) and is flagged;
+  // ORD-ZERO-QTY had 0 strict dispatch, so Item 1 reopens it cleanly to In Production (close_dispatched_kg NULL).
+  const reopenedZero = await db.query(`SELECT status, close_mode, close_dispatched_kg FROM public.orders WHERE id = 'ORD-ZERO-QTY'`);
+  assert.equal(reopenedZero.rows[0].status, 'In Production');
+  assert.equal(reopenedZero.rows[0].close_mode, null);
+  assert.equal(reopenedZero.rows[0].close_dispatched_kg, null);
+
   const [stmt1, stmt2, stmt3] = manualReportStatements();
   assert.ok(stmt1 && stmt2 && stmt3);
   const reportOrders = await db.query(stmt1);
-  assert.equal(reportOrders.rows.length, 2);
+  assert.equal(reportOrders.rows.length, 1);
   const r237 = reportOrders.rows.find((r) => r.order_id === 'ORD-2026-237');
   assert.match(r237.reason, /dispatched <= 95%/);
   assert.match(r237.reason, /pending stock 25\.00 kg/);
@@ -588,6 +595,133 @@ test('client/server parity table for C7 clamp, C8 stock rules, C10/C11/C12/C17 U
   assert.equal(ORDER_CLOSE_DISPATCH_PCT, 95);
   assert.match(appSrc, /onManualCloseOrder=\{handleManualCloseOrder\}/);
   assert.equal(reopenWarningMessage('ORD-1').includes('superseded'), true);
+
+  // Item 6: onUpdateJobMaster must not be passed twice to ProductionRecordManagement
+  const prmBlock = appSrc.slice(
+    appSrc.indexOf('<ProductionRecordManagement'),
+    appSrc.indexOf('/>', appSrc.indexOf('<ProductionRecordManagement'))
+  );
+  assert.equal(prmBlock.match(/onUpdateJobMaster=\{handleUpdateJobMaster\}/g)?.length, 1);
+
+  // Item 7: check-prod-schema verifies orders.close_dispatched_kg with 20261207100000 migrationHint
+  assert.ok(REQUIRED_TABLES.orders.columns.includes('close_dispatched_kg'));
+  assert.equal(REQUIRED_TABLES.orders.migrationHint.close_dispatched_kg, '20261207100000_order_close_95_rule.sql');
+
+  await db.close();
+});
+
+test('Item 1: auto-closed order with 0 strict dispatch (recorded NULL or 0) reopens after migration + refresh while manual stays Completed', async () => {
+  const db = await createDb({
+    seedPreMigration: async (preDb) => {
+      await preDb.exec(`
+        INSERT INTO public.orders (id, job_name, order_qty_kg, status, close_mode, closed_by, closed_at) VALUES
+          ('ORD-2026-237', 'Chocovalley Double Dairy Inner', 2500, 'Completed', 'auto', 'auto-close', now()),
+          ('ORD-2026-276', 'Chocovalley Double Dairy Inner', 1000, 'Completed', 'auto', 'auto-close', now()),
+          ('ORD-MANUAL-0', 'Manual Zero Dispatch', 1000, 'Completed', 'manual', 'admin', now());
+        INSERT INTO public.dispatch_shipments (id, dispatch_id, order_id, job_name, packing_status, total_net_weight_kg, items)
+        VALUES ('PL-237', 'PL-237', 'ORD-2026-237', 'Chocovalley Double Dairy Inner', 'Finalised', 2785.55,
+          '[{"orderId":"ORD-2026-237","netWeightKg":2785.55}]'::jsonb);
+        INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload)
+        VALUES ('DC-237', 'SIL/DC/26-27/237', 'Sale of Goods',
+          '{"challanNature":"Sale of Goods","orderId":"ORD-2026-237","jobName":"Chocovalley Double Dairy Inner","linkedPackingListIds":["PL-237"],"items":[{"orderId":"ORD-2026-237","quantity":2785.55,"unit":"Kg"}]}'::jsonb);
+      `);
+    }
+  });
+
+  // Backfill + refresh reopened ORD-2026-276 (0 strict dispatch, recorded NULL) and kept manual close & 237 untouched
+  await db.exec(`SELECT private.refresh_order_dispatch_status('ORD-2026-276')`);
+  const res276 = await db.query(`SELECT status, close_mode, close_dispatched_kg FROM public.orders WHERE id = 'ORD-2026-276'`);
+  assert.equal(res276.rows[0].status, 'In Production');
+  assert.equal(res276.rows[0].close_mode, null);
+  assert.equal(res276.rows[0].close_dispatched_kg, null);
+
+  const res237 = await db.query(`SELECT status, close_mode, close_dispatched_kg FROM public.orders WHERE id = 'ORD-2026-237'`);
+  assert.equal(res237.rows[0].status, 'Completed');
+  assert.equal(res237.rows[0].close_mode, 'auto');
+  assert.equal(Number(res237.rows[0].close_dispatched_kg), 2785.55);
+
+  await db.exec(`SELECT private.refresh_order_dispatch_status('ORD-MANUAL-0')`);
+  const resMan = await db.query(`SELECT status, close_mode FROM public.orders WHERE id = 'ORD-MANUAL-0'`);
+  assert.equal(resMan.rows[0].status, 'Completed');
+  assert.equal(resMan.rows[0].close_mode, 'manual');
+
+  // Also test auto-closed order with close_dispatched_kg = 0 and partial dispatch (50%) -> reopens to Balance Dispatch Pending with NULL close_dispatched_kg
+  await db.exec(`
+    INSERT INTO public.orders (id, job_name, order_qty_kg, status, close_mode, close_dispatched_kg)
+    VALUES ('ORD-ZERO-REC', 'Zero Recorded Auto', 1000, 'Completed', 'auto', 0);
+    INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload)
+    VALUES ('DC-ZR', 'SIL/DC/26-27/888', 'Sale of Goods',
+      '{"challanNature":"Sale of Goods","orderId":"ORD-ZERO-REC","items":[{"orderId":"ORD-ZERO-REC","quantity":500,"unit":"Kg"}]}'::jsonb);
+  `);
+  const resZr = await db.query(`SELECT status, close_mode, close_dispatched_kg FROM public.orders WHERE id = 'ORD-ZERO-REC'`);
+  assert.equal(resZr.rows[0].status, 'Balance Dispatch Pending');
+  assert.equal(resZr.rows[0].close_mode, null);
+  assert.equal(resZr.rows[0].close_dispatched_kg, null);
+
+  await db.close();
+});
+
+test('Item 3 & 8: SET ROLE authenticated with blank sub enforces guard_order_close_dispatch_pct, and order_pending_stock_kg / triggers / report match clean_order_id parity', async () => {
+  const db = await createDb();
+  await db.exec(`
+    INSERT INTO public.orders (id, job_name, order_qty_kg, status)
+    VALUES ('ORD-X', 'Parity Job', 1000, 'In Production');
+    INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload)
+    VALUES ('DC-X', 'SIL/DC/26-27/777', 'Sale of Goods',
+      '{"challanNature":"Sale of Goods","orderId":"ORD-X","items":[{"orderId":"ORD-X","quantity":980,"unit":"Kg"}]}'::jsonb);
+  `);
+
+  // Completed at 98% initially (no stock)
+  let rowX = await db.query(`SELECT status FROM public.orders WHERE id = 'ORD-X'`);
+  assert.equal(rowX.rows[0].status, 'Completed');
+
+  // Insert sfg_goods using padded lowercase + PR- prefixed order_id: SQL pending, trigger, report, and JS all match cleanly
+  await db.exec(`
+    INSERT INTO public.sfg_goods (id, order_id, sfg_batch_code, status, available_kg) VALUES
+      ('sfg-x-1', ' ord-x ', 'FG-BC-ORDX-1', 'Ready for Dispatch', 20),
+      ('sfg-x-2', 'PR-ORD-x', 'FG-BC-ORDX-2', 'In Stock', 15);
+  `);
+  const pendingSql = await db.query(`SELECT private.order_pending_stock_kg('ORD-X') AS kg, private.order_pending_stock_kg(' pr-ord-x ') AS kg_pref`);
+  assert.equal(Number(pendingSql.rows[0].kg), 35);
+  assert.equal(Number(pendingSql.rows[0].kg_pref), 35);
+
+  const sfgFixtures = [
+    { id: 'sfg-x-1', orderId: ' ord-x ', sfgBatchCode: 'FG-BC-ORDX-1', status: 'Ready for Dispatch', availableKg: 20 },
+    { id: 'sfg-x-2', orderId: 'PR-ORD-x', sfgBatchCode: 'FG-BC-ORDX-2', status: 'In Stock', availableKg: 15 }
+  ];
+  assert.equal(remainingStockForOrder({ id: 'ORD-X' }, sfgFixtures).pendingKg, 35);
+
+  // Clean one row and change status on second via statement trigger -> closes ORD-X cleanly once both clear
+  await db.exec(`UPDATE public.sfg_goods SET status = 'Dispatched', available_kg = 0 WHERE id IN ('sfg-x-1', 'sfg-x-2')`);
+  rowX = await db.query(`SELECT status FROM public.orders WHERE id = 'ORD-X'`);
+  assert.equal(rowX.rows[0].status, 'Completed');
+
+  // Re-insert open PR-ORD-x stock on an auto-closed order with 96% recorded dispatch to verify report Section 1
+  // flags it cleanly as pending 15.00 kg (and NOT as a Section 3 orphan)
+  await db.exec(`
+    INSERT INTO public.orders (id, job_name, order_qty_kg, status)
+    VALUES ('ORD-X-RPT', 'Parity Report Job', 1000, 'In Production');
+    INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload)
+    VALUES ('DC-X-RPT', 'SIL/DC/26-27/778', 'Sale of Goods',
+      '{"challanNature":"Sale of Goods","orderId":"ORD-X-RPT","items":[{"orderId":"ORD-X-RPT","quantity":960,"unit":"Kg"}]}'::jsonb);
+    INSERT INTO public.sfg_goods (id, order_id, sfg_batch_code, status, available_kg)
+    VALUES ('sfg-xrpt', 'PR-ord-x-rpt', 'FG-BC-XRPT-1', 'Ready for Dispatch', 15);
+  `);
+  const [stmt1, , stmt3] = manualReportStatements();
+  const s1 = await db.query(stmt1);
+  assert.match(s1.rows.find((r) => r.order_id === 'ORD-X-RPT')?.reason || '', /pending stock 15\.00 kg/);
+  const s3 = await db.query(stmt3);
+  assert.equal(s3.rows.some((r) => r.id === 'sfg-xrpt'), false);
+
+  // Item 3: SET ROLE authenticated with blank request.jwt.claim.sub still enforces 42501 on order_close_dispatch_pct
+  await db.exec('RESET ROLE');
+  await db.query(`SELECT set_config('request.jwt.claim.sub', '', false)`);
+  await db.query(`SELECT set_config('request.jwt.claim.role', '', false)`);
+  await db.exec('SET ROLE authenticated');
+  await assert.rejects(
+    () => db.query(`UPDATE public.system_settings SET setting_value = '90' WHERE setting_key = 'order_close_dispatch_pct'`),
+    (err) => err?.code === '42501'
+  );
 
   await db.close();
 });
