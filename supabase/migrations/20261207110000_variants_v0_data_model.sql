@@ -103,7 +103,7 @@ DECLARE
   v_missing_label text;
 BEGIN
   IF auth.uid() IS NOT NULL
-     OR current_user IN ('authenticated', 'anon') THEN
+     OR COALESCE(current_setting('role', true), '') IN ('authenticated', 'anon') THEN
     v_end_user := true;
   END IF;
 
@@ -410,7 +410,8 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  IF auth.uid() IS NOT NULL OR current_user IN ('authenticated', 'anon') THEN
+  IF auth.uid() IS NOT NULL
+     OR COALESCE(current_setting('role', true), '') IN ('authenticated', 'anon') THEN
     IF NOT ('Admin' = ANY(private.app_roles())) THEN
       RAISE EXCEPTION 'Only an Admin can modify % setting', v_key
         USING ERRCODE = '42501';

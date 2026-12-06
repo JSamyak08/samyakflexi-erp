@@ -30,6 +30,28 @@ export function isPackingListConflict(error) {
     || message.includes('cannot overwrite');
 }
 
+export function escapeIlikePattern(value) {
+  return String(value || '').trim().replace(/[\\%_]/g, '\\$&');
+}
+
+export async function lookupInvoiceConflictingPackingListWithClient(client, invoiceNo, currentDispatchId) {
+  const trimmed = String(invoiceNo || '').trim();
+  if (!trimmed || !client) return '';
+  const escaped = escapeIlikePattern(trimmed);
+  const { data } = await client
+    .from('dispatch_shipments')
+    .select('dispatch_id, invoice_no')
+    .ilike('invoice_no', escaped)
+    .neq('dispatch_id', String(currentDispatchId || ''))
+    .limit(5);
+  const target = trimmed.toLowerCase();
+  const match = (data || []).find((row) => (
+    String(row?.invoice_no || '').trim().toLowerCase() === target
+    && String(row?.dispatch_id || '') !== String(currentDispatchId || '')
+  ));
+  return String(match?.dispatch_id || '').trim();
+}
+
 export async function resolveDispatchShipmentError(error, payload, { findConflict } = {}) {
   if (isInvoiceNoConflict(error)) {
     let existingId = '';

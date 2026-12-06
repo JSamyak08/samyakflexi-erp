@@ -7,6 +7,7 @@ import { supabase, isSupabaseConfigured } from './supabaseClient';
 import {
   invoiceNoDuplicateMessage,
   isInvoiceNoConflict,
+  lookupInvoiceConflictingPackingListWithClient,
   packingListDuplicateMessage,
   resolveDispatchShipmentError
 } from '../utils/dispatchShipmentErrors.js';
@@ -1650,18 +1651,8 @@ export {
 };
 
 async function lookupInvoiceConflictingPackingList(invoiceNo, currentDispatchId) {
-  const trimmed = String(invoiceNo || '').trim();
-  if (!trimmed || !isSupabaseConfigured()) return '';
-  const { data } = await supabase
-    .from('dispatch_shipments')
-    .select('dispatch_id, invoice_no')
-    .neq('invoice_no', '');
-  const target = trimmed.toLowerCase();
-  const match = (data || []).find((row) => (
-    String(row?.invoice_no || '').trim().toLowerCase() === target
-    && String(row?.dispatch_id || '') !== String(currentDispatchId || '')
-  ));
-  return String(match?.dispatch_id || '').trim();
+  if (!isSupabaseConfigured()) return '';
+  return lookupInvoiceConflictingPackingListWithClient(supabase, invoiceNo, currentDispatchId);
 }
 
 export async function allocatePackingListNo() {
