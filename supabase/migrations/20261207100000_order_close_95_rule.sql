@@ -3,13 +3,14 @@
 --    via private.order_close_dispatch_pct(); leaves order_close_tolerance_pct
 --    row in place for rollback without reading it.
 -- 2. Adds private.sfg_non_pending_statuses() and private.order_pending_stock_kg(text)
---    matching strictly on order_id = p_order_id, excluding Dispatched /
+--    matching strictly via private.clean_order_id(order_id) = private.clean_order_id(p_order_id), excluding Dispatched /
 --    Fully Consumed / Consumed / Reversed / Reverted / Scrapped, available_kg > 0.05,
 --    and excluding SFG-LOT-% reusable lots.
 -- 3. Adds orders.close_dispatched_kg, backfills existing auto-closed Completed orders
---    so migration reopens nothing, and rewrites private.refresh_order_dispatch_status
+--    only when strict dispatched > 0 (zero-dispatch auto closes stay NULL and are
+--    re-checked / may reopen on apply), and rewrites private.refresh_order_dispatch_status
 --    to close strictly above pct% dispatched with pending <= 0.05 and only reopen an
---    auto-closed order when dispatched kg drops below close_dispatched_kg.
+--    auto-closed order when dispatched kg drops below close_dispatched_kg - 0.01 (or <= 0 / NULL).
 -- 4. Adds statement-level AFTER INSERT, AFTER UPDATE, and AFTER DELETE triggers on
 --    public.sfg_goods (REFERENCING transition tables) to refresh order close status
 --    when stock changes or is deleted.
@@ -336,7 +337,7 @@ BEGIN
   IF row.status = 'Completed' AND row.close_mode = 'auto' THEN
     IF COALESCE(row.close_dispatched_kg, 0) <= 0
        OR dispatched <= 0
-       OR dispatched < row.close_dispatched_kg THEN
+       OR dispatched < row.close_dispatched_kg - 0.01 THEN
       next_status := CASE WHEN dispatched > 0 AND order_qty > 0 THEN 'Balance Dispatch Pending' ELSE 'In Production' END;
       PERFORM private.write_order_dispatch_status(row.id, next_status, NULL, NULL, NULL, NULL, NULL, NULL);
     END IF;

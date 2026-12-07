@@ -723,5 +723,51 @@ test('Item 3 & 8: SET ROLE authenticated with blank sub enforces guard_order_clo
     (err) => err?.code === '42501'
   );
 
+  // Observable statement-trigger mapping on sfg_goods (' ord-y ' -> 'ORD-Y'):
+  // Insert open stock BEFORE 98% challan so ORD-Y starts not Completed, then clear it via UPDATE only.
+  await db.exec('RESET ROLE');
+  await db.exec(`
+    INSERT INTO public.orders (id, job_name, order_qty_kg, status)
+    VALUES ('ORD-Y', 'Trigger Observable Job', 1000, 'In Production');
+    INSERT INTO public.sfg_goods (id, order_id, sfg_batch_code, status, available_kg)
+    VALUES ('sfg-y-1', ' ord-y ', 'FG-BC-ORDY-1', 'Ready for Dispatch', 20);
+    INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload)
+    VALUES ('DC-Y', 'SIL/DC/26-27/779', 'Sale of Goods',
+      '{"challanNature":"Sale of Goods","orderId":"ORD-Y","items":[{"orderId":"ORD-Y","quantity":980,"unit":"Kg"}]}'::jsonb);
+  `);
+  let rowY = await db.query(`SELECT status, close_mode FROM public.orders WHERE id = 'ORD-Y'`);
+  assert.notEqual(rowY.rows[0].status, 'Completed');
+  assert.equal(rowY.rows[0].status, 'Balance Dispatch Pending');
+
+  await db.exec(`UPDATE public.sfg_goods SET status = 'Dispatched', available_kg = 0 WHERE id = 'sfg-y-1'`);
+  rowY = await db.query(`SELECT status, close_mode, close_dispatched_kg FROM public.orders WHERE id = 'ORD-Y'`);
+  assert.equal(rowY.rows[0].status, 'Completed');
+  assert.equal(rowY.rows[0].close_mode, 'auto');
+  assert.equal(Number(rowY.rows[0].close_dispatched_kg), 980);
+
+  await db.close();
+});
+
+test('0.01 kg rounding tolerance prevents reopening an auto-closed order when strict dispatch is 999.996 vs close_dispatched_kg 1000.00', async () => {
+  const db = await createDb();
+  await db.exec(`
+    INSERT INTO public.orders (id, job_name, order_qty_kg, status)
+    VALUES ('ORD-ROUND', 'Rounding Tolerance Job', 1000, 'In Production');
+    INSERT INTO public.delivery_challans (id, challan_no, challan_nature, payload)
+    VALUES ('DC-ROUND', 'SIL/DC/26-27/899', 'Sale of Goods',
+      '{"challanNature":"Sale of Goods","orderId":"ORD-ROUND","items":[{"orderId":"ORD-ROUND","quantity":999.996,"unit":"Kg"}]}'::jsonb);
+    UPDATE public.orders
+       SET status = 'Completed',
+           close_mode = 'auto',
+           close_dispatched_kg = 1000.00
+     WHERE id = 'ORD-ROUND';
+    INSERT INTO public.sfg_goods (id, order_id, sfg_batch_code, status, available_kg)
+    VALUES ('sfg-round', 'ORD-ROUND', 'FG-BC-ROUND-1', 'Ready for Dispatch', 10);
+  `);
+  await db.exec(`SELECT private.refresh_order_dispatch_status('ORD-ROUND')`);
+  const res = await db.query(`SELECT status, close_mode, close_dispatched_kg FROM public.orders WHERE id = 'ORD-ROUND'`);
+  assert.equal(res.rows[0].status, 'Completed');
+  assert.equal(res.rows[0].close_mode, 'auto');
+  assert.equal(Number(res.rows[0].close_dispatched_kg), 1000);
   await db.close();
 });
