@@ -3828,6 +3828,7 @@ GSTIN: ${COMPANY_DETAILS.gstin}`;
         <PurchaseOrderPDF
           poData={activePoForPdf}
           vendors={vendors}
+          inventory={inventory}
           onClose={() => setActivePoForPdf(null)}
         />
       )}

@@ -58,6 +58,13 @@ import { saveOrderToSupabase, savePurchaseOrderToSupabase, createConsolidatedPoW
 import { getNextDocRefNumber } from '../services/settingsService';
 import { buildConsolidatedIndent, createConsolidatedPoWithIndentTransactional, indiaTodayIso } from '../utils/materialIndents';
 
+function purchaseCategoryForRequirement(requirement) {
+  const filmType = String(requirement?.filmType || '');
+  if (/ink/i.test(filmType)) return 'Printing Inks';
+  if (/adhesive/i.test(filmType)) return 'Adhesives & Hardener';
+  return 'Film Substrates';
+}
+
 export default function OrderManagement({ 
   urlParams = {},
   orders = [], 
@@ -1104,6 +1111,7 @@ export default function OrderManagement({
     const poItems = [{
       id: `CYL-PO-${order.id}`,
       orderId: order.id,
+      category: 'Rotogravure Cylinders',
       itemDesc: `Rotogravure Cylinder Engraving Set — ${order.jobName}`,
       spec: `SKU: ${order.cylinderDetails?.sku || 'CYL-001'} | Colors: ${order.cylinderDetails?.colorsCount || 8} Colors | Specs: ${order.cylinderDetails?.description || order.structure || 'Rotogravure Cylinder Set'}`,
       qtyKg: qtyVal,
@@ -1274,6 +1282,10 @@ export default function OrderManagement({
             orderId: ord.id,
             itemDesc: `${r.filmType} ${r.micron && r.micron !== '-' ? r.micron + 'µ' : ''}`.trim(),
             spec: `${r.filmType} ${r.micron && r.micron !== '-' ? r.micron + 'µ' : ''} | Width: ${r.widthMm}mm`,
+            category: purchaseCategoryForRequirement(r),
+            filmType: r.filmType || '',
+            micron: r.micron ?? '',
+            widthMm: r.widthMm ?? null,
             qtyKg: r.qtyKg,
             rate: rate,
             amount: r.qtyKg * rate
@@ -1312,6 +1324,10 @@ export default function OrderManagement({
         orderId: item.orderId,
         itemDesc: `${item.filmType} ${item.micron && item.micron !== '-' ? item.micron + 'µ' : ''}`.trim(),
         spec: `${item.filmType} ${item.micron && item.micron !== '-' ? item.micron + 'µ' : ''} | Width: ${item.widthMm}mm`,
+        category: purchaseCategoryForRequirement(item),
+        filmType: item.filmType || '',
+        micron: item.micron ?? '',
+        widthMm: item.widthMm ?? null,
         qtyKg: qty,
         rate: rate,
         amount: qty * rate
@@ -1516,6 +1532,7 @@ export default function OrderManagement({
         <PurchaseOrderPDF 
           poData={activePoPdfData} 
           vendors={vendors}
+          inventory={inventory}
           onClose={() => setActivePoPdfData(null)} 
         />
       )}

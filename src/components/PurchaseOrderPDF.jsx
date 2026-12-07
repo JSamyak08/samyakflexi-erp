@@ -9,9 +9,10 @@ import { displayAmendmentLabel, revisionNumber } from '../utils/poAmendment';
 import { getAuthorisedSignature, getCompanyLogo, generateDocRefNumber, getDocumentTerms } from '../services/settingsService';
 import { generateSyncQrSvg } from '../utils/qrCodeSvg';
 import { resolvePoIndentDisplay } from '../utils/materialIndents';
+import { isFilmSubstrateLine } from '../utils/filmSubstrateLine';
 import './purchaseOrderPrint.css';
 
-export default function PurchaseOrderPDF({ poData, vendors = [], onClose }) {
+export default function PurchaseOrderPDF({ poData, vendors = [], inventory = [], onClose }) {
   const defaultPoNum = poData?.poNumber || generateDocRefNumber('po');
   const savedTerms = getDocumentTerms();
   
@@ -344,7 +345,7 @@ export default function PurchaseOrderPDF({ poData, vendors = [], onClose }) {
                             Product Code: {item.itemId}
                           </span>
                         )}
-                        {item.make && (
+                        {item.make && !isFilmSubstrateLine(item, inventory) && (
                           <span style={{ fontSize: '7pt', color: '#64748b', fontWeight: '600' }}>
                             Make: {item.make}
                           </span>
