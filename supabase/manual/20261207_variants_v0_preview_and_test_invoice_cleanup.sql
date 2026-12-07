@@ -1,7 +1,7 @@
 -- Manual V-0 preview & TEST-only fixture cleanup script.
 -- 1) Part A & B below are SELECT-only previews safe anywhere.
 -- 2) Part C is TEST ONLY (`awtjvrhpoyzjwrfumhip`): exact-match cleanup for duplicate
---    test fixture invoice_no values ('inv-admin' x4, 'inv-plant' x2) before running
+--    test fixture invoice_no values ('INV-admin' x4, 'INV-plant' x2) before running
 --    20261207110000_variants_v0_data_model.sql on TEST. NEVER run Part C on production.
 
 -- Part A: SELECT preview of order_variants rows to be backfilled + missing/duplicate JSON id flags
