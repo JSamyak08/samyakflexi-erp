@@ -2741,7 +2741,8 @@ export default function ProductionScheduler({
                               challans: deliveryChallans,
                               shipments: dispatchShipments,
                               settings: orderCloseSettings,
-                              jobMasters
+                              jobMasters,
+                              orders
                             });
                             if (stageInfo.stage !== 'Dispatched' && stageInfo.stage !== 'Completed' && stageInfo.stage !== 'Balance Dispatch Pending') return null;
                             return (

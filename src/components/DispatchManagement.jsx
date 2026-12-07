@@ -50,6 +50,7 @@ import {
   rollWithTare,
   saleChallanConflicts,
 } from '../utils/deliveryChallanGuard';
+import { ORDER_CLOSE_DISPATCH_PCT } from '../utils/orderAutoClose';
 import PackingGainLossReport from './PackingGainLossReport';
 import {
   canSeePackingGainLoss,
@@ -83,6 +84,7 @@ import {
 import weighingScaleService from '../services/weighingScaleService';
 import { formatINR, calculateGSTBreakdown } from '../utils/pdfHelpers';
 import { isFinishedGoodsStock, DISPATCH_READY_DUST_KG } from '../utils/finishedGoods';
+import { cleanOrderIdToken, recordBelongsToOrder } from '../utils/jobRouting';
 import { getCompanyProfile } from '../services/companyProfile';
 import { supabase } from '../services/supabaseClient';
 import { fetchMaterialTemplates, saveMaterialTemplate, deleteMaterialTemplate, describeSaveError } from '../services/businessRecords';
@@ -200,7 +202,7 @@ export default function DispatchManagement({
   sfgGoods = [],
   productionRecords = [],
   inventoryRolls = [],
-  orderCloseSettings = { enabled: true, tolerancePct: 10 },
+  orderCloseSettings = { enabled: true, dispatchPct: ORDER_CLOSE_DISPATCH_PCT },
   currentUser,
   onSaveDeliveryChallan,
   onDeleteDeliveryChallan,
@@ -277,18 +279,21 @@ export default function DispatchManagement({
 
   // Available Finished Goods (FG) in store for the selected production job
   const availableFgGoodsForJob = useMemo(() => {
-    if (!pktJobName) return [];
-    const cleanJob = pktJobName.trim().toLowerCase();
-    const matchedOrder = (orders || []).find(o => o.jobName === pktJobName);
-    const orderId = matchedOrder?.id;
+    const cleanOrderToken = cleanOrderIdToken(pktOrderId);
+    if (!cleanOrderToken && !pktJobName) return [];
+    const targetOrder = { id: pktOrderId || '', jobName: pktJobName || '' };
 
     return (sfgGoods || []).filter(item => {
-      const jobMatch = (item.jobName && item.jobName.trim().toLowerCase() === cleanJob) ||
-                       (orderId && String(item.orderId) === String(orderId));
+      const jobMatch = recordBelongsToOrder(item, targetOrder, {
+        includeBatchId: false,
+        matchJobCode: false,
+        matchJobName: true,
+        orders
+      });
       const hasAvail = Number(item.availableKg) > DISPATCH_READY_DUST_KG;
       return jobMatch && isFinishedGoodsStock(item) && hasAvail;
     });
-  }, [sfgGoods, pktJobName, orders]);
+  }, [sfgGoods, pktOrderId, pktJobName, orders]);
 
   // Follow the connected scale so the Net Qty field and Add button cannot
   // stay on a stale 0 while the header is showing a live kilogram reading.
@@ -717,8 +722,7 @@ export default function DispatchManagement({
     const relatedShipments = [];
     (dispatchShipments || []).forEach(s => {
       const sOrders = ordersOnShipment(s, orders);
-      const isMatch = sOrders.some(so => matchedOrders.some(mo => String(mo.id).toLowerCase() === String(so.id).toLowerCase())) ||
-                      (dc.jobName && s.jobName && String(dc.jobName).trim().toLowerCase() === String(s.jobName).trim().toLowerCase());
+      const isMatch = sOrders.some(so => matchedOrders.some(mo => String(mo.id).toLowerCase() === String(so.id).toLowerCase()));
       if (isMatch) relatedShipments.push(s);
     });
 
@@ -928,6 +932,7 @@ export default function DispatchManagement({
         exceptChallanId: editingDcId || '',
         settings: orderCloseSettings,
         exceptShipmentIds: packingListIdsOf(payload),
+        allOrders: orders,
       });
       if (conflicts.length) {
         if (releaseNumber) releaseDeliveryChallanNo(releaseNumber).catch(() => {});
@@ -1093,8 +1098,11 @@ export default function DispatchManagement({
 
   // Helper to extract technical specifications and attributes from Job Master / Order
   const resolveJobMasterDetails = (targetJobName, dcObj = {}) => {
+    const targetOrderId = dcObj?.orderId
+      || (Array.isArray(dcObj?.items) ? dcObj.items.find((it) => cleanOrderIdToken(it?.orderId))?.orderId : '')
+      || '';
     const matchedJm = (jobMasters || []).find(j => j.jobName === targetJobName) || {};
-    const matchedOrder = (orders || []).find(o => o.jobName === targetJobName) || {};
+    const matchedOrder = matchPackingOrder(orders || [], { orderId: targetOrderId, jobName: targetJobName }) || {};
 
     // 1. Film Type (from respective Job Master / Order)
     let filmType = matchedJm.filmType || matchedJm.substrateType || matchedJm.materialType || matchedJm.filmCategory || '';
@@ -1253,7 +1261,7 @@ export default function DispatchManagement({
     setCoaJobCode(matchedJm?.id ? String(matchedJm.id).replace('JM-', '') : '1');
     setCoaBatchLotNo(firstOrder?.poNo ? `Order Ref: ${firstOrder.poNo}` : 'Order Ref: N/A');
 
-    const details = resolveJobMasterDetails(firstJobName);
+    const details = resolveJobMasterDetails(firstJobName, { orderId: firstOrder?.id });
     setCoaFilmType(details.filmType || 'Printed Laminated Film');
     setCoaNetWeight(details.netWeightStr || '0 Kg');
     setCoaSpecification(details.structure || 'PET 12µ / METPET 12µ / Poly 50µ');
@@ -1538,8 +1546,8 @@ export default function DispatchManagement({
 
         jobGroupMap.forEach((grp, jName) => {
           const matchedJm = (jobMasters || []).find(j => j.jobName === jName);
-          const matchedOrder = (orders || []).find(o => o.jobName === jName);
-          const rate = Number(matchedJm?.sellingPricePerKg || matchedOrder?.rate || 185);
+          const matchedOrder = matchPackingOrder(orders || [], { orderId: grp.orderId || shipment.orderId, jobName: jName });
+          const rate = Number(matchedJm?.sellingPricePerKg || matchedOrder?.rate || matchedOrder?.sellingPricePerKg || 185);
           const netKg = Number(grp.netW.toFixed(2));
           const grossKg = Number(grp.grossW.toFixed(2));
 
@@ -1562,8 +1570,8 @@ export default function DispatchManagement({
       } else {
         const jName = shipment.jobName || 'Printed Roll Job';
         const matchedJm = (jobMasters || []).find(j => j.jobName === jName);
-        const matchedOrder = (orders || []).find(o => o.jobName === jName);
-        const rate = Number(matchedJm?.sellingPricePerKg || matchedOrder?.rate || 185);
+        const matchedOrder = matchPackingOrder(orders || [], { orderId: shipment.orderId, jobName: jName });
+        const rate = Number(matchedJm?.sellingPricePerKg || matchedOrder?.rate || matchedOrder?.sellingPricePerKg || 185);
         const netKg = Number(Number(shipment.totalNetWeightKg || 0).toFixed(2));
         const grossKg = Number(Number(shipment.totalGrossWeightKg || (netKg + 4.5)).toFixed(2));
         const count = Number(shipment.totalRolls) || 1;
@@ -1609,12 +1617,13 @@ export default function DispatchManagement({
   };
 
   const openPackingListForWeighing = (shipment, { vehicleError = '' } = {}) => {
+    const shipOrderToken = cleanOrderIdToken(shipment.orderId);
     const matchedOrder = matchPackingOrder(orders, { orderId: shipment.orderId, jobName: shipment.jobName });
     setPktInternalId(shipment.id || `DISP-PL-${shipment.dispatchId}`);
     setPktDispatchId(shipment.dispatchId || '');
-    setPktOrderId(shipment.orderId && shipment.orderId !== 'N/A' ? shipment.orderId : (matchedOrder?.id || ''));
+    setPktOrderId(shipOrderToken ? shipment.orderId : (matchedOrder?.id || ''));
     setPktInvoiceNo(shipment.invoiceNo || '');
-    setPktJobName(shipment.jobName || '');
+    setPktJobName(matchedOrder?.jobName || shipment.jobName || '');
     setPktClientName(shipment.clientName || '');
     setPktVehicleNo(shipment.vehicleNo || '');
     setPktVehicleError(vehicleError);
@@ -2421,13 +2430,12 @@ export default function DispatchManagement({
                 type="button" 
                 className="btn-primary" 
                 onClick={() => {
-                  const firstOrder = (orders || [])[0];
                   resetPackingDraft();
                   setPktDispatchId('');
-                  setPktJobName(firstOrder?.jobName || '');
-                  setPktClientName(firstOrder?.clientName || firstOrder?.customerName || '');
-                  setPktPoNo(firstOrder?.poNo || '');
-                  setPktOrderId(firstOrder?.id || '');
+                  setPktJobName('');
+                  setPktClientName('');
+                  setPktPoNo('');
+                  setPktOrderId('');
                   setIsPackingModalOpen(true);
                 }}
                 style={{ background: 'linear-gradient(135deg, #059669 0%, #047857 100%)', fontSize: '0.86rem', padding: '8px 16px', fontWeight: '700', borderRadius: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}
@@ -4460,12 +4468,12 @@ export default function DispatchManagement({
                   <label>Select Production Job *</label>
                   <SearchableSelect 
                     className="form-control"
-                    value={pktJobName}
+                    value={pktOrderId}
                     onChange={e => {
-                      const jName = e.target.value;
-                      setPktJobName(jName);
-                      const matchedOrder = matchPackingOrder(orders, { jobName: jName });
-                      setPktOrderId(matchedOrder?.id || '');
+                      const chosenId = e.target.value;
+                      setPktOrderId(chosenId);
+                      const matchedOrder = (orders || []).find(o => String(o.id) === String(chosenId)) || null;
+                      setPktJobName(matchedOrder?.jobName || '');
                       if (matchedOrder) {
                         setPktClientName(matchedOrder.clientName || matchedOrder.customerName || '');
                         if (matchedOrder.poNo) setPktPoNo(matchedOrder.poNo);
@@ -4476,7 +4484,9 @@ export default function DispatchManagement({
                   >
                     <option value="" disabled>-- Select Production Job --</option>
                     {(orders || []).map(o => (
-                      <option key={o.id} value={o.jobName}>{o.jobName} ({o.clientName})</option>
+                      <option key={o.id} value={o.id}>
+                        {o.jobName} ({o.clientName || 'Direct'}) — {o.id} — {Number(o.orderQtyKg || 0).toLocaleString()} kg [{o.status || 'Pending'}]
+                      </option>
                     ))}
                   </SearchableSelect>
                 </div>

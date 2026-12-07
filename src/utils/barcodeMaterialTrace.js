@@ -1,5 +1,6 @@
 import { codeKey, codeStartsWith, codeText } from './barcodeCode.js';
 import { formatPlantDateTime } from './dbDates.js';
+import { buildAmbiguousJobNames, cleanOrderIdToken } from './jobRouting.js';
 
 export const EMPTY_TRACE_MESSAGE = 'No consumption records linked';
 
@@ -330,22 +331,26 @@ function materialBarcodes(record) {
   return codes;
 }
 
-function candidateRecords(records, subject) {
+function candidateRecords(records, subject, ambiguousNames = new Set()) {
   const all = Array.isArray(records) ? records : [];
   const mentioned = all.filter((record) => recordMentions(record, subject.identity));
   if (subject.orderId) {
-    const byOrder = all.filter((record) => same(record?.orderId || record?.order_id, subject.orderId));
+    const byOrder = all.filter((record) => same(cleanOrderIdToken(record?.orderId || record?.order_id), cleanOrderIdToken(subject.orderId)));
     const mentionedOnOrder = byOrder.filter((record) => recordMentions(record, subject.identity));
     const chosen = mentionedOnOrder.length ? mentionedOnOrder : byOrder;
     const extra = mentioned.filter((record) => {
-      const orderId = blank(record?.orderId || record?.order_id);
-      return !orderId || same(orderId, subject.orderId);
+      const orderId = cleanOrderIdToken(record?.orderId || record?.order_id);
+      return !orderId || same(orderId, cleanOrderIdToken(subject.orderId));
     });
     return uniqueRecords([...chosen, ...extra]);
   }
   if (mentioned.length) return mentioned;
-  if (subject.jobName) {
-    return all.filter((record) => normJob(record?.jobName || record?.job_name) === normJob(subject.jobName));
+  if (subject.jobName && !ambiguousNames.has(normJob(subject.jobName))) {
+    return all.filter((record) => {
+      const recOrderId = cleanOrderIdToken(record?.orderId || record?.order_id);
+      if (recOrderId) return false;
+      return normJob(record?.jobName || record?.job_name) === normJob(subject.jobName);
+    });
   }
   return [];
 }
@@ -376,10 +381,19 @@ function relatedGoods(goods, subject) {
   });
 }
 
-function issueBelongs(issue, subject, records) {
-  if (subject.orderId && issue.orderId && same(issue.orderId, subject.orderId)) return true;
+function issueBelongs(issue, subject, records, ambiguousNames = new Set()) {
+  const issueOrderId = cleanOrderIdToken(issue?.orderId);
+  const subjOrderId = cleanOrderIdToken(subject?.orderId);
+  if (issueOrderId) {
+    return Boolean(subjOrderId && issueOrderId === subjOrderId);
+  }
   if (issue.productionRecordId && records.some((record) => same(record?.id, issue.productionRecordId))) return true;
-  if (issue.jobName && subject.jobName && normJob(issue.jobName) === normJob(subject.jobName)) return true;
+  if (
+    issue.jobName
+    && subject.jobName
+    && !ambiguousNames.has(normJob(subject.jobName))
+    && normJob(issue.jobName) === normJob(subject.jobName)
+  ) return true;
   return false;
 }
 
@@ -575,7 +589,8 @@ export function resolveBarcodeMaterials(input = {}) {
     rolls,
     rollIndex: indexRolls(rolls),
     issues,
-    issueIndex: new Map(issues.map((issue) => [codeKey(issue.barcode), issue]))
+    issueIndex: new Map(issues.map((issue) => [codeKey(issue.barcode), issue])),
+    ambiguousNames: buildAmbiguousJobNames(input.orders || [])
   };
   const subject = buildSubject(ctx, input.barcode, input);
   if (subject.roll && isBalanceRoll(subject.roll)) {
@@ -598,7 +613,7 @@ export function resolveBarcodeMaterials(input = {}) {
       traceabilityChecked: true
     };
   }
-  const records = candidateRecords(ctx.productionRecords, subject);
+  const records = candidateRecords(ctx.productionRecords, subject, ctx.ambiguousNames);
   const codes = consumptionPlan(ctx, subject, records);
   const seen = new Set();
   const materialsUsed = dedupeRows(codes.flatMap((code) => rowsForCode(code, ctx, 0, seen)));
