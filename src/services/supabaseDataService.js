@@ -5184,7 +5184,7 @@ export function sanitizePurchaseOrder(raw) {
       id: it.id || `item-${idx + 1}`,
       itemId: it.itemId || it.itemCode || it.code || '',
       itemDesc: it.itemDesc || it.description || it.itemName || it.name || 'Raw Material',
-      category: it.category || it.materialType || 'Film Substrates',
+      category: it.category || it.materialType || '',
       filmType: it.filmType || '',
       micron: it.micron || '',
       widthMm: it.widthMm ? Number(it.widthMm) : null,

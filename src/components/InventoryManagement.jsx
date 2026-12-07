@@ -5632,6 +5632,7 @@ export default function InventoryManagement({
         <PurchaseOrderPDF 
           poData={selectedPOForPDF} 
           vendors={vendors}
+          inventory={inventory}
           onClose={() => setSelectedPOForPDF(null)} 
         />
       )}

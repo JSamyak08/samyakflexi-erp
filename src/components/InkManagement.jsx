@@ -801,6 +801,7 @@ export default function InkManagement({
         id: idx + 1,
         itemId: item.productCode,
         description: `${item.shade} (${item.inkType}) - Solid Content: ${item.solidContentPct}% (±${item.solidVariationPct}%)`,
+        category: 'Printing Inks',
         make: String(item.manufacturer).trim(),
         hsnCode: readHsnCode(item),
         qtyKg: qtyVal,
@@ -2837,6 +2838,7 @@ export default function InkManagement({
         <PurchaseOrderPDF 
           poData={activePoPdfData}
           vendors={vendors}
+          inventory={inventory}
           onClose={() => setActivePoPdfData(null)}
         />
       )}

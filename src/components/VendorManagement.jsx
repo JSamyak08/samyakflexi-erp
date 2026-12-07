@@ -277,6 +277,14 @@ export default function VendorManagement({ urlParams = {}, vendors = [], orders 
                 orderId: ord.id,
                 itemDesc: `${r.filmType} ${r.micron && r.micron !== '-' ? r.micron + 'µ' : ''}`.trim(),
                 spec: `${r.filmType} ${r.micron && r.micron !== '-' ? r.micron + 'µ' : ''} | Width: ${r.widthMm}mm`,
+                category: /ink/i.test(String(r.filmType || ''))
+                  ? 'Printing Inks'
+                  : /adhesive/i.test(String(r.filmType || ''))
+                    ? 'Adhesives & Hardener'
+                    : 'Film Substrates',
+                filmType: r.filmType || '',
+                micron: r.micron ?? '',
+                widthMm: r.widthMm ?? null,
                 qtyKg: r.qtyKg,
                 rate: rate,
                 amount: r.qtyKg * rate
