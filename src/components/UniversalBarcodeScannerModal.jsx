@@ -1886,6 +1886,7 @@ export default function UniversalBarcodeScannerModal({
         <PurchaseOrderPDF 
           poData={activePoPdfData}
           vendors={vendors}
+          inventory={inventory}
           onClose={() => setActivePoPdfData(null)}
         />
       )}

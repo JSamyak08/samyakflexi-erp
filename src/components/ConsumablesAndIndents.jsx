@@ -380,6 +380,7 @@ export default function ConsumablesAndIndents({
           id: 1,
           description: targetItemForPO ? (targetItemForPO.name || targetItemForPO.itemName) : "Material Requisition Consumable",
           itemId: targetItemForPO?.itemCode || "CON-MAT-001",
+          category: targetItemForPO?.category || 'Consumables & Spares',
           make: targetItemForPO?.category || "Factory Supply",
           hsnCode: purchaseLineHsn(targetItemForPO, '3215'),
           qtyKg: qty,
@@ -2300,6 +2301,7 @@ export default function ConsumablesAndIndents({
         <PurchaseOrderPDF 
           poData={activePOData} 
           vendors={vendors}
+          inventory={inventory}
           onClose={() => setActivePOData(null)} 
         />
       )}
