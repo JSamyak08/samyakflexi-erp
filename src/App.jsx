@@ -266,6 +266,8 @@ import {
   roundFilmKg
 } from './utils/printingFilmIssue';
 import { planPrintingSfgLot, planPrintedChildRollAvailability, printingSfgLotCode } from './utils/printingSfgLot';
+import { withPrintedRollInwardDatetime } from './utils/printRunCompletion';
+import { buildConsumeProductionOutputRoll } from './utils/outputRollSpecs';
 import { inheritBalanceDetails } from './utils/balanceRollDetails';
 import { buildConsumeStageUpdates, substrateBalanceLengthMeters } from './utils/consumeProductionSync';
 import { canSeeInkCosting, isInkCostItem } from './utils/inkCostVisibility';
@@ -3316,7 +3318,10 @@ export default function App() {
   };
 
   const rememberPrintHoldStock = (order, saved) => {
-    const printed = Array.isArray(saved?.printedRolls) ? saved.printedRolls : [];
+    const printed = withPrintedRollInwardDatetime(
+      Array.isArray(saved?.printedRolls) ? saved.printedRolls : [],
+      { now: saved?.printingEndTime || new Date().toISOString() }
+    );
     const balances = Array.isArray(saved?.balanceRolls) ? saved.balanceRolls : [];
     if (printed.length) {
       const lotCode = printingSfgLotCode(order.id);
@@ -3520,10 +3525,17 @@ export default function App() {
         storageBay: plannedRolls[0]?.storageBay || plannedRolls[0]?.locationBay || ''
       });
       serverSavedOutput = Object.prototype.hasOwnProperty.call(saved || {}, 'printedRolls');
-      printedRolls = Array.isArray(saved?.printedRolls) ? saved.printedRolls : [];
+      printedRolls = withPrintedRollInwardDatetime(
+        Array.isArray(saved?.printedRolls) ? saved.printedRolls : [],
+        { plannedRolls, inventoryRolls, now: endIso }
+      );
       balanceRolls = Array.isArray(saved?.balanceRolls) ? saved.balanceRolls : [];
       consumedRolls = Array.isArray(saved?.consumedRolls) ? saved.consumedRolls : [];
-      if (printedRolls.length) endData.rollsBreakdown = printedRolls;
+      if (printedRolls.length) {
+        endData.rollsBreakdown = printedRolls;
+      } else if (plannedRolls.length) {
+        endData.rollsBreakdown = withPrintedRollInwardDatetime(plannedRolls, { inventoryRolls, now: endIso });
+      }
       updatedOrder = applyPrintRunResult({
         ...order,
         printingStatus: 'Completed',
@@ -5202,49 +5214,61 @@ export default function App() {
 
     const currentOutputRolls = Array.isArray(matchedRec?.outputRolls) ? matchedRec.outputRolls : [];
     let newOutputRolls = [...currentOutputRolls];
+    const parentOrder = (orders || []).find((order) => order.id === targetOrderId) || {
+      id: targetOrderId,
+      jobCode: updatedSfgItem.jobCode || '',
+      jobName: updatedSfgItem.jobName || '',
+      jobMasterId: updatedSfgItem.jobMasterId || updatedSfgItem.jobId || ''
+    };
+    const parentJobMaster = resolveJobMaster({
+      order: parentOrder,
+      record: matchedRec,
+      jobMasters
+    }).jobMaster;
+    const recordedAt = new Date().toISOString();
     if (multiOutputs) {
       multiOutputs.forEach((roll, idx) => {
         const rollNet = Number(roll.netWeightKg) || 0;
         const rollBarcode = roll.barcode;
         if (!(rollNet > 0) || !rollBarcode) return;
         const rollIsFg = roll.outputType === 'FG' || stage === 'Slitting & Rewinding' || stage === 'Pouching / Bag Making';
-        newOutputRolls.push({
-          rollNo: `Roll #${currentOutputRolls.length + idx + 1}`,
-          rollId: rollBarcode,
-          barcodeId: rollBarcode,
+        newOutputRolls.push(buildConsumeProductionOutputRoll({
+          barcode: rollBarcode,
+          roll,
+          index: idx,
+          existingCount: currentOutputRolls.length,
+          stage,
+          parentItem: updatedSfgItem,
+          jobMaster: parentJobMaster,
+          operatorName: logEntry.operatorName || '',
+          createdAt: recordedAt,
+          isFg: rollIsFg,
+          lengthMeters: Number(roll.lengthMeters) || 0,
+          pouchCount: Number(roll.pouchCount) || 0,
           grossWeightKg: Number(roll.grossWeightKg) || rollNet,
           tareWeightKg: Number(roll.tareWeightKg) || 0,
           netWeightKg: rollNet,
-          availableKg: rollNet,
-          dispatchedKg: 0,
-          lengthMeters: Number(roll.lengthMeters) || 0,
-          rollType: rollIsFg ? 'FG' : (roll.outputType || 'SFG'),
-          status: rollIsFg ? 'Ready for Dispatch' : 'In Stock (SFG)',
-          stage: stage,
-          pouchCount: Number(roll.pouchCount) || 0,
-          operator: logEntry.operatorName || '',
-          createdAt: new Date().toISOString(),
           parentSfgBatchCode: roll.parentSfgBatchCode || updatedSfgItem.sfgBatchCode || ''
-        });
+        }));
       });
     } else if (outNetKg > 0 && finalOutBarcode) {
-      newOutputRolls.push({
-        rollNo: `Roll #${currentOutputRolls.length + 1}`,
-        rollId: finalOutBarcode,
-        barcodeId: finalOutBarcode,
+      newOutputRolls.push(buildConsumeProductionOutputRoll({
+        barcode: finalOutBarcode,
+        roll: outRoll || {},
+        index: 0,
+        existingCount: currentOutputRolls.length,
+        stage,
+        parentItem: updatedSfgItem,
+        jobMaster: parentJobMaster,
+        operatorName: logEntry.operatorName || '',
+        createdAt: recordedAt,
+        isFg: isFG,
+        lengthMeters: Number(outRoll?.lengthMeters) || (Number(logEntry.stageMeters) > 0 ? Number(logEntry.stageMeters) : 0),
+        pouchCount: Number(outRoll?.pouchCount) || Number(logEntry.pouchCount) || 0,
         grossWeightKg: outGrossKg,
         tareWeightKg: outTareKg,
-        netWeightKg: outNetKg,
-        availableKg: outNetKg,
-        dispatchedKg: 0,
-        lengthMeters: Number(outRoll?.lengthMeters) || (Number(logEntry.stageMeters) > 0 ? Number(logEntry.stageMeters) : 0),
-        rollType: isFG ? 'FG' : (logEntry.outputRoll?.outputType || 'SFG'),
-        status: isFG ? 'Ready for Dispatch' : 'In Stock (SFG)',
-        stage: stage,
-        pouchCount: Number(outRoll?.pouchCount) || Number(logEntry.pouchCount) || 0,
-        operator: logEntry.operatorName || '',
-        createdAt: new Date().toISOString()
-      });
+        netWeightKg: outNetKg
+      }));
     }
 
     const existingLogs = Array.isArray(matchedRec?.sfgConsumptions) ? matchedRec.sfgConsumptions : [];

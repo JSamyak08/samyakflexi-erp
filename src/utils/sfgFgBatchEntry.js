@@ -709,7 +709,12 @@ function buildRecord(entry, batch, outputs, printedLot) {
     productionDate: entry.productionDate || existing?.productionDate || '',
     status: existing?.status || 'In Progress',
     sfgFgBatches: batches,
-    outputRolls: mergeOutputHistory(existing?.outputRolls, outputs, batch.batchCode, isFG),
+    outputRolls: mergeOutputHistory(existing?.outputRolls, outputs, batch.batchCode, isFG, {
+      filmType: entry.filmType,
+      micron: entry.micron,
+      widthMm: entry.widthMm,
+      recordedAt: text(entry.enteredAt) || text(entry.productionDate) || new Date().toISOString()
+    }),
     notes: entry.notes || existing?.notes || ''
   };
   record.rollsBreakdown = record.outputRolls;
@@ -865,14 +870,29 @@ function buildRecord(entry, batch, outputs, printedLot) {
   return record;
 }
 
-function mergeOutputHistory(existingRolls, outputs, batchCode, isFG) {
+function mergeOutputHistory(existingRolls, outputs, batchCode, isFG, spec = {}) {
   const kept = (existingRolls || []).filter((roll) => !sameCode(roll?.batchCode, batchCode));
-  return kept.concat(outputs.map((roll) => ({
-    ...roll,
-    batchCode,
-    rollType: isFG ? 'FG' : 'SFG',
-    category: isFG ? 'Finished Goods (FG)' : 'Semi-Finished Goods (SFG)'
-  })));
+  const recordedAt = text(spec.recordedAt) || new Date().toISOString();
+  const filmType = text(spec.filmType);
+  const micron = kg(spec.micron);
+  const widthMm = kg(spec.widthMm);
+  return kept.concat(outputs.map((roll, index) => {
+    const next = {
+      ...roll,
+      batchCode,
+      rollNo: kept.length + index + 1,
+      rollType: isFG ? 'FG' : 'SFG',
+      category: isFG ? 'Finished Goods (FG)' : 'Semi-Finished Goods (SFG)'
+    };
+    if (filmType && !text(next.filmType)) next.filmType = filmType;
+    if (micron > 0 && !(kg(next.micron) > 0)) next.micron = micron;
+    if (widthMm > 0 && !(kg(next.widthMm) > 0)) next.widthMm = widthMm;
+    if (!text(next.inwardDatetime) && !text(next.createdAt)) {
+      next.inwardDatetime = recordedAt;
+      next.createdAt = recordedAt;
+    }
+    return next;
+  }));
 }
 
 function printingInputRolls(existing, materialsList, batches) {
@@ -1472,6 +1492,7 @@ function childInventoryRoll(entry, roll, index, parentCode) {
     operatorName: entry.operatorName || '',
     shift: entry.shift || '',
     productionDate: entry.productionDate || '',
+    inwardDatetime: text(entry.enteredAt) || text(entry.productionDate) || new Date().toISOString(),
     parentSfgBatchCode: parentCode,
     structure: entry.structure || ''
   };

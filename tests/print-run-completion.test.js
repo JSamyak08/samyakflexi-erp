@@ -9,7 +9,8 @@ import {
   printBarcodeBase,
   printedRollBarcode,
   printedRollMeterErrors,
-  withEnteredBalanceMeters
+  withEnteredBalanceMeters,
+  withPrintedRollInwardDatetime
 } from '../src/utils/printRunCompletion.js';
 
 test('a print-run patch keeps output and scrap fields and still drops a close', () => {
@@ -269,4 +270,33 @@ test('partial consumption infers only the new balance roll, not the input that w
   assert.deepEqual(summary.balanceRolls.map((roll) => [roll.barcodeId, roll.netWeightKg]), [
     ['RM-A-BAL-BAL', 60]
   ]);
+});
+
+test('printed rolls from the press save keep an inward time from the plan, stock, or the run end', () => {
+  const planned = [
+    { barcodeId: 'SFG-BC-JOB-1', rollNo: 1, inwardDatetime: '2026-12-08T06:00:00.000Z', filmType: 'PET' }
+  ];
+  const fromPlan = withPrintedRollInwardDatetime([
+    { barcodeId: 'SFG-BC-JOB-1', rollNo: 1, filmType: 'PET', netWeightKg: 36 }
+  ], { plannedRolls: planned, now: '2026-12-08T06:05:00.000Z' });
+  assert.equal(fromPlan[0].inwardDatetime, '2026-12-08T06:00:00.000Z');
+  assert.equal(fromPlan[0].filmType, 'PET');
+
+  const fromStock = withPrintedRollInwardDatetime([
+    { barcodeId: 'SFG-BC-JOB-2', rollNo: 2, netWeightKg: 10 }
+  ], {
+    inventoryRolls: [{ barcodeId: 'SFG-BC-JOB-2', inwardDatetime: '2026-12-08T06:01:00.000Z' }],
+    now: '2026-12-08T06:05:00.000Z'
+  });
+  assert.equal(fromStock[0].inwardDatetime, '2026-12-08T06:01:00.000Z');
+
+  const stamped = withPrintedRollInwardDatetime([
+    { barcodeId: 'SFG-BC-JOB-3', rollNo: 3, netWeightKg: 8 }
+  ], { now: '2026-12-08T06:05:00.000Z' });
+  assert.equal(stamped[0].inwardDatetime, '2026-12-08T06:05:00.000Z');
+
+  const kept = withPrintedRollInwardDatetime([
+    { barcodeId: 'SFG-BC-JOB-1', inwardDatetime: '2026-12-01T00:00:00.000Z' }
+  ], { plannedRolls: planned, now: '2026-12-08T06:05:00.000Z' });
+  assert.equal(kept[0].inwardDatetime, '2026-12-01T00:00:00.000Z');
 });

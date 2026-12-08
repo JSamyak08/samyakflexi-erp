@@ -334,3 +334,35 @@ export function labelRoll(row, context = {}) {
     status: balance ? 'In Stock (RM)' : 'In Stock (SFG)'
   };
 }
+
+function savedInwardTime(roll) {
+  return text(roll?.inwardDatetime || roll?.inward_datetime || roll?.createdAt || roll?.created_at);
+}
+
+/**
+ * Printed rolls returned by the press save omit inwardDatetime. The inventory
+ * row has that time. Copy it from the planned roll or the stock row, and
+ * stamp the run end when neither is loaded yet. A time already on the roll
+ * is left as it is.
+ */
+export function withPrintedRollInwardDatetime(rolls, { plannedRolls = [], inventoryRolls = [], now } = {}) {
+  const stamp = text(now) || new Date().toISOString();
+  return (Array.isArray(rolls) ? rolls : []).map((roll, index) => {
+    if (!roll || typeof roll !== 'object') return roll;
+    if (savedInwardTime(roll)) return roll;
+    const barcode = text(roll.barcodeId || roll.barcode || roll.id).toLowerCase();
+    const rollNo = finite(roll.rollNo ?? roll.unitNo);
+    const planned = (plannedRolls || []).find((item) => {
+      const code = text(item?.barcodeId || item?.barcode || item?.id).toLowerCase();
+      return barcode && code === barcode;
+    }) || (plannedRolls || []).find((item) => {
+      const plannedNo = finite(item?.rollNo ?? item?.unitNo);
+      return rollNo !== null && plannedNo !== null && plannedNo === rollNo;
+    }) || (plannedRolls || [])[index] || null;
+    const inventory = barcode
+      ? (inventoryRolls || []).find((item) => text(item?.barcodeId || item?.id).toLowerCase() === barcode)
+      : null;
+    const inward = savedInwardTime(planned) || savedInwardTime(inventory) || stamp;
+    return inward ? { ...roll, inwardDatetime: inward } : roll;
+  });
+}
