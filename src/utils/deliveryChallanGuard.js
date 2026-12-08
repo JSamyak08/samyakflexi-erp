@@ -3,11 +3,11 @@
  * challan already linked to that list.
  *
  * A job order gets one Sale of Goods challan. While it is still Balance
- * Dispatch Pending (dispatched kg below the lower bound), one more Sale of
- * Goods challan may be issued from a new packing list of the leftover rolls.
- * After that second challan the same rule runs again. A dispatch that is
- * already at or above the lower bound does not get another challan. A
- * packing list that already has a challan is edited, never re-issued.
+ * Dispatch Pending (dispatched kg at or below the close threshold), one more
+ * Sale of Goods challan may be issued from a new packing list of the leftover rolls.
+ * After that second challan the same rule runs again. A dispatch that already
+ * exceeds the close threshold (strictly above > 95% default) does not get
+ * another challan. A packing list that already has a challan is edited, never re-issued.
  * Returnable and job-work challans are not part of this rule.
  *
  * Scale #4 records net weight. Core/package tare is typed. Gross is net plus
@@ -15,6 +15,7 @@
  */
 
 import { round2 } from './dispatchPacking.js';
+import { buildAmbiguousJobNames, cleanOrderIdToken } from './jobRouting.js';
 import {
   cleanJobName,
   dispatchedKgForOrder,
@@ -62,49 +63,60 @@ export function challanLinksShipment(challan, shipment) {
   return packingListIdsOf(challan).some((id) => keys.has(String(id)));
 }
 
-function rememberId(set, value) {
-  const id = usableId(value);
-  if (id) set.add(id.toLowerCase());
+function recordIdentity(ids, names, orderIdValue, jobNameValue, fallbackOrderId = '', fallbackJobName = '') {
+  const id = cleanOrderIdToken(orderIdValue);
+  if (id) {
+    ids.add(id);
+    return;
+  }
+  const cleanName = cleanJobName(jobNameValue);
+  const hdrId = cleanOrderIdToken(fallbackOrderId);
+  const hdrName = cleanJobName(fallbackJobName);
+  if (hdrId && (!cleanName || cleanName === hdrName)) {
+    ids.add(hdrId);
+    return;
+  }
+  if (cleanName) names.add(cleanName);
 }
 
-function rememberName(set, value) {
-  const name = cleanJobName(value);
-  if (name) set.add(name);
+function filterOrdersByIdentity(orders, { ids, names }, options = {}) {
+  const universe = options.allOrders || options.orders || orders || [];
+  const ambiguous = options.ambiguousNames instanceof Set
+    ? options.ambiguousNames
+    : buildAmbiguousJobNames(universe);
+  return (orders || []).filter((order) => {
+    const id = cleanOrderIdToken(order?.id);
+    if (id && ids.has(id)) return true;
+    const name = cleanJobName(order?.jobName);
+    return Boolean(name && names.has(name) && !ambiguous.has(name));
+  });
 }
 
 export function identityOnShipment(shipment) {
   const ids = new Set();
   const names = new Set();
-  rememberId(ids, shipment?.orderId);
-  rememberName(names, shipment?.jobName);
+  recordIdentity(ids, names, shipment?.orderId, shipment?.jobName);
   (shipment?.items || []).forEach((item) => {
-    rememberId(ids, item?.orderId);
-    rememberName(names, item?.jobName);
+    recordIdentity(ids, names, item?.orderId, item?.jobName, shipment?.orderId, shipment?.jobName);
   });
   return { ids, names };
 }
 
-export function ordersOnShipment(shipment, orders = []) {
-  const { ids, names } = identityOnShipment(shipment);
-  return (orders || []).filter((order) => {
-    const id = usableId(order?.id).toLowerCase();
-    return (id && ids.has(id)) || names.has(cleanJobName(order?.jobName));
-  });
+export function ordersOnShipment(shipment, orders = [], options = {}) {
+  return filterOrdersByIdentity(orders, identityOnShipment(shipment), options);
 }
 
 function shipmentMatchesKeys(shipment, keys) {
   return shipmentKeys(shipment).some((key) => keys.has(key));
 }
 
-export function ordersCoveredByChallan(challan, orders = [], shipments = []) {
+export function ordersCoveredByChallan(challan, orders = [], shipments = [], options = {}) {
   if (!challan) return [];
   const ids = new Set();
   const names = new Set();
-  rememberId(ids, challan.orderId);
-  rememberName(names, challan.jobName);
+  recordIdentity(ids, names, challan.orderId, challan.jobName);
   (challan.items || []).forEach((item) => {
-    rememberId(ids, item?.orderId);
-    rememberName(names, item?.jobName);
+    recordIdentity(ids, names, item?.orderId, item?.jobName, challan.orderId, challan.jobName);
   });
   const linked = new Set(packingListIdsOf(challan));
   (shipments || []).forEach((shipment) => {
@@ -113,18 +125,23 @@ export function ordersCoveredByChallan(challan, orders = [], shipments = []) {
     found.ids.forEach((id) => ids.add(id));
     found.names.forEach((name) => names.add(name));
   });
-  return (orders || []).filter((order) => {
-    const id = usableId(order?.id).toLowerCase();
-    return (id && ids.has(id)) || names.has(cleanJobName(order?.jobName));
-  });
+  return filterOrdersByIdentity(orders, { ids, names }, options);
 }
 
-export function activeSaleChallansForOrder(order, challans = [], shipments = [], { exceptChallanId = '' } = {}) {
+export function activeSaleChallansForOrder(
+  order,
+  challans = [],
+  shipments = [],
+  { exceptChallanId = '', orders = null, allOrders = null, ambiguousNames = null } = {}
+) {
   const skip = String(exceptChallanId || '');
   return (challans || []).filter((challan) => {
     if (!isSaleOfGoodsChallan(challan)) return false;
     if (skip && String(challan.id) === skip) return false;
-    return ordersCoveredByChallan(challan, [order], shipments).length > 0;
+    return ordersCoveredByChallan(challan, [order], shipments, {
+      allOrders: allOrders || orders || [order],
+      ambiguousNames
+    }).length > 0;
   });
 }
 
@@ -132,31 +149,43 @@ export function dispatchMeetsLowerBound(order, challans = [], shipments = [], se
   const qty = Number(order?.orderQtyKg) || 0;
   if (!(qty > 0)) return false;
   const dispatched = dispatchedKgForOrder(order, challans, shipments, {
-    exceptShipmentIds: settings?.exceptShipmentIds || []
+    exceptShipmentIds: settings?.exceptShipmentIds || [],
+    orders: settings?.allOrders || settings?.orders || [],
+    ambiguousNames: settings?.ambiguousNames || null
   });
   if (!dispatched.hasDocument || !(dispatched.kg > 0)) return false;
   const config = normalizeAutoCloseSettings(settings);
-  const low = 1 - (config.tolerancePct / 100);
-  return dispatched.kg / qty + 1e-9 >= low;
+  const threshold = config.dispatchPct / 100;
+  return dispatched.kg / qty > threshold;
 }
 
 /**
  * A new Sale of Goods challan is blocked when the order already has two,
- * or when its one challan already meets the lower bound.
- * One challan while the order is still below that bound (Balance Dispatch
+ * or when its one challan already exceeds the close threshold.
+ * One challan while the order is still at or below that threshold (Balance Dispatch
  * Pending) does not block a second challan from a different packing list.
  * Pass exceptChallanId while editing that challan so it does not count itself.
  */
 export function saleChallanConflicts(orders, challans = [], shipments = [], options = {}) {
   const conflicts = [];
+  const allOrders = options.allOrders || options.orders || orders || [];
+  const ambiguousNames = options.ambiguousNames instanceof Set
+    ? options.ambiguousNames
+    : buildAmbiguousJobNames(allOrders);
   (orders || []).forEach((order) => {
-    const existing = activeSaleChallansForOrder(order, challans, shipments, options);
+    const existing = activeSaleChallansForOrder(order, challans, shipments, {
+      ...options,
+      allOrders,
+      ambiguousNames
+    });
     if (!existing.length) return;
     const qty = Number(order?.orderQtyKg) || 0;
     const belowBand = qty > 0
       ? !dispatchMeetsLowerBound(order, challans, shipments, {
         ...options.settings,
-        exceptShipmentIds: options.exceptShipmentIds || []
+        exceptShipmentIds: options.exceptShipmentIds || [],
+        allOrders,
+        ambiguousNames
       })
       : isBalanceDispatchStatus(order?.status);
     if (existing.length === 1 && belowBand) return;
@@ -177,7 +206,7 @@ export function formatSaleChallanConflicts(conflicts) {
     if (row.reason === 'balance-used') {
       return `${row.orderId} (${row.jobName}) already has two Sale of Goods challans (${row.challanNo}). A third challan is not issued.`;
     }
-    return `${row.orderId} (${row.jobName}) already has Sale of Goods delivery challan ${row.challanNo}. Dispatch is at or above the lower bound, so another challan is not issued.`;
+    return `${row.orderId} (${row.jobName}) already has Sale of Goods delivery challan ${row.challanNo}. Dispatch exceeds the close threshold, so another challan is not issued.`;
   }).join(' ');
 }
 
@@ -189,16 +218,17 @@ export function formatSaleChallanConflicts(conflicts) {
 export function packingListDcAction(shipment, { orders = [], challans = [], shipments = [], settings } = {}) {
   const linked = challansLinkedToShipment(shipment, challans);
   if (linked.length) return { action: 'edit', challan: linked[0] };
+  const ambiguousNames = buildAmbiguousJobNames(orders);
+  const shipmentOrders = ordersOnShipment(shipment, orders, { allOrders: orders, ambiguousNames });
   const blocks = saleChallanConflicts(
-    ordersOnShipment(shipment, orders),
+    shipmentOrders,
     challans,
     shipments,
-    { settings, exceptShipmentIds: shipmentKeys(shipment) }
+    { settings, exceptShipmentIds: shipmentKeys(shipment), allOrders: orders, ambiguousNames }
   );
   if (blocks.length) {
-    const orderList = ordersOnShipment(shipment, orders);
-    for (const order of orderList) {
-      const existing = activeSaleChallansForOrder(order, challans, shipments);
+    for (const order of shipmentOrders) {
+      const existing = activeSaleChallansForOrder(order, challans, shipments, { allOrders: orders, ambiguousNames });
       if (existing.length > 0) {
         return { action: 'edit', challan: existing[0], isCombined: true };
       }
@@ -241,15 +271,22 @@ export function tareEditSummary(previous, next) {
   return lines;
 }
 
-function rateForGroup(jobName, plId, existingItems, rateFor) {
-  const found = (existingItems || []).find((item) => (
-    String(item?.packingListId || '') === String(plId)
-    && (item.jobName === jobName || String(item.description || '').startsWith(`${jobName} `) || String(item.description || '').startsWith(jobName))
-  ));
+function rateForGroup(group, plId, existingItems, rateFor) {
+  const jobName = group?.jobName || '';
+  const orderId = cleanOrderIdToken(group?.orderId);
+  const found = (existingItems || []).find((item) => {
+    if (String(item?.packingListId || '') !== String(plId)) return false;
+    const itemOrder = cleanOrderIdToken(item?.orderId);
+    if (orderId && itemOrder) return itemOrder === orderId;
+    if (orderId || itemOrder) return false;
+    return item.jobName === jobName
+      || String(item.description || '').startsWith(`${jobName} `)
+      || String(item.description || '').startsWith(jobName);
+  });
   const kept = Number(found?.rate);
   if (Number.isFinite(kept) && kept > 0) return kept;
   if (typeof rateFor === 'function') {
-    const next = Number(rateFor(jobName));
+    const next = Number(rateFor(jobName, group?.orderId || ''));
     if (Number.isFinite(next) && next > 0) return next;
   }
   return 185;
@@ -278,7 +315,7 @@ export function itemsForShipment(shipment, { existingItems = [], rateFor } = {})
   return [...groups.values()].map((group, index) => {
     const netKg = round2(group.net);
     const grossKg = round2(group.gross);
-    const rate = rateForGroup(group.jobName, plId, existingItems, rateFor);
+    const rate = rateForGroup(group, plId, existingItems, rateFor);
     return {
       id: `dc-item-${plId}-${index + 1}`,
       hsnSac: '3923',

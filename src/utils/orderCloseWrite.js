@@ -41,6 +41,7 @@ export function closeColumnsForOrderSave(order) {
     closed_at: closeDetail(order, 'closedAt'),
     close_reason: closeDetail(order, 'closeReason'),
     close_mode: explicitCloseMode(order),
+    close_dispatched_kg: closeDetail(order, 'closeDispatchedKg'),
     over_dispatch_warning: closeDetail(order, 'overDispatchWarning')
   };
 }

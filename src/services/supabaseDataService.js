@@ -74,11 +74,13 @@ import { linesForSave, normalizeInvoiceNo, stampLineIds } from './grnDocument';
 import { pelletConsumptionFromRow, pelletInwardFromRow } from './pelletFuel';
 import { inventoryDbColumns } from './bulkStockUpload.js';
 import { revisionFieldsForStorage, revisionFromRow, revisionToRow } from '../utils/poAmendment';
-import { normalizeIndentNumber } from '../utils/materialIndents';
+import { normalizeIndentNumber, translatePurchaseOrderSchemaError } from '../utils/materialIndents';
 import { deadlineFieldsFromRow } from '../utils/orderDeadlineReminder';
 import { closeColumnsForOrderSave, closeDetail, explicitCloseMode, statusForOrderSave } from '../utils/orderCloseWrite';
 import { reportBackgroundFailure } from '../utils/backgroundFailure';
 export { sanitizeGRN };
+
+export { translatePurchaseOrderSchemaError };
 
 /**
  * Strict Supabase Error Handler
@@ -232,6 +234,7 @@ export async function fetchOrders() {
         closedAt: o.closed_at || jd.closedAt || null,
         closeReason: o.close_reason || jd.closeReason || null,
         closeMode: o.close_mode || jd.closeMode || null,
+        closeDispatchedKg: o.close_dispatched_kg ?? jd.closeDispatchedKg ?? null,
         overDispatchWarning: o.over_dispatch_warning || jd.overDispatchWarning || null,
         reopenedBy: jd.reopenedBy || null,
         reopenedAt: jd.reopenedAt || null,
@@ -306,7 +309,7 @@ function isDuplicateOrderError(error) {
   return code === '23505' || message.includes('duplicate key') || message.includes('orders_pkey');
 }
 
-const ORDER_SCHEMA_FALLBACK = /closed_by|close_mode|close_reason|closed_at|over_dispatch_warning|job_master_id|schema cache/i;
+const ORDER_SCHEMA_FALLBACK = /closed_by|close_mode|close_reason|closed_at|close_dispatched_kg|over_dispatch_warning|job_master_id|schema cache/i;
 
 export async function saveOrderToSupabase(order, options = {}) {
   const mode = options.mode === 'insert' ? 'insert' : 'update';
@@ -375,6 +378,7 @@ export async function saveOrderToSupabase(order, options = {}) {
     closedAt: closeDetail(order, 'closedAt'),
     closeReason: closeDetail(order, 'closeReason'),
     closeMode: explicitCloseMode(order),
+    closeDispatchedKg: closeDetail(order, 'closeDispatchedKg'),
     overDispatchWarning: closeDetail(order, 'overDispatchWarning'),
     reopenedBy: closeDetail(order, 'reopenedBy'),
     reopenedAt: closeDetail(order, 'reopenedAt'),
@@ -5329,7 +5333,7 @@ export async function allocateIndentNumber() {
   }
   await ensureValidSession();
   const { data, error } = await supabase.rpc('allocate_indent_number');
-  if (error) handleSupabaseError(error, 'allocate_indent_number');
+  if (error) handleSupabaseError(translatePurchaseOrderSchemaError(error, 'allocate_indent_number'), 'allocate_indent_number');
   const indentNo = String(data || '').trim();
   if (!indentNo) throw new Error('The database did not return a material indent number.');
   return indentNo;
@@ -5360,7 +5364,12 @@ export async function createConsolidatedPoWithIndentInSupabase(po, indent) {
     p_po: dbPo,
     p_indent: indent
   });
-  if (error) handleSupabaseError(error, 'create_consolidated_order_po_with_indent');
+  if (error) {
+    handleSupabaseError(
+      translatePurchaseOrderSchemaError(error, 'create_consolidated_order_po_with_indent'),
+      'create_consolidated_order_po_with_indent'
+    );
+  }
   const savedPo = sanitizePurchaseOrder(data?.po) || {
     ...clean,
     indentNumber: data?.indent?.indentNo || clean.indentNumber || null,
@@ -5395,7 +5404,7 @@ export async function savePurchaseOrderToSupabase(po) {
     .from('purchase_orders')
     .upsert(dbPayload, { onConflict: 'po_number' });
 
-  if (error) handleSupabaseError(error, 'purchase_orders');
+  if (error) handleSupabaseError(translatePurchaseOrderSchemaError(error, 'purchase_orders'), 'purchase_orders');
   return clean;
 }
 

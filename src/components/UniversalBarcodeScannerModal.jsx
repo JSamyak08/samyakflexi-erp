@@ -52,6 +52,7 @@ import { fetchPayloadRecords } from '../services/businessRecords';
 import { paginateQuery } from '../utils/supabasePagination';
 import { findScrapForScan, legacyScrapBarcode, scrapScanCard } from '../utils/scrapIdentity';
 import { isFinishedGoodsStock } from '../utils/finishedGoods';
+import { matchPackingOrder } from '../utils/packingListPrint';
 import {
   EMPTY_TRACE_MESSAGE,
   grnForRoll,
@@ -401,7 +402,7 @@ export default function UniversalBarcodeScannerModal({
         jobName: jName,
         orderId: oId
       });
-      const matchedOrder = (orders || []).find(o => (oId && o.id === oId) || (jName && o.jobName === jName));
+      const matchedOrder = matchPackingOrder(orders, { orderId: oId, jobName: jName });
 
       return {
         type: 'DISPATCH_ROLL',

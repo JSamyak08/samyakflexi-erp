@@ -18,6 +18,12 @@ import {
   substrate2InputRolls
 } from './consumeRollEntries.js';
 import { roundFilmKg } from './printingFilmIssue.js';
+import {
+  buildAmbiguousJobNames,
+  cleanJobText,
+  cleanOrderIdToken,
+  findOrderByRecordStrict
+} from './jobRouting.js';
 
 export const YIELD_BAND_SETTING_KEY = 'yield_sanity_bands';
 
@@ -42,7 +48,7 @@ function text(value) {
 }
 
 function cleanId(value) {
-  return text(value).replace(/^PR-/i, '').replace(/^REC-/i, '').trim().toLowerCase();
+  return cleanOrderIdToken(value);
 }
 
 function barcodeOf(roll) {
@@ -101,15 +107,19 @@ function childCodesOf(lot) {
   return children.map((child) => barcodeOf(child)).filter(Boolean);
 }
 
-function orderMatches(roll, cleanOrderId, jobCode, jobName) {
+function orderMatches(roll, cleanOrderId, jobName, ambiguousNames = new Set()) {
   const rOrderId = cleanId(roll?.orderId || roll?.order_id);
-  const rJobCode = text(roll?.jobCode || roll?.job_code).toLowerCase();
-  const rJobName = text(roll?.jobName || roll?.job_name).toLowerCase();
-  const barcode = barcodeOf(roll).toLowerCase();
-  return (cleanOrderId && rOrderId && rOrderId === cleanOrderId)
-    || (cleanOrderId && barcode.includes(cleanOrderId))
-    || (jobCode && rJobCode && rJobCode === jobCode)
-    || (jobName && rJobName && (rJobName.includes(jobName) || jobName.includes(rJobName)));
+  if (rOrderId) {
+    return Boolean(cleanOrderId && rOrderId === cleanOrderId);
+  }
+  const cleanTargetName = cleanJobText(jobName);
+  const cleanRollName = cleanJobText(roll?.jobName || roll?.job_name);
+  return Boolean(
+    cleanTargetName
+    && cleanRollName
+    && cleanRollName === cleanTargetName
+    && !ambiguousNames.has(cleanTargetName)
+  );
 }
 
 function asOutputRoll(roll, context) {
@@ -323,23 +333,25 @@ function pairRoll(outRoll, run, rollNo, inventoryRolls) {
 function resolveContext(args) {
   const orders = args.orders || [];
   const records = args.productionRecords || [];
-  const effectiveOrder = args.targetOrder || orders.find((order) => {
-    if (!args.targetRecord) return false;
-    const cleanO = cleanId(order.id);
-    const cleanR = cleanId(args.targetRecord.orderId || args.targetRecord.id);
-    return cleanO === cleanR
-      || (args.targetRecord.jobCode && order.jobCode === args.targetRecord.jobCode)
-      || (args.targetRecord.jobName && order.jobName && order.jobName.trim().toLowerCase() === args.targetRecord.jobName.trim().toLowerCase());
-  }) || null;
-  const effectiveRecord = args.targetRecord || records.find((record) => {
-    if (!effectiveOrder) return false;
-    const cleanR = cleanId(record.orderId || record.id);
+  const ambiguousNames = buildAmbiguousJobNames(orders);
+  const effectiveOrder = args.targetOrder || (args.targetRecord
+    ? findOrderByRecordStrict(orders, args.targetRecord, { ambiguousNames })
+    : null);
+  const effectiveRecord = args.targetRecord || (() => {
+    if (!effectiveOrder) return null;
     const cleanO = cleanId(effectiveOrder.id);
-    return cleanR === cleanO
-      || (effectiveOrder.jobCode && record.jobCode === effectiveOrder.jobCode)
-      || (effectiveOrder.jobName && record.jobName && record.jobName.trim().toLowerCase() === effectiveOrder.jobName.trim().toLowerCase());
-  }) || null;
-  return { effectiveOrder, effectiveRecord };
+    if (cleanO) {
+      const byId = records.find((record) => cleanId(record.orderId || record.id) === cleanO);
+      if (byId) return byId;
+    }
+    const orderName = cleanJobText(effectiveOrder.jobName);
+    if (!orderName || ambiguousNames.has(orderName)) return null;
+    return records.find((record) => (
+      !cleanId(record.orderId || record.id)
+      && cleanJobText(record.jobName) === orderName
+    )) || null;
+  })();
+  return { effectiveOrder, effectiveRecord, ambiguousNames };
 }
 
 export function buildYieldReconciliation({
@@ -352,10 +364,9 @@ export function buildYieldReconciliation({
   bands
 } = {}) {
   const yieldBands = normalizeYieldBands(bands);
-  const { effectiveOrder, effectiveRecord } = resolveContext({ targetOrder, targetRecord, orders, productionRecords });
+  const { effectiveOrder, effectiveRecord, ambiguousNames } = resolveContext({ targetOrder, targetRecord, orders, productionRecords });
   const cleanOrderId = cleanId(effectiveOrder?.id || effectiveRecord?.orderId || effectiveRecord?.id);
-  const jobCode = text(effectiveOrder?.jobCode || effectiveRecord?.jobCode).toLowerCase();
-  const jobName = text(effectiveOrder?.jobName || effectiveRecord?.jobName).toLowerCase();
+  const jobName = cleanJobText(effectiveOrder?.jobName || effectiveRecord?.jobName);
   const context = {
     filmType: effectiveOrder?.printFilmType || effectiveRecord?.printFilmType || '',
     micron: effectiveOrder?.micron ?? effectiveRecord?.printMicron,
@@ -372,7 +383,7 @@ export function buildYieldReconciliation({
 
   const candidates = [];
   const pushCandidate = (roll, extra = {}) => {
-    if (!roll || !orderMatches({ ...roll, ...extra }, cleanOrderId, jobCode, jobName)) return;
+    if (!roll || !orderMatches({ ...roll, ...extra }, cleanOrderId, jobName, ambiguousNames)) return;
     const shaped = asOutputRoll({ ...roll, ...extra }, context);
     if (!shaped) return;
     if (!candidates.some((item) => sameCode(item.barcodeId, shaped.barcodeId))) candidates.push(shaped);

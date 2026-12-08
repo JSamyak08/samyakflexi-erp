@@ -109,6 +109,8 @@ import { buildYieldReconciliation, YIELD_BAND_SETTING_KEY } from '../utils/yield
 import { canSeeServerCheckFlags, getServerChecksForRecord, isRecordFlagged } from '../utils/serverValidationRules';
 import { canSeeWastageAllowances } from '../utils/wastageAllowances';
 import { userHasAnyRole } from '../assignedRoles';
+import { canShowAdminClose, ORDER_CLOSE_DISPATCH_PCT, promptAdminCloseOrder } from '../utils/orderAutoClose';
+import { cleanOrderIdToken, findOrderByRecordStrict, recordBelongsToOrder } from '../utils/jobRouting';
 
 function measureInputValue(value, fallback) {
   const primary = finiteNumber(value);
@@ -648,6 +650,7 @@ export default function ProductionRecordManagement({
   onUpdateJobMaster,
   onUpdateCylinder,
   onAddRoll,
+  onManualCloseOrder,
   extraPrintPercent = DEFAULT_EXTRA_PRINT_PERCENT,
   wastageAllowances = null
 }) {
@@ -857,18 +860,14 @@ export default function ProductionRecordManagement({
     const defaultTargetInk = linkedJm?.inkGsm || ord?.inkGsm || 1.5;
     const defaultTargetAdhesive = linkedJm?.adhesiveGsm || ord?.adhesiveGsm || 1.5;
 
-    // 1. Check if an existing production record already exists for this order/job
-    const cleanOrdId = String(ord.id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-    const existingRec = (productionRecords || []).find(r => {
-      const cleanRId = String(r.id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-      const cleanROrderId = String(r.orderId || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-      return cleanROrderId === cleanOrdId || 
-             cleanRId === cleanOrdId || 
-             r.orderId === ord.id || 
-             r.id === ord.id || 
-             (r.jobCode && String(r.jobCode).toLowerCase() === String(ord.jobCode || '').toLowerCase()) ||
-             (r.jobName && r.jobName.trim().toLowerCase() === (ord.jobName || '').trim().toLowerCase());
-    });
+    // 1. Check if an existing production record already exists for this order (by orderId only)
+    const existingRec = (productionRecords || []).find(r =>
+      recordBelongsToOrder(r, ord, {
+        includeBatchId: false,
+        matchJobName: false,
+        matchJobCode: false
+      })
+    );
 
     if (existingRec) {
       setSelectedRecord(existingRec);
@@ -1146,9 +1145,14 @@ export default function ProductionRecordManagement({
       }
     });
 
-    // 2. Check if materials have already been issued / returned from Store for this job
-    const jobTxList = (storeIssueTransactions || []).filter(tx => 
-      (tx.jobName && tx.jobName.trim().toLowerCase() === (ord.jobName || '').trim().toLowerCase())
+    // 2. Check if materials have already been issued / returned from Store for this order
+    const jobTxList = (storeIssueTransactions || []).filter(tx =>
+      recordBelongsToOrder(tx, ord, {
+        includeBatchId: false,
+        matchJobCode: false,
+        matchJobName: true,
+        orders
+      })
     );
 
     if (jobTxList.length > 0) {
@@ -1447,11 +1451,13 @@ export default function ProductionRecordManagement({
     // 2. Direct Record Deep Link (e.g. /production-records?id=REC-001 or /production-records/REC-001 or ?recordId=...)
     const targetId = urlParams.id || urlParams.recordId;
     if (targetId && productionRecords && productionRecords.length > 0) {
-      const match = productionRecords.find(r => 
-        String(r.id).toLowerCase() === String(targetId).toLowerCase() ||
-        String(r.orderId || '').toLowerCase() === String(targetId).toLowerCase() ||
-        String(r.jobCode || '').toLowerCase() === String(targetId).toLowerCase() ||
-        (r.jobName && r.jobName.toLowerCase().includes(String(targetId).toLowerCase()))
+      const targetToken = String(targetId).trim().toLowerCase();
+      const cleanTargetToken = cleanOrderIdToken(targetId);
+      const match = productionRecords.find(r =>
+        String(r.id || '').trim().toLowerCase() === targetToken ||
+        (cleanTargetToken && cleanOrderIdToken(r.orderId) === cleanTargetToken) ||
+        String(r.orderId || '').trim().toLowerCase() === targetToken ||
+        String(r.jobCode || '').trim().toLowerCase() === targetToken
       );
       if (match) {
         setSelectedRecord(match);
@@ -1463,10 +1469,12 @@ export default function ProductionRecordManagement({
     // 3. Order ID / Start Production Deep Link (e.g. ?orderId=ORD-101 or ?job=JOB-001)
     const targetOrderId = urlParams.orderId || urlParams.jobId || urlParams.job;
     if (targetOrderId && orders && orders.length > 0) {
-      const matchOrder = orders.find(o => 
-        String(o.id).toLowerCase() === String(targetOrderId).toLowerCase() ||
-        String(o.jobCode || '').toLowerCase() === String(targetOrderId).toLowerCase() ||
-        (o.jobName && o.jobName.toLowerCase().includes(String(targetOrderId).toLowerCase()))
+      const targetOrderToken = String(targetOrderId).trim().toLowerCase();
+      const cleanTargetOrderToken = cleanOrderIdToken(targetOrderId);
+      const matchOrder = orders.find(o =>
+        String(o.id || '').trim().toLowerCase() === targetOrderToken ||
+        (cleanTargetOrderToken && cleanOrderIdToken(o.id) === cleanTargetOrderToken) ||
+        String(o.jobCode || '').trim().toLowerCase() === targetOrderToken
       );
       if (matchOrder) {
         const existingRecord = (productionRecords || []).find(r => r.orderId === matchOrder.id);
@@ -2546,7 +2554,8 @@ export default function ProductionRecordManagement({
                               challans: deliveryChallans,
                               shipments: dispatchShipments,
                               settings: orderCloseSettings,
-                              jobMasters
+                              jobMasters,
+                              orders
                             });
                             return (
                               <span style={{ ...stageInfo.badgeStyle, display: 'inline-flex', padding: '3px 8px', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 800 }}>
@@ -2573,26 +2582,47 @@ export default function ProductionRecordManagement({
                           )}
                         </td>
                         <td>
-                          <button 
-                            className="btn-primary"
-                            data-testid="production-record-action"
-                            data-order-status={ord.status || ''}
-                            style={{ 
-                              padding: '6px 14px', 
-                              fontSize: '0.82rem', 
-                              background: existingRecord ? '#64748b' : '#4f46e5',
-                              borderColor: existingRecord ? '#64748b' : '#4f46e5'
-                            }}
-                            onClick={() => {
-                              if (existingRecord) {
-                                handleSelectRecord(existingRecord);
-                              } else {
-                                handleStartProductionForOrder(ord);
-                              }
-                            }}
-                          >
-                            <Play size={13} fill="currentColor" /> {existingRecord ? 'View Locked Record 🔒' : 'Start Production'}
-                          </button>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <button 
+                              className="btn-primary"
+                              data-testid="production-record-action"
+                              data-order-status={ord.status || ''}
+                              style={{ 
+                                padding: '6px 14px', 
+                                fontSize: '0.82rem', 
+                                background: existingRecord ? '#64748b' : '#4f46e5',
+                                borderColor: existingRecord ? '#64748b' : '#4f46e5'
+                              }}
+                              onClick={() => {
+                                if (existingRecord) {
+                                  handleSelectRecord(existingRecord);
+                                } else {
+                                  handleStartProductionForOrder(ord);
+                                }
+                              }}
+                            >
+                              <Play size={13} fill="currentColor" /> {existingRecord ? 'View Locked Record 🔒' : 'Start Production'}
+                            </button>
+                            {canShowAdminClose(ord, currentUser) && onManualCloseOrder && (
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                data-testid="production-record-admin-close"
+                                style={{ padding: '6px 12px', fontSize: '0.78rem', color: '#7c2d12', borderColor: '#fdba74', background: '#fff7ed', borderRadius: '6px', fontWeight: '700', whiteSpace: 'nowrap' }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  promptAdminCloseOrder(ord, {
+                                    currentUser,
+                                    dispatchPct: orderCloseSettings?.dispatchPct ?? ORDER_CLOSE_DISPATCH_PCT,
+                                    onManualCloseOrder
+                                  });
+                                }}
+                                title="Admin only. Closes the order at Admin discretion (reason required)."
+                              >
+                                Admin close
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -2687,11 +2717,7 @@ export default function ProductionRecordManagement({
                   </tr>
                 ) : (
                   paginatedRecords.map(rec => {
-                    const linkedOrder = orders.find(o => 
-                      (rec.orderId && String(o.id) === String(rec.orderId)) ||
-                      (rec.jobCode && String(o.jobCode || '').toUpperCase() === String(rec.jobCode).toUpperCase()) ||
-                      (rec.jobName && (o.jobName || '').toLowerCase().trim() === (rec.jobName || '').toLowerCase().trim())
-                    ) || {};
+                    const linkedOrder = findOrderByRecordStrict(orders, rec) || {};
 
                     const matchingJobMaster = jobMasters.find(j => 
                       (rec.jobMasterId && String(j.id) === String(rec.jobMasterId)) ||
@@ -2730,7 +2756,8 @@ export default function ProductionRecordManagement({
                                   challans: deliveryChallans,
                                   shipments: dispatchShipments,
                                   settings: orderCloseSettings,
-                                  jobMasters
+                                  jobMasters,
+                                  orders
                                 });
                                 return (
                                   <span style={{ ...stageInfo.badgeStyle, display: 'inline-flex', padding: '2px 8px', borderRadius: '6px', fontSize: '0.7rem', fontWeight: 800 }}>
@@ -3373,11 +3400,13 @@ export default function ProductionRecordManagement({
           {/* Visual Roll to Roll Process Flow & Wastage Tracking */}
           <RollToRollVisualFlow 
             record={selectedRecord} 
-            jobMaster={jobMasters.find(j => 
-              (selectedRecord.jobMasterId && String(j.id) === String(selectedRecord.jobMasterId)) ||
-              (selectedRecord.jobCode && String(j.jobCode || '').toUpperCase() === String(selectedRecord.jobCode).toUpperCase()) ||
-              (selectedRecord.jobName && (j.jobName || '').toLowerCase().trim() === (selectedRecord.jobName || '').toLowerCase().trim())
-            ) || {}} 
+            jobMaster={
+              (selectedRecord.jobMasterId && jobMasters.find(j => String(j.id) === String(selectedRecord.jobMasterId))) ||
+              jobMasters.find(j =>
+                (selectedRecord.jobCode && String(j.jobCode || '').toUpperCase() === String(selectedRecord.jobCode).toUpperCase()) ||
+                (selectedRecord.jobName && (j.jobName || '').toLowerCase().trim() === (selectedRecord.jobName || '').toLowerCase().trim())
+              ) || {}
+            } 
             sfgGoods={sfgGoods}
             inventoryRolls={selectedRecordCombinedRolls}
             wastageAllowances={wastageAllowances}
@@ -3520,11 +3549,12 @@ export default function ProductionRecordManagement({
 
           {/* Station-wise Inks Formulation & Dilution Costing */}
           {(() => {
-            const recordJobMaster = jobMasters.find(j => 
-              (selectedRecord.jobMasterId && String(j.id) === String(selectedRecord.jobMasterId)) ||
-              (selectedRecord.jobCode && String(j.jobCode || '').toUpperCase() === String(selectedRecord.jobCode).toUpperCase()) ||
-              (selectedRecord.jobName && (j.jobName || '').toLowerCase().trim() === (selectedRecord.jobName || '').toLowerCase().trim())
-            ) || null;
+            const recordJobMaster =
+              (selectedRecord.jobMasterId && jobMasters.find(j => String(j.id) === String(selectedRecord.jobMasterId))) ||
+              jobMasters.find(j =>
+                (selectedRecord.jobCode && String(j.jobCode || '').toUpperCase() === String(selectedRecord.jobCode).toUpperCase()) ||
+                (selectedRecord.jobName && (j.jobName || '').toLowerCase().trim() === (selectedRecord.jobName || '').toLowerCase().trim())
+              ) || null;
 
             return (
               <div style={{ marginBottom: '24px' }}>
@@ -3588,11 +3618,7 @@ export default function ProductionRecordManagement({
 
           {/* SFG / FG Output Barcode Master Rolls & Roll-Wise Input Vs Output Details */}
           <RollWiseInputOutputMasterRolls 
-            targetOrder={orders.find(o => {
-              const cleanO = String(o.id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-              const cleanR = String(selectedRecord.orderId || selectedRecord.id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-              return cleanO === cleanR || (selectedRecord.jobCode && o.jobCode === selectedRecord.jobCode) || (selectedRecord.jobName && o.jobName && o.jobName.trim().toLowerCase() === selectedRecord.jobName.trim().toLowerCase());
-            }) || selectedOrder}
+            targetOrder={findOrderByRecordStrict(orders, selectedRecord) || selectedOrder}
             targetRecord={selectedRecord}
             orders={orders}
             productionRecords={productionRecords}
@@ -3824,17 +3850,14 @@ export default function ProductionRecordManagement({
 
               {(() => {
                 // Calculate Profitability & Variances strictly from REAL database datapoints
-                const linkedOrder = orders.find(o => 
-                  (selectedRecord.orderId && String(o.id) === String(selectedRecord.orderId)) ||
-                  (selectedRecord.jobCode && String(o.jobCode || '').toUpperCase() === String(selectedRecord.jobCode).toUpperCase()) ||
-                  (selectedRecord.jobName && (o.jobName || '').toLowerCase().trim() === (selectedRecord.jobName || '').toLowerCase().trim())
-                ) || null;
+                const linkedOrder = findOrderByRecordStrict(orders, selectedRecord);
 
-                const linkedJobMaster = jobMasters.find(j => 
-                  (selectedRecord.jobMasterId && String(j.id) === String(selectedRecord.jobMasterId)) ||
-                  (selectedRecord.jobCode && String(j.jobCode || '').toUpperCase() === String(selectedRecord.jobCode).toUpperCase()) ||
-                  (selectedRecord.jobName && (j.jobName || '').toLowerCase().trim() === (selectedRecord.jobName || '').toLowerCase().trim())
-                ) || null;
+                const linkedJobMaster =
+                  (selectedRecord.jobMasterId && jobMasters.find(j => String(j.id) === String(selectedRecord.jobMasterId))) ||
+                  jobMasters.find(j =>
+                    (selectedRecord.jobCode && String(j.jobCode || '').toUpperCase() === String(selectedRecord.jobCode).toUpperCase()) ||
+                    (selectedRecord.jobName && (j.jobName || '').toLowerCase().trim() === (selectedRecord.jobName || '').toLowerCase().trim())
+                  ) || null;
 
                 const actualQtyKg = Number(selectedRecord.totalProductionQtyKg || selectedRecord.qtyDispatch || selectedRecord.qtySecondPassL2 || selectedRecord.qtyFirstPassL1 || 0);
                 const targetOrderQtyKg = Number(linkedOrder?.orderQtyKg || linkedOrder?.quantityKg || linkedOrder?.jobQuantityKg || actualQtyKg || 0);
@@ -4655,12 +4678,14 @@ export default function ProductionRecordManagement({
           {/* SFG / FG Output Barcode Master Rolls & Roll-Wise Input Vs Output Details */}
           <RollWiseInputOutputMasterRolls 
             targetOrder={selectedOrder}
-            targetRecord={selectedRecord || (productionRecords || []).find(r => {
-              if (!selectedOrder) return false;
-              const cleanR = String(r.orderId || r.id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-              const cleanO = String(selectedOrder.id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-              return cleanR === cleanO || (selectedOrder.jobCode && r.jobCode === selectedOrder.jobCode) || (selectedOrder.jobName && r.jobName && r.jobName.trim().toLowerCase() === selectedOrder.jobName.trim().toLowerCase());
-            })}
+            targetRecord={selectedRecord || (productionRecords || []).find(r =>
+              selectedOrder && recordBelongsToOrder(r, selectedOrder, {
+                includeBatchId: false,
+                matchJobCode: false,
+                matchJobName: true,
+                orders
+              })
+            )}
             orders={orders}
             productionRecords={productionRecords}
             inventoryRolls={inventoryRolls}

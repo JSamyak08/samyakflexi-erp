@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { anyAssignedRole } from '../assignedRoles';
 import { canDecideGrnQc } from '../approvalAccess';
 import { formatPlantDate, formatPlantDateTime } from '../utils/dbDates';
+import { cleanOrderIdToken, recordBelongsToOrder, resolveDispatchOrderChoice } from '../utils/jobRouting';
 import { loggedInActorLabel, printablePersonName } from '../utils/recordedPerson';
 import { 
   Package, 
@@ -955,8 +956,13 @@ export default function InventoryManagement({
       if (['Completed', 'Dispatched', 'Delivered', 'Cancelled'].includes(o.status)) {
         return false;
       }
-      const prodRec = (productionRecords || []).find(r => 
-        r.orderId === o.id || (r.jobName && r.jobName.trim().toLowerCase() === (o.jobName || '').trim().toLowerCase())
+      const prodRec = (productionRecords || []).find(r =>
+        recordBelongsToOrder(r, o, {
+          includeBatchId: false,
+          matchJobName: !cleanOrderIdToken(o.id),
+          matchJobCode: false,
+          orders
+        })
       );
       if (prodRec && prodRec.status === 'Approved by Admin') {
         return false;
@@ -1000,6 +1006,7 @@ export default function InventoryManagement({
 
   // Dispatch Form State (Scale #4 Station)
   const [isNewDispatchModalOpen, setIsNewDispatchModalOpen] = useState(false);
+  const [dispatchOrderId] = useState(orders[0]?.id || '');
   const [dispatchJobName, setDispatchJobName] = useState(orders[0]?.jobName || '');
   const [dispatchClientName, setDispatchClientName] = useState(orders[0]?.clientName || '');
   const [dispatchVehicleNo, setDispatchVehicleNo] = useState('');
@@ -1295,7 +1302,15 @@ export default function InventoryManagement({
       return;
     }
 
-    const matchedOrder = (orders || []).find(o => o.jobName === dispatchJobName);
+    const orderResolution = resolveDispatchOrderChoice(orders || [], {
+      orderId: dispatchOrderId,
+      jobName: dispatchJobName
+    });
+    if (orderResolution.error) {
+      alert(orderResolution.error);
+      return;
+    }
+    const matchedOrder = orderResolution.matchedOrder;
     let orderId = matchedOrder ? matchedOrder.id : '';
     if (!matchedOrder) {
       try {

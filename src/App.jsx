@@ -177,8 +177,11 @@ import {
   buildManualReopen,
   manualCloseGuard,
   ORDER_AUTO_CLOSE_SETTING,
-  ORDER_CLOSE_TOLERANCE_SETTING
+  ORDER_CLOSE_DISPATCH_PCT,
+  ORDER_CLOSE_DISPATCH_SETTING
 } from './utils/orderAutoClose';
+import { cleanOrderIdToken, recordBelongsToOrder } from './utils/jobRouting';
+import { matchPackingOrder } from './utils/packingListPrint';
 import { alertOrderSaveError } from './utils/alertOnce';
 import { recordsAfterDataLoad } from './utils/loadedRecords';
 import { reportBackgroundFailure } from './utils/backgroundFailure';
@@ -598,7 +601,7 @@ export default function App() {
 
   // Supabase is the store of record. Screens stay on the loader until that fetch finishes.
   const [orders, setOrders] = useState([]);
-  const [orderCloseSettings, setOrderCloseSettings] = useState({ enabled: true, tolerancePct: 10 });
+  const [orderCloseSettings, setOrderCloseSettings] = useState({ enabled: true, dispatchPct: ORDER_CLOSE_DISPATCH_PCT });
   const [printingLeadDays, setPrintingLeadDays] = useState(DEFAULT_PRINTING_LEAD_DAYS);
   const [extraPrintPercent, setExtraPrintPercent] = useState(DEFAULT_EXTRA_PRINT_PERCENT);
   const [stockReservationEnabled, setStockReservationEnabled] = useState(DEFAULT_STOCK_RESERVATION_ENABLED);
@@ -1427,7 +1430,7 @@ export default function App() {
       let loadedSfg = [];
       let loadedChallans = [];
       let loadedShipments = [];
-      let loadedCloseSettings = { enabled: true, tolerancePct: 10 };
+      let loadedCloseSettings = { enabled: true, dispatchPct: ORDER_CLOSE_DISPATCH_PCT };
 
       // Failsafe timer: Ensure UI unblocks even when a secondary fetch hangs.
       const failsafeTimer = setTimeout(() => {
@@ -1936,6 +1939,7 @@ export default function App() {
         }
         try {
           const decisions = planAutoCloseUpdates(loadedOrders, {
+            orders: loadedOrders,
             challans: loadedChallans,
             shipments: loadedShipments,
             sfgGoods: loadedSfg,
@@ -2525,7 +2529,8 @@ export default function App() {
         challans: deliveryChallans,
         shipments: dispatchShipments,
         settings: orderCloseSettings,
-        jobMasters
+        jobMasters,
+        orders
       }),
     });
   }, [orders, sfgGoods, productionRecords, deliveryChallans, dispatchShipments, orderCloseSettings, currentUser, printingDeadlineContext]);
@@ -2648,6 +2653,7 @@ export default function App() {
     const plan = planJobWastage({
       record,
       order,
+      orders,
       challans: deliveryChallans,
       shipments: dispatchShipments,
       scrappedBy: currentUser?.name || currentUser?.fullName || record.filledBy || 'Operator',
@@ -3046,6 +3052,7 @@ export default function App() {
 
   const reconcileOrderAutoClose = async (orderList, challanList, shipmentList, goodsList, settings) => {
     const decisions = planAutoCloseUpdates((orderList || []).filter(orderHasCloseInputs), {
+      orders: orderList,
       challans: challanList,
       shipments: shipmentList,
       sfgGoods: goodsList,
@@ -3137,8 +3144,8 @@ export default function App() {
     const settings = normalizeAutoCloseSettings(next);
     setOrderCloseSettings(settings);
     await saveSystemSetting(ORDER_AUTO_CLOSE_SETTING, settings.enabled);
-    await saveSystemSetting(ORDER_CLOSE_TOLERANCE_SETTING, settings.tolerancePct);
-    await logAudit('UPDATE', 'Orders', `Order auto-close is ${settings.enabled ? 'on' : 'off'} at ±${settings.tolerancePct}%.`, 'order-auto-close');
+    await saveSystemSetting(ORDER_CLOSE_DISPATCH_SETTING, settings.dispatchPct);
+    await logAudit('UPDATE', 'Orders', `Order auto-close is ${settings.enabled ? 'on' : 'off'} above ${settings.dispatchPct}% dispatched with no pending stock.`, 'order-auto-close');
   };
 
   const handleSavePrintingLeadDays = async (days) => {
@@ -3256,7 +3263,11 @@ export default function App() {
     });
 
     // Update or create corresponding Production Record
-    const existingRec = productionRecords.find(r => r.orderId === order.id || r.id === order.id || (order.jobCode && r.jobCode === order.jobCode));
+    const existingRec = productionRecords.find(r => recordBelongsToOrder(r, order, {
+      includeBatchId: false,
+      matchJobName: false,
+      matchJobCode: false
+    }));
     const updatedRecord = existingRec ? {
       ...existingRec,
       status: 'In Production',
@@ -3529,18 +3540,11 @@ export default function App() {
     await handleActiveRunningJobChange(null);
 
     // Update corresponding Production Record (or create if missing)
-    const cleanTargetOrderId = String(order.id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-    const byOrder = productionRecords.filter(r => {
-      const cleanRId = String(r.id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-      const cleanROrderId = String(r.orderId || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-      return cleanROrderId === cleanTargetOrderId ||
-        cleanRId === cleanTargetOrderId ||
-        r.orderId === order.id ||
-        r.id === order.id ||
-        (order.jobCode && r.jobCode && r.jobCode === order.jobCode);
-    });
-    const sameName = productionRecords.filter(r => order.jobName && r.jobName && r.jobName.trim().toLowerCase() === order.jobName.trim().toLowerCase());
-    const existingRec = byOrder[0] || (sameName.length === 1 ? sameName[0] : null);
+    const existingRec = productionRecords.find(r => recordBelongsToOrder(r, order, {
+      includeBatchId: false,
+      matchJobName: false,
+      matchJobCode: false
+    })) || null;
     const baseRecord = existingRec || {
       id: `REC-${order.id}`,
       orderId: order.id,
@@ -4046,12 +4050,12 @@ export default function App() {
     const isEngraving = (cyl.status || '').toLowerCase().includes('engraving');
     if (!isEngraving) return;
 
-    const targetJob = (cyl.jobName || '').trim().toLowerCase();
+    const targetOrderId = cleanOrderIdToken(cyl.orderId || cyl.order_id);
     const targetSku = (cyl.sku || '').trim().toLowerCase();
 
     const existingOrder = (orders || []).find(o =>
-      (o.cylinderDetails && o.cylinderDetails.sku && o.cylinderDetails.sku.trim().toLowerCase() === targetSku) ||
-      (o.jobName && targetJob && o.jobName.trim().toLowerCase() === targetJob)
+      (targetOrderId && cleanOrderIdToken(o?.id) === targetOrderId) ||
+      (targetSku && o?.cylinderDetails?.sku && o.cylinderDetails.sku.trim().toLowerCase() === targetSku)
     );
 
     if (!existingOrder) {
@@ -4462,9 +4466,9 @@ export default function App() {
     let nextChallans = deliveryChallans;
     try {
       const linked = syncChallansForShipment(shipmentToSave, deliveryChallans, {
-        rateFor: (jobName) => {
+        rateFor: (jobName, orderId) => {
           const matchedJm = (jobMasters || []).find((job) => String(job.jobName || '').split(' ||| ')[0] === jobName);
-          const matchedOrder = (orders || []).find((order) => String(order.jobName || '').split(' ||| ')[0] === jobName);
+          const matchedOrder = matchPackingOrder(orders, { orderId: orderId || shipmentToSave.orderId, jobName });
           return Number(matchedJm?.sellingPricePerKg || matchedOrder?.rate || matchedOrder?.sellingPricePerKg || 0);
         }
       });
@@ -4493,28 +4497,31 @@ export default function App() {
     // 1. Reduce dispatched FG quantities from sfgGoods (FG Store)
     const shipmentItems = Array.isArray(shipmentToSave.items) ? shipmentToSave.items : [];
     const totalDispatchNetKg = Number(shipmentToSave.totalNetWeightKg) || shipmentItems.reduce((s, it) => s + (Number(it.netWeightKg) || 0), 0);
-    const shipJobName = (shipmentToSave.jobName || '').trim().toLowerCase();
     const shipOrderId = shipmentToSave.orderId;
 
     const failedFollowUps = [];
     if (!skipStock) {
-      const sfgPlan = planDispatchSfgDeductions(sfgGoods, shipmentToSave);
+      const sfgPlan = planDispatchSfgDeductions(sfgGoods, shipmentToSave, { orders });
       const sfgResult = await commitSequentialUpdates(sfgPlan.updates, (row) => saveSFGGoodToSupabase(row));
       setSfgGoods(applyCommittedByIndex(sfgGoods, sfgResult.committed));
       failedFollowUps.push(...sfgResult.failed);
 
       // 2. Synchronize to inventoryRolls (Finished Goods inventory)
-      const rollPlan = planDispatchRollDeductions(inventoryRolls, shipmentToSave);
+      const rollPlan = planDispatchRollDeductions(inventoryRolls, shipmentToSave, { orders });
       const rollResult = await commitSequentialUpdates(rollPlan.updates, (row) => saveInventoryRollToSupabase(row));
       setInventoryRolls(applyCommittedByIndex(inventoryRolls, rollResult.committed));
       failedFollowUps.push(...rollResult.failed);
     }
 
-    // 3. Synchronize to respective Job Production Record
-    const matchedRec = (productionRecords || []).find(r =>
-      (shipOrderId && String(r.orderId) === String(shipOrderId)) ||
-      (shipJobName && (r.jobName || '').trim().toLowerCase() === shipJobName)
-    );
+    // 3. Synchronize to respective Job Production Record (by orderId only)
+    const shipOrderToken = cleanOrderIdToken(shipOrderId);
+    const matchedRec = shipOrderToken
+      ? (productionRecords || []).find(r => recordBelongsToOrder(r, { id: shipOrderId }, {
+          includeBatchId: false,
+          matchJobName: false,
+          matchJobCode: false
+        }))
+      : null;
 
     if (matchedRec) {
       const dispatchQty = nextDispatchQuantity(matchedRec.qtyDispatch, matchedRec.dispatchHistory, shipmentToSave);
@@ -5131,7 +5138,6 @@ export default function App() {
     }
 
     const targetOrderId = updatedSfgItem.orderId || logEntry.orderId;
-    const targetJobName = (updatedSfgItem.jobName || logEntry.jobName || '').trim().toLowerCase();
 
     // 5. Output rolls were written before this consumption. Record the same
     // barcodes on the production record. Do not insert them again.
@@ -5145,11 +5151,15 @@ export default function App() {
       createdOutputBarcode = outRoll.barcode || outputPersistence.outputRolls[0]?.barcode || null;
     }
 
-    // 6. Sync to Job's Production Record (Pre-fill Stage Quantities & Scrap Wastage)
-    let matchedRec = (productionRecords || []).find(r =>
-      (targetOrderId && String(r.orderId) === String(targetOrderId)) ||
-      (r.jobName && (r.jobName || '').trim().toLowerCase() === targetJobName)
-    );
+    // 6. Sync to Job's Production Record (by orderId only)
+    const targetOrderToken = cleanOrderIdToken(targetOrderId);
+    let matchedRec = targetOrderToken
+      ? (productionRecords || []).find(r => recordBelongsToOrder(r, { id: targetOrderId }, {
+          includeBatchId: false,
+          matchJobName: false,
+          matchJobCode: false
+        }))
+      : null;
 
     const stage = logEntry.targetProcess;
     const outNetKg = multiOutputs
@@ -6492,7 +6502,8 @@ export default function App() {
                           challans: deliveryChallans,
                           shipments: dispatchShipments,
                           settings: orderCloseSettings,
-                          jobMasters
+                          jobMasters,
+                          orders
                         });
                         const isOverdue = statusInfo.isOverdue;
                         const isNearing = statusInfo.isNearingDeadline;
@@ -6789,6 +6800,7 @@ export default function App() {
             onUpdateJobMaster={handleUpdateJobMaster}
             onUpdateCylinder={handleUpdateCylinder}
             onAddRoll={handleAddRoll}
+            onManualCloseOrder={handleManualCloseOrder}
             extraPrintPercent={extraPrintPercent}
             wastageAllowances={wastageAllowances}
           />

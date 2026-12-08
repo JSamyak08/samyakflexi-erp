@@ -1,33 +1,45 @@
 /**
  * Order close rules.
- * Completed means dispatched kg is at or above the lower bound of the
- * auto-close band (default 10% below the order quantity). That includes a
- * dispatch above the upper bound. Balance Dispatch Pending means a challan
- * or finalised packing list exists and the dispatched kg is still below
- * that lower bound.
- * Leftover SFG or FG does not keep the order open and does not move a
- * dispatched order back. Production records filled after dispatch stay
- * off this status.
- * A reusable printed lot (SFG-LOT-) is stock for the next order of the same
- * product. It is not written off.
- * There is no cap on SFG or FG quantity that may be produced.
+ * An order closes automatically only when dispatched kg is strictly above
+ * dispatchPct% (default 95%) of order quantity AND no SFG/FG balance above
+ * 0.05 kg is pending in non-final statuses. Balance Dispatch Pending means a
+ * challan or finalised packing list exists and either dispatched kg is still at
+ * or below dispatchPct% or pending SFG/FG stock remains.
+ * Reusable printed lots (SFG-LOT-*) are stock for a next order and do not hold
+ * an order open.
+ * An auto-closed order is NOT reopened if new pending stock appears later; it
+ * reopens only if dispatched kg drops below what was dispatched at close.
  * A manual Admin close is sticky: auto-close must not reopen it or replace it.
  */
 
-import { isReusablePrintedLot } from './printingSfgLot.js';
 import { isFinishedGoodsStock } from './finishedGoods.js';
 import { rawRoleNames } from '../assignedRoles.js';
+import { buildAmbiguousJobNames, cleanOrderIdToken } from './jobRouting.js';
 
-export const ORDER_CLOSE_TOLERANCE_PCT = 10;
+export const ORDER_CLOSE_DISPATCH_PCT = 95;
+export const ORDER_CLOSE_DISPATCH_MIN_PCT = 50;
+export const ORDER_CLOSE_DISPATCH_MAX_PCT = 100;
 export const BALANCE_DISPATCH_PENDING = 'Balance Dispatch Pending';
 
 export function isBalanceDispatchStatus(status) {
   return status === BALANCE_DISPATCH_PENDING || status === 'Partially Dispatched';
 }
 export const ORDER_AUTO_CLOSE_SETTING = 'order_auto_close_enabled';
-export const ORDER_CLOSE_TOLERANCE_SETTING = 'order_close_tolerance_pct';
+export const ORDER_CLOSE_DISPATCH_SETTING = 'order_close_dispatch_pct';
 export const STOCK_DUST_KG = 0.05;
 export const ORDER_CLOSED_STOCK_FLAG = 'Order closed';
+export const NON_PENDING_STOCK_STATUSES = [
+  'dispatched',
+  'fully consumed',
+  'consumed',
+  'reversed',
+  'reverted',
+  'scrapped'
+];
+
+const NON_PENDING_STOCK_STATUS_SET = new Set(NON_PENDING_STOCK_STATUSES);
+
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
 export function isAdminRole(roleOrUser) {
   return rawRoleNames(roleOrUser).includes('Admin');
@@ -37,17 +49,25 @@ export function cleanJobName(name) {
   return String(name || '').split(' ||| ')[0].trim().toLowerCase();
 }
 
+function clampDispatchPct(value) {
+  if (value === null || value === undefined || typeof value === 'boolean' || String(value).trim() === '') {
+    return ORDER_CLOSE_DISPATCH_PCT;
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return ORDER_CLOSE_DISPATCH_PCT;
+  return Math.min(ORDER_CLOSE_DISPATCH_MAX_PCT, Math.max(ORDER_CLOSE_DISPATCH_MIN_PCT, num));
+}
+
 export function normalizeAutoCloseSettings(raw) {
   const source = raw || {};
   const enabledRaw = source.enabled !== undefined ? source.enabled : source[ORDER_AUTO_CLOSE_SETTING];
-  const toleranceRaw = source.tolerancePct !== undefined ? source.tolerancePct : source[ORDER_CLOSE_TOLERANCE_SETTING];
+  const pctRaw = source.dispatchPct !== undefined ? source.dispatchPct : source[ORDER_CLOSE_DISPATCH_SETTING];
   const enabled = enabledRaw === undefined || enabledRaw === null || enabledRaw === ''
     ? true
     : !(enabledRaw === false || enabledRaw === 'false' || enabledRaw === 0 || enabledRaw === '0');
-  const toleranceNumber = Number(toleranceRaw);
   return {
     enabled,
-    tolerancePct: Number.isFinite(toleranceNumber) && toleranceNumber > 0 ? toleranceNumber : ORDER_CLOSE_TOLERANCE_PCT
+    dispatchPct: clampDispatchPct(pctRaw)
   };
 }
 
@@ -82,25 +102,53 @@ function itemKg(item) {
   return 0;
 }
 
-function lineMatchesOrder(order, item) {
-  const orderId = String(order?.id || '').trim().toLowerCase();
-  const itemOrder = String(item?.orderId || '').trim().toLowerCase();
-  if (orderId && itemOrder && itemOrder !== 'n/a' && orderId === itemOrder) return true;
+function resolveAmbiguousNames(options = {}) {
+  if (options?.ambiguousNames instanceof Set) return options.ambiguousNames;
+  const ordersList = options?.orders || options?.allOrders;
+  if (!Array.isArray(ordersList) || ordersList.length === 0) return null;
+  return buildAmbiguousJobNames(ordersList);
+}
+
+function isUniqueOrderJobName(order, options = {}) {
   const orderName = cleanJobName(order?.jobName);
-  const itemName = cleanJobName(item?.jobName || '');
-  return Boolean(orderName && itemName && orderName === itemName);
+  if (!orderName) return false;
+  const ambiguous = resolveAmbiguousNames(options);
+  if (!ambiguous) return false;
+  return !ambiguous.has(orderName);
+}
+
+function lineMatchesOrder(order, item, options = {}) {
+  const orderId = cleanOrderIdToken(order?.id);
+  const itemOrder = cleanOrderIdToken(item?.orderId ?? item?.order_id);
+  if (itemOrder) {
+    return Boolean(orderId && itemOrder === orderId);
+  }
+  const itemName = cleanJobName(item?.jobName || item?.job_name || '');
+  const docOrderId = cleanOrderIdToken(options.docOrderId);
+  const docJobName = cleanJobName(options.docJobName || '');
+  if (docOrderId && (!itemName || itemName === docJobName)) {
+    return Boolean(orderId && docOrderId === orderId);
+  }
+  const orderName = cleanJobName(order?.jobName);
+  return Boolean(orderName && itemName && orderName === itemName && isUniqueOrderJobName(order, options));
 }
 
 function linesIdentifyOrders(items) {
-  return (items || []).some((item) => String(item?.orderId || '').trim() || String(item?.jobName || '').trim());
+  return (items || []).some((item) => (
+    Boolean(cleanOrderIdToken(item?.orderId ?? item?.order_id))
+    || Boolean(cleanJobName(item?.jobName || item?.job_name || ''))
+  ));
 }
 
-export function documentDispatchKg(doc, order = null) {
+export function documentDispatchKg(doc, order = null, options = {}) {
   if (!countsAsDispatchDocument(doc)) return 0;
   const items = doc.items || doc.payload?.items || [];
+  const docOrderId = cleanOrderIdToken(doc?.orderId || doc?.payload?.orderId);
+  const docJobName = doc?.jobName || doc?.payload?.jobName || '';
+  if (order && !matchesOrder(order, doc, options)) return 0;
   if (Array.isArray(items) && items.length > 0) {
     if (order && linesIdentifyOrders(items)) {
-      const lines = items.filter((item) => lineMatchesOrder(order, item));
+      const lines = items.filter((item) => lineMatchesOrder(order, item, { ...options, docOrderId, docJobName }));
       if (lines.length === 0) return 0;
       return lines.reduce((sum, item) => sum + itemKg(item), 0);
     }
@@ -111,19 +159,39 @@ export function documentDispatchKg(doc, order = null) {
   return Number.isFinite(total) ? total : 0;
 }
 
-function matchesOrder(order, doc) {
-  const orderId = String(order?.id || '').trim().toLowerCase();
-  const docOrder = String(doc?.orderId || doc?.payload?.orderId || '').trim().toLowerCase();
-  if (orderId && docOrder && docOrder !== 'n/a' && orderId === docOrder) return true;
-  const orderName = cleanJobName(order?.jobName);
-  const docName = cleanJobName(doc?.jobName || doc?.payload?.jobName || '');
-  if (orderName && docName && orderName === docName) return true;
+function matchesOrder(order, doc, options = {}) {
+  const orderId = cleanOrderIdToken(order?.id);
+  const docOrder = cleanOrderIdToken(doc?.orderId || doc?.payload?.orderId);
+  const docJobName = doc?.jobName || doc?.payload?.jobName || '';
   const items = doc?.items || doc?.payload?.items || [];
-  return Array.isArray(items) && items.some((item) => lineMatchesOrder(order, item));
+  const lineOpts = { ...options, docOrderId: docOrder, docJobName };
+
+  const hasLineOrderIds = Array.isArray(items)
+    && items.some((item) => Boolean(cleanOrderIdToken(item?.orderId ?? item?.order_id)));
+  if (hasLineOrderIds) {
+    return items.some((item) => lineMatchesOrder(order, item, lineOpts));
+  }
+  if (docOrder) {
+    if (orderId && docOrder === orderId) return true;
+    return Array.isArray(items)
+      && linesIdentifyOrders(items)
+      && items.some((item) => lineMatchesOrder(order, item, lineOpts));
+  }
+  if (Array.isArray(items) && linesIdentifyOrders(items)) {
+    if (items.some((item) => lineMatchesOrder(order, item, lineOpts))) return true;
+  }
+  const orderName = cleanJobName(order?.jobName);
+  const docName = cleanJobName(docJobName);
+  return Boolean(orderName && docName && orderName === docName && isUniqueOrderJobName(order, options));
 }
 
 export function dispatchedKgForOrder(order, challans = [], shipments = [], options = {}) {
   const skip = new Set((options.exceptShipmentIds || []).map((id) => String(id || '').trim()).filter(Boolean));
+  const ordersList = options.orders || options.allOrders;
+  const matchOptions = {
+    orders: Array.isArray(ordersList) && ordersList.length > 0 ? ordersList : null,
+    ambiguousNames: resolveAmbiguousNames(options)
+  };
   const eligibleChallans = (challans || []).filter(countsAsDispatchDocument);
   const eligibleShipments = (shipments || []).filter((doc) => {
     if (!countsAsDispatchDocument(doc)) return false;
@@ -131,13 +199,13 @@ export function dispatchedKgForOrder(order, challans = [], shipments = [], optio
     return true;
   });
   const challanKg = eligibleChallans
-    .filter((doc) => matchesOrder(order, doc))
-    .reduce((sum, doc) => sum + documentDispatchKg(doc, order), 0);
+    .filter((doc) => matchesOrder(order, doc, matchOptions))
+    .reduce((sum, doc) => sum + documentDispatchKg(doc, order, matchOptions), 0);
   const shipmentKg = eligibleShipments
-    .filter((doc) => matchesOrder(order, doc))
-    .reduce((sum, doc) => sum + documentDispatchKg(doc, order), 0);
-  const hasChallan = eligibleChallans.some((doc) => matchesOrder(order, doc));
-  const hasShipment = eligibleShipments.some((doc) => matchesOrder(order, doc));
+    .filter((doc) => matchesOrder(order, doc, matchOptions))
+    .reduce((sum, doc) => sum + documentDispatchKg(doc, order, matchOptions), 0);
+  const hasChallan = eligibleChallans.some((doc) => matchesOrder(order, doc, matchOptions));
+  const hasShipment = eligibleShipments.some((doc) => matchesOrder(order, doc, matchOptions));
   let kg = 0;
   if (challanKg > 0 && shipmentKg > 0) kg = Math.max(challanKg, shipmentKg);
   else kg = challanKg + shipmentKg;
@@ -158,32 +226,36 @@ function availableKg(item) {
   return Math.max(0, net - consumed);
 }
 
-function stockMatches(order, item) {
-  const orderId = String(order?.id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-  const itemOrder = String(item?.orderId || item?.order_id || '').replace(/^PR-/, '').replace(/^REC-/, '').trim().toLowerCase();
-  if (orderId && itemOrder && orderId === itemOrder) return true;
-  const orderCode = String(order?.jobCode || '').trim().toLowerCase();
-  const itemCode = String(item?.jobCode || item?.job_code || '').trim().toLowerCase();
-  if (orderCode && itemCode && orderCode === itemCode) return true;
-  const orderName = cleanJobName(order?.jobName);
-  const itemName = cleanJobName(item?.jobName || item?.job_name);
-  return Boolean(orderName && itemName && orderName === itemName);
+function stockMatchesStrict(order, item) {
+  const orderId = cleanOrderIdToken(order?.id);
+  const itemOrder = cleanOrderIdToken(item?.orderId ?? item?.order_id);
+  return Boolean(orderId && itemOrder && orderId === itemOrder);
+}
+
+function isSfgLotBarcode(item) {
+  const code = String(item?.sfgBatchCode ?? item?.sfg_batch_code ?? '').trim();
+  return code.startsWith('SFG-LOT-');
 }
 
 export function remainingStockForOrder(order, sfgGoods = []) {
   let sfgKg = 0;
   let fgKg = 0;
   (sfgGoods || []).forEach((item) => {
-    if (!stockMatches(order, item)) return;
-    if (isReusablePrintedLot(item)) return;
+    if (!stockMatchesStrict(order, item)) return;
+    if (isSfgLotBarcode(item)) return;
+    const status = String(item?.status || '').trim().toLowerCase();
+    if (NON_PENDING_STOCK_STATUS_SET.has(status)) return;
     const kg = availableKg(item);
+    if (!(kg > STOCK_DUST_KG)) return;
     if (isFgLot(item)) fgKg += kg;
     else sfgKg += kg;
   });
+  const pendingKg = round2(sfgKg + fgKg);
   return {
-    sfgKg,
-    fgKg,
-    hasLeftover: sfgKg > STOCK_DUST_KG || fgKg > STOCK_DUST_KG
+    sfgKg: round2(sfgKg),
+    fgKg: round2(fgKg),
+    pendingKg,
+    hasLeftover: pendingKg > STOCK_DUST_KG
   };
 }
 
@@ -195,11 +267,22 @@ function unchanged(order, reason) {
   return { action: 'none', changed: false, order, audit: null, reason };
 }
 
+function sameCloseKg(a, b) {
+  const aMissing = a === null || a === undefined || a === '';
+  const bMissing = b === null || b === undefined || b === '';
+  if (aMissing && bMissing) return true;
+  if (aMissing || bMissing) return false;
+  const numA = round2(a);
+  const numB = round2(b);
+  return Number.isFinite(numA) && Number.isFinite(numB) && Math.abs(numA - numB) <= 0.01;
+}
+
 function sameClose(order, next) {
   return order.status === next.status
     && (order.closeMode || null) === (next.closeMode || null)
     && (order.overDispatchWarning || null) === (next.overDispatchWarning || null)
-    && (order.closedBy || null) === (next.closedBy || null);
+    && (order.closedBy || null) === (next.closedBy || null)
+    && sameCloseKg(order.closeDispatchedKg ?? order.close_dispatched_kg ?? order.jobDetails?.closeDispatchedKg ?? null, next.closeDispatchedKg ?? null);
 }
 
 export function evaluateOrderAutoClose({
@@ -208,7 +291,9 @@ export function evaluateOrderAutoClose({
   shipments = [],
   sfgGoods = [],
   settings,
-  now = new Date().toISOString()
+  now = new Date().toISOString(),
+  orders = [],
+  ambiguousNames = null
 } = {}) {
   if (!order) return unchanged(null, 'missing');
   const config = normalizeAutoCloseSettings(settings);
@@ -222,20 +307,19 @@ export function evaluateOrderAutoClose({
     return unchanged(order, 'completed-not-auto');
   }
 
-  // Production stock left in the store does not decide this status.
-  void sfgGoods;
   const orderQty = Number(order.orderQtyKg) || 0;
-  const dispatched = dispatchedKgForOrder(order, challans, shipments);
-  const low = 1 - (config.tolerancePct / 100);
-  const ratio = orderQty > 0 ? dispatched.kg / orderQty : null;
-  // At or above the lower bound, including a dispatch above the upper bound.
-  const atOrAbove = Boolean(
-    dispatched.hasDocument && orderQty > 0 && ratio !== null && ratio + 1e-9 >= low
+  const dispatched = dispatchedKgForOrder(order, challans, shipments, { orders, ambiguousNames });
+  const dispatchedKg = round2(dispatched.kg);
+  const remaining = remainingStockForOrder(order, sfgGoods);
+  const threshold = config.dispatchPct / 100;
+  const ratio = orderQty > 0 ? dispatchedKg / orderQty : null;
+  const aboveThreshold = Boolean(
+    dispatched.hasDocument && orderQty > 0 && ratio !== null && ratio > threshold
   );
-  const short = Boolean(dispatched.kg > 0 && orderQty > 0 && ratio !== null && ratio + 1e-9 < low);
-  const closeReason = `Dispatched ${dispatched.kg} kg is at or above the lower bound (${config.tolerancePct}% below order quantity ${orderQty} kg).`;
+  const qualifies = aboveThreshold && !remaining.hasLeftover;
+  const closeReason = `Dispatched ${dispatchedKg.toFixed(2)} kg is above ${config.dispatchPct}% of order quantity ${orderQty.toFixed(2)} kg with no pending SFG/FG stock.`;
 
-  if (atOrAbove) {
+  if (qualifies) {
     const next = {
       ...order,
       status: 'Completed',
@@ -244,6 +328,7 @@ export function evaluateOrderAutoClose({
       closedBy: 'auto-close',
       closedAt: order.closeMode === 'auto' && order.closedAt ? order.closedAt : now,
       closeReason,
+      closeDispatchedKg: dispatchedKg,
       overDispatchWarning: null
     };
     if (sameClose(order, next)) return unchanged(order, 'already-auto-closed');
@@ -252,12 +337,20 @@ export function evaluateOrderAutoClose({
       changed: true,
       order: next,
       audit: `Auto-closed order ${order.id}. ${next.closeReason}`,
-      reason: 'at-or-above-lower-bound'
+      reason: 'above-dispatch-threshold'
     };
   }
 
   if (order.status === 'Completed' && order.closeMode === 'auto') {
-    const nextStatus = short ? BALANCE_DISPATCH_PENDING : 'In Production';
+    const recordedAtClose = order.closeDispatchedKg ?? order.close_dispatched_kg ?? order.jobDetails?.closeDispatchedKg;
+    if (recordedAtClose === null || recordedAtClose === undefined || recordedAtClose === '') {
+      return unchanged(order, 'auto-closed-no-recorded-kg');
+    }
+    const droppedSinceClose = round2(dispatched.kg) < round2(recordedAtClose) - 0.01;
+    if (!droppedSinceClose) {
+      return unchanged(order, 'auto-closed-dispatch-not-dropped');
+    }
+    const nextStatus = dispatchedKg > 0 ? BALANCE_DISPATCH_PENDING : 'In Production';
     const next = {
       ...order,
       status: nextStatus,
@@ -266,29 +359,31 @@ export function evaluateOrderAutoClose({
       closedBy: null,
       closedAt: null,
       closeReason: null,
+      closeDispatchedKg: null,
       overDispatchWarning: null
     };
     return {
       action: 'reopen',
       changed: true,
       order: next,
-      audit: `Reopened auto-closed order ${order.id} because dispatched kg is no longer at or above the lower bound.`,
-      reason: 'auto-no-longer-qualifies'
+      audit: `Reopened auto-closed order ${order.id} because dispatched kg dropped below close amount.`,
+      reason: 'auto-dispatched-dropped'
     };
   }
 
-  if (short && order.status !== 'On Hold' && order.status !== BALANCE_DISPATCH_PENDING) {
+  const hasUnqualifiedDispatch = dispatchedKg > 0 && orderQty > 0;
+  if (hasUnqualifiedDispatch && order.status !== 'On Hold' && order.status !== BALANCE_DISPATCH_PENDING) {
     const next = { ...order, status: BALANCE_DISPATCH_PENDING, overDispatchWarning: null };
     return {
       action: 'partial',
       changed: true,
       order: next,
-      audit: `Order ${order.id} stays open as Balance Dispatch Pending (${dispatched.kg} kg of ${orderQty} kg).`,
-      reason: 'below-band'
+      audit: `Order ${order.id} stays open as Balance Dispatch Pending (${dispatchedKg} kg of ${orderQty} kg).`,
+      reason: 'pending-dispatch-or-stock'
     };
   }
 
-  if (isBalanceDispatchStatus(order.status) && order.status !== 'On Hold' && !short) {
+  if (isBalanceDispatchStatus(order.status) && order.status !== 'On Hold' && !hasUnqualifiedDispatch) {
     const next = { ...order, status: 'In Production', overDispatchWarning: null };
     return {
       action: 'reopen',
@@ -312,9 +407,13 @@ export function evaluateOrderAutoClose({
   return unchanged(order, 'outside-band-or-no-document');
 }
 
-export function planAutoCloseUpdates(orders, context) {
+export function planAutoCloseUpdates(orders, context = {}) {
+  const allOrders = context?.orders || orders || [];
+  const ambiguousNames = context?.ambiguousNames instanceof Set
+    ? context.ambiguousNames
+    : buildAmbiguousJobNames(allOrders);
   return (orders || [])
-    .map((order) => evaluateOrderAutoClose({ order, ...context }))
+    .map((order) => evaluateOrderAutoClose({ order, ...context, orders: allOrders, ambiguousNames }))
     .filter((decision) => decision.changed);
 }
 
@@ -359,6 +458,7 @@ export function buildManualReopen(order, { user, reason, now = new Date().toISOS
     closedBy: null,
     closedAt: null,
     closeReason: null,
+    closeDispatchedKg: null,
     reopenedBy: actor,
     reopenedAt: now,
     reopenReason: text
@@ -381,6 +481,61 @@ export function manualCloseGuard(previous, next, user) {
     return 'Only Admin can reopen a manually closed order.';
   }
   return '';
+}
+
+export function canShowAdminClose(order, user) {
+  if (!order || !isAdminRole(user)) return false;
+  if (isCylinderOrder(order)) return false;
+  return order.status !== 'Completed' && order.status !== 'Cancelled';
+}
+
+export function reopenWarningMessage(orderId) {
+  return `Reopening Job ${orderId} will mark its current job summary as superseded. A revised summary will be emailed to the Admins when the job is closed again. Continue?`;
+}
+
+export function promptAdminCloseOrder(
+  order,
+  {
+    currentUser,
+    dispatchPct = ORDER_CLOSE_DISPATCH_PCT,
+    onManualCloseOrder,
+    promptFn = typeof window !== 'undefined' ? (m) => window.prompt(m) : () => null,
+    confirmFn = typeof window !== 'undefined' ? (m) => window.confirm(m) : () => false,
+    alertFn = typeof window !== 'undefined' ? (m) => window.alert(m) : () => {}
+  } = {}
+) {
+  if (!isAdminRole(currentUser)) {
+    alertFn('Only Admin can manually close an order.');
+    return false;
+  }
+  const reason = promptFn(
+    `Close order ${order?.id} at your discretion.\nThis overrides the >${dispatchPct}% auto-close rule.\nEnter the reason.`
+  );
+  if (!reason || !reason.trim()) return false;
+  if (!confirmFn(`Close ${order?.id} as Completed?\n\n${reason.trim()}`)) return false;
+  if (onManualCloseOrder) onManualCloseOrder(order, reason.trim());
+  return true;
+}
+
+export function promptAdminReopenOrder(
+  order,
+  {
+    currentUser,
+    onManualReopenOrder,
+    promptFn = typeof window !== 'undefined' ? (m) => window.prompt(m) : () => null,
+    confirmFn = typeof window !== 'undefined' ? (m) => window.confirm(m) : () => false,
+    alertFn = typeof window !== 'undefined' ? (m) => window.alert(m) : () => {}
+  } = {}
+) {
+  if (!isAdminRole(currentUser)) {
+    alertFn('Only Admin can reopen an order.');
+    return false;
+  }
+  const reason = promptFn(`Reopen order ${order?.id}?\nEnter the reason.`);
+  if (!reason || !reason.trim()) return false;
+  if (!confirmFn(reopenWarningMessage(order?.id))) return false;
+  if (onManualReopenOrder) onManualReopenOrder(order, reason.trim());
+  return true;
 }
 
 export function orderClosedStockLabel(order) {

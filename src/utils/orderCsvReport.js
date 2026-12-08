@@ -295,8 +295,12 @@ function requirementsFor(order, orders, context) {
   }).requirements;
 }
 
-function recordMatchesOrder(record, order) {
-  return recordBelongsToOrder(record, order, { includeBatchId: true, matchJobName: true });
+function recordMatchesOrder(record, order, orders = null) {
+  return recordBelongsToOrder(record, order, {
+    includeBatchId: true,
+    matchJobName: true,
+    orders
+  });
 }
 
 function positiveNumber(...values) {
@@ -331,11 +335,11 @@ function lotMatchesStage(lotStage, stage) {
   return false;
 }
 
-function stageProgress(order, stageInfo, productionRecords) {
+function stageProgress(order, stageInfo, productionRecords, orders = null) {
   const stage = stageInfo?.stage || '';
   const orderQty = Number(order?.orderQtyKg) || 0;
   let produced = (productionRecords || [])
-    .filter((record) => recordMatchesOrder(record, order))
+    .filter((record) => recordMatchesOrder(record, order, orders))
     .reduce((sum, record) => sum + producedKgOnRecord(record, stage), 0);
   if (!(produced > 0)) {
     if (stage === 'Ready for Dispatch') {
@@ -393,11 +397,11 @@ function takenFromProduction(row) {
   return 0;
 }
 
-function issuedKgFor(order, req, productionRecords, storeIssues) {
+function issuedKgFor(order, req, productionRecords, storeIssues, orders = null) {
   let fromRecord = 0;
   let sawRecordLine = false;
   (productionRecords || []).forEach((record) => {
-    if (!recordMatchesOrder(record, order)) return;
+    if (!recordMatchesOrder(record, order, orders)) return;
     (record.materialsList || record.materials_list || []).forEach((row) => {
       if (!materialMatches(row, req)) return;
       sawRecordLine = true;
@@ -496,15 +500,23 @@ function csvCell(value) {
   return text;
 }
 
+function resolveReportOrdersList(options = {}) {
+  if (Array.isArray(options.orders) && options.orders.length > 0) return options.orders;
+  if (Array.isArray(options.includeOrders) && options.includeOrders.length > 0) return options.includeOrders;
+  return null;
+}
+
 function reportOrders(options) {
   const source = options.includeOrders || options.orders || [];
+  const allOrders = resolveReportOrdersList(options);
   return source.filter((order) => {
     if (!order) return false;
     const stageInfo = getOrderStageInfo(order, options.sfgGoods || [], options.productionRecords || [], {
       challans: options.deliveryChallans || options.challans || [],
       shipments: options.dispatchShipments || options.shipments || [],
       settings: options.orderCloseSettings,
-      jobMasters: options.jobMasters || []
+      jobMasters: options.jobMasters || [],
+      orders: allOrders
     });
     if (options.kind === 'overdue') return isOverdueOrder(order, stageInfo, options.today);
     return isPendingOrder(order, stageInfo);
@@ -512,7 +524,8 @@ function reportOrders(options) {
 }
 
 export function buildOrderReportRows(options = {}) {
-  const orders = options.orders || [];
+  const allOrders = resolveReportOrdersList(options);
+  const orders = allOrders || [];
   const jobMasters = options.jobMasters || [];
   const prepared = orders.filter(Boolean).map((order) => {
     const requirements = requirementsFor(order, orders, options);
@@ -535,9 +548,10 @@ export function buildOrderReportRows(options = {}) {
       challans: options.deliveryChallans || options.challans || [],
       shipments: options.dispatchShipments || options.shipments || [],
       settings: options.orderCloseSettings,
-      jobMasters: options.jobMasters || []
+      jobMasters: options.jobMasters || [],
+      orders: allOrders
     });
-    const progress = stageProgress(order, stageInfo, options.productionRecords || []);
+    const progress = stageProgress(order, stageInfo, options.productionRecords || [], allOrders);
     const due = committedDueDate(order);
     const daysRemaining = calendarDaysUntil(due, options.today);
     const requirements = preparedOrder.materialRequirements || [];
@@ -546,7 +560,7 @@ export function buildOrderReportRows(options = {}) {
       return {
         label: materialLabel(req),
         required: roundKg(info.reqQty ?? req.qtyKg ?? 0),
-        issued: issuedKgFor(order, req, options.productionRecords, options.storeIssues),
+        issued: issuedKgFor(order, req, options.productionRecords, options.storeIssues, allOrders),
         stock: roundKg(info.totalInStock || 0),
         reserved: roundKg(info.reservedKg || 0),
         shortfall: roundKg(info.balanceKg || 0),
