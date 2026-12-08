@@ -185,12 +185,13 @@ test('child output barcodes are unique without random ids and the first barcode 
   const barcodes = assignOutputBarcodes(rows, {
     orderId: 'ORD1',
     nowMs: 1710000004321,
-    takenCodes: ['SFG-BC-TAKEN-0099', 'SFG-BC-ORD1-4321-R02']
+    takenCodes: ['SFG-BC-TAKEN-0099', 'SFG-BC-ORD1-4321-2']
   });
   assert.equal(barcodes[0], 'SFG-BC-ORD1-4321');
-  assert.equal(barcodes[1], 'SFG-BC-ORD1-4321-R03');
+  assert.equal(barcodes[1], 'SFG-BC-ORD1-4321-3');
   assert.notEqual(barcodes[2], 'SFG-BC-TAKEN-0099');
-  assert.match(barcodes[2], /-R\d{2}$/);
+  assert.match(barcodes[2], /-\d+$/);
+  assert.doesNotMatch(barcodes[2], /-R\d{2}$/);
   assert.equal(barcodes[3], 'SFG-BC-HAND-1');
   assert.equal(new Set(barcodes).size, barcodes.length);
 
@@ -198,9 +199,19 @@ test('child output barcodes are unique without random ids and the first barcode 
     outputType: 'SFG',
     orderId: 'ORD1',
     nowMs: 1710000004321,
-    takenCodes: ['SFG-BC-ORD1-4321', 'SFG-BC-ORD1-4321-R02']
+    takenCodes: ['SFG-BC-ORD1-4321', 'SFG-BC-ORD1-4321-2']
   });
-  assert.equal(added, 'SFG-BC-ORD1-4321-R03');
+  assert.equal(added, 'SFG-BC-ORD1-4321-3');
+
+  const free = nextAdditionalOutputBarcode({
+    outputType: 'FG',
+    orderId: 'ORD2026104',
+    nowMs: 1710000005983,
+    takenCodes: ['FG-BC-ORD2026104-1000']
+  });
+  assert.equal(free, 'FG-BC-ORD2026104-5983');
+  assert.doesNotMatch(free, /-R\d{2}$/);
+  assert.doesNotMatch(free, /-\d$/);
 });
 
 test('several child rolls require a quantity each and do not hard-cap output above input', () => {

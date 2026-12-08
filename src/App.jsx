@@ -7068,6 +7068,7 @@ export default function App() {
             currentUser={currentUser}
             onSaveSFGGood={handleSaveSFGGood}
             onSaveProductionRecord={handleSaveProductionRecord}
+            canEditStore={roleCanEditSfgStore(rolePermissions, assignedRolesOf(currentUser))}
             onAddRoll={handleAddRoll}
             onConsumeSFG={handleConsumeSFG}
             onDeleteSFGGood={handleDeleteSFGGood}

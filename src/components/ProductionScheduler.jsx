@@ -9,7 +9,8 @@ import {
   recordedPrintWidthMm,
   ENFORCE_PRESS_SPEED_CHECK,
   resolveJobMaster,
-  validateProductionEntry
+  validateProductionEntry,
+  visibleEndJobChecks
 } from '../utils/jobMasterGuardrails';
 import { factoryCalendarDate } from '../services/employeeAttendance';
 import { fetchSystemSetting } from '../services/supabaseDataService';
@@ -4161,10 +4162,13 @@ export default function ProductionScheduler({
             {endJobStep === 'confirm' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
                 
-                {endJobGuardrail && (endJobGuardrail.warnings.length > 0 || endJobGuardrail.filmTypeBlocks.length > 0 || endJobGuardrail.blocks.length > 0) && (
+                {endJobGuardrail && (() => {
+                  const reviewFindings = visibleEndJobChecks(endJobGuardrail, ENFORCE_PRESS_SPEED_CHECK);
+                  if (reviewFindings.length === 0) return null;
+                  return (
                   <div data-testid="end-job-guardrail-review" style={{ background: endJobGuardrail.blocks.length ? '#fef2f2' : '#fffbeb', border: '1.5px solid #f59e0b', borderRadius: '10px', padding: '12px 14px' }}>
                     <div style={{ fontWeight: '900', marginBottom: '6px' }}>Job Master checks</div>
-                    {[...endJobGuardrail.blocks, ...endJobGuardrail.filmTypeBlocks, ...endJobGuardrail.warnings.filter((item) => ENFORCE_PRESS_SPEED_CHECK || item.rule !== 'speed')].map((item, index) => (
+                    {reviewFindings.map((item, index) => (
                       <div key={`${item.rule}-${index}`} style={{ fontSize: '0.82rem', marginTop: '4px' }}>{item.message}</div>
                     ))}
                     {endJobGuardrail.warnings.some((item) => !item.nonBlocking) && (
@@ -4180,7 +4184,8 @@ export default function ProductionScheduler({
                       </label>
                     )}
                   </div>
-                )}
+                  );
+                })()}
 
                 <div style={{ background: '#ecfdf5', border: '1.5px solid #a7f3d0', padding: '16px 20px', borderRadius: '12px', color: '#065f46' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>

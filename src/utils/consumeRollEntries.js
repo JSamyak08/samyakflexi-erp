@@ -6,8 +6,10 @@
  *
  * Output barcodes follow the existing client-side pattern
  * `TYPE-BC-<order>-<last 4 of Date.now()>`. That generator can repeat inside
- * one save, so added child rolls get a deterministic `-Rnn` suffix checked
- * against barcodes already on the form and against stock passed in.
+ * one save. A child roll keeps that code when it is free. A collision gets a
+ * plain `-2`, `-3` suffix, checked against barcodes already on the form and
+ * against stock passed in. The suffix is not `-R02`: that looked like a
+ * second roll number on a code that already ends in digits.
  * Barcodes are built from the existing time-based pattern plus a sequence suffix.
  * A random number generator and a client-side UUID are not used for the barcode.
  */
@@ -271,21 +273,24 @@ export function buildSubstrate2RollList(firstInfo, extras) {
 export function nextAdditionalOutputBarcode({ outputType, orderId, nowMs, takenCodes, startAt = 2 }) {
   const base = legacyOutputBarcode(outputType || 'SFG', orderId, nowMs);
   const taken = new Set((takenCodes || []).map(codeKey).filter(Boolean));
+  if (!taken.has(codeKey(base))) return base;
   let n = startAt;
-  let candidate = `${base}-R${String(n).padStart(2, '0')}`;
+  // A plain -2, -3 suffix, and only when the base code is already used.
+  // -R02 repeated the roll number on a code that already ends in digits.
+  let candidate = `${base}-${n}`;
   while (taken.has(codeKey(candidate))) {
     n += 1;
     if (n > 500) {
       throw new Error('Could not allocate a unique child roll barcode.');
     }
-    candidate = `${base}-R${String(n).padStart(2, '0')}`;
+    candidate = `${base}-${n}`;
   }
   return candidate;
 }
 
 /**
  * First row keeps the barcode the operator already sees (same as a one-roll save).
- * Later rows keep a hand-edited barcode when it is free. Collisions get `-Rnn`.
+ * Later rows keep a hand-edited barcode when it is free. Collisions get `-2`, `-3`.
  */
 export function assignOutputBarcodes(rows, { orderId, nowMs, takenCodes } = {}) {
   const taken = new Set((takenCodes || []).map(codeKey).filter(Boolean));
@@ -306,11 +311,11 @@ export function assignOutputBarcodes(rows, { orderId, nowMs, takenCodes } = {}) 
     let barcode = requested;
     if (collides(barcode)) {
       let n = index + 1;
-      barcode = `${base}-R${String(n).padStart(2, '0')}`;
+      barcode = `${base}-${n}`;
       while (collides(barcode)) {
         n += 1;
         if (n > 500) throw new Error('Could not allocate a unique child roll barcode.');
-        barcode = `${base}-R${String(n).padStart(2, '0')}`;
+        barcode = `${base}-${n}`;
       }
     }
     used.add(codeKey(barcode));

@@ -39,7 +39,7 @@ import BarcodePrinterModal from './BarcodePrinterModal';
 import CylinderJobCardForm from '../CylinderJobCardForm';
 import { cylindersLinkedToJobMaster } from '../utils/jobMasterLink';
 import SFGFGEntryModal from './SFGFGEntryModal';
-import { carryProcessMeasures, commitSfgFgBatch } from '../utils/sfgFgBatchEntry';
+import { assertSfgBatchWritable, carryProcessMeasures, commitSfgFgBatch } from '../utils/sfgFgBatchEntry';
 import { DEFAULT_EXTRA_PRINT_PERCENT, extraPrintShortfall, planOrderExtraPrint } from '../utils/extraPrintRule';
 import { ExtraPrintShortfallNote, ExtraPrintTargetFigure } from './ExtraPrintRuleNote';
 import { DEFAULT_DAILY_RATES, generateBarcodeId, calculateJobRawMaterials, calculatePreVsPostCosting, getFilmSubstrateMap, getOrderStageInfo } from '../factoryStore';
@@ -2210,12 +2210,9 @@ export default function ProductionRecordManagement({
   });
 
   const handleSaveSFGFG = async (plan) => {
-    const viewOnly = new Error('SFG / FG Store is view-only for this account.');
     const result = await commitSfgFgBatch({
       plan,
-      beforeWrite: () => {
-        if (!canEditStore) throw viewOnly;
-      },
+      beforeWrite: () => assertSfgBatchWritable(canEditStore),
       saveProductionRecord: (record) => onSaveProductionRecord(record, { deferState: true }),
       saveSfgGood: onSaveSFGGood,
       saveInventoryRoll: onAddRoll,
@@ -2232,7 +2229,7 @@ export default function ProductionRecordManagement({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
       {/* SFG / FG Digital Scale Barcode Entry Modal */}
-      {isSfgFgModalOpen && (
+      {isSfgFgModalOpen && canEditStore && (
         <SFGFGEntryModal 
           isOpen={isSfgFgModalOpen}
           mode={sfgFgModalMode}

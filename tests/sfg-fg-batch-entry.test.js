@@ -1121,11 +1121,11 @@ test('child roll metres are the printed metres shared by weight and are written 
     saveInventoryRoll: async (roll, opts) => { calls.push({ barcodeId: roll.barcodeId, insertOnly: opts?.insertOnly }); }
   });
   assert.deepEqual(calls, [
-    { barcodeId: 'SFG-PRN-A', insertOnly: true },
-    { barcodeId: 'SFG-PRN-B', insertOnly: true }
+    { barcodeId: 'SFG-PRN-A', insertOnly: false },
+    { barcodeId: 'SFG-PRN-B', insertOnly: false }
   ]);
 
-  // Re-saving an existing batch uses insertOnly=false for barcodes already in inventory_rolls (including historical) and insertOnly=true for newly added child rolls
+  // A roll the ledger trigger already created is updated, not inserted again.
   const resaveCalls = [];
   await commitSfgFgBatch({
     plan,
@@ -1137,7 +1137,7 @@ test('child roll metres are the printed metres shared by weight and are written 
   });
   assert.deepEqual(resaveCalls, [
     { barcodeId: 'SFG-PRN-A', insertOnly: false },
-    { barcodeId: 'SFG-PRN-B', insertOnly: true }
+    { barcodeId: 'SFG-PRN-B', insertOnly: false }
   ]);
 
   const opening = buildSfgFgBatchPlan(base({
@@ -1238,7 +1238,7 @@ test('adding a printing batch accumulates metres and gross without putting the t
   assert.equal(plan.balanceInventoryRolls[0].barcodeId, 'RM-BC-100-BAL');
 });
 
-test('a view-only save is rejected before any write, and a later failure restores the previous record', async () => {
+test('a view-only save is rejected before any write and a later stock failure does not rewrite the record', async () => {
   const plan = buildSfgFgBatchPlan(base());
   const calls = [];
   await assert.rejects(
@@ -1252,19 +1252,91 @@ test('a view-only save is rejected before any write, and a later failure restore
   );
   assert.deepEqual(calls, []);
 
-  const previous = { id: 'PR-ORD-2026-153', actualMetersPrinted: 4000 };
-  const restoring = buildSfgFgBatchPlan(base({ existingRecord: previous }));
   const writes = [];
   await assert.rejects(
     () => commitSfgFgBatch({
-      plan: restoring,
-      previousRecord: previous,
-      saveProductionRecord: async (record) => { writes.push(record.actualMetersPrinted); },
-      saveSfgGood: async () => { throw new Error('SFG / FG Store is view-only for this account.'); }
+      plan,
+      saveProductionRecord: async () => { writes.push('record'); return {}; },
+      saveSfgGood: async () => { throw new Error('stock write failed'); }
     }),
-    /view-only/
+    /stock write failed/
   );
-  assert.deepEqual(writes, [restoring.productionRecord.actualMetersPrinted, 4000]);
+  assert.deepEqual(writes, ['record']);
+});
+
+test('an already saved input roll keeps its consumed kilograms and meters run', () => {
+  const plan = buildSfgFgBatchPlan(base({
+    existingRecord: {
+      id: 'PR-ORD-2026-153',
+      inputRollsList: [{
+        barcodeId: 'RM-BC-100',
+        consumedWeightKg: 40,
+        metersRun: 3200,
+        initialWeightKg: 400
+      }]
+    }
+  }));
+  assert.equal(plan.ok, true, plan.errors?.join('\n'));
+  const listed = plan.productionRecord.inputRollsList.find((row) => row.barcodeId === 'RM-BC-100');
+  assert.equal(listed.consumedWeightKg, 40);
+  assert.equal(listed.metersRun, 3200);
+});
+
+test('balance length is saved before the SFG row and a foreign roll stops the save', async () => {
+  const plan = buildSfgFgBatchPlan(base({
+    actualMeters: 1000,
+    filmDensity: 1.4,
+    plainSettingKg: 0,
+    printingWastageKg: 0,
+    printingWasteMeters: 0,
+    inputRolls: [{ barcode: 'RM-BC-100', initialKg: 20, balanceLeftKg: 7, balanceLeftMeters: 800 }],
+    outputRolls: [{ barcodeId: 'SFG-PRN-NEW', grossWeightKg: 10, tareWeightKg: 0, netWeightKg: 10, lengthMeters: 1000 }]
+  }));
+  assert.equal(plan.ok, true, plan.errors?.join('\n'));
+  const calls = [];
+  await commitSfgFgBatch({
+    plan,
+    saveProductionRecord: async () => { calls.push('record'); return {}; },
+    saveSfgGood: async (item) => { calls.push(`sfg:${item.sfgBatchCode}`); },
+    saveInventoryRoll: async (roll, opts) => {
+      calls.push(`roll:${roll.barcodeId}:${roll.lengthMeters}:${opts?.insertOnly}`);
+    }
+  });
+  const balanceAt = calls.findIndex((step) => step.startsWith('roll:RM-BC-100-BAL:800:false'));
+  const sfgAt = calls.findIndex((step) => step.startsWith('sfg:'));
+  assert.ok(balanceAt > calls.indexOf('record'));
+  assert.ok(sfgAt > balanceAt);
+  assert.equal(calls.filter((step) => step === 'record').length, 1);
+
+  const blocked = [];
+  await assert.rejects(
+    () => commitSfgFgBatch({
+      plan,
+      existingInventoryRolls: [{ barcodeId: 'RM-BC-100-BAL', orderId: 'ORD-OTHER' }],
+      saveProductionRecord: async () => { blocked.push('record'); },
+      saveSfgGood: async () => { blocked.push('sfg'); },
+      saveInventoryRoll: async () => { blocked.push('roll'); }
+    }),
+    /was not reassigned/
+  );
+  assert.deepEqual(blocked, []);
+});
+
+test('the SFG store, inventory, and production records check edit rights before writing', () => {
+  const app = fs.readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
+  const store = fs.readFileSync(new URL('../src/components/SFGStoreManagement.jsx', import.meta.url), 'utf8');
+  const inventory = fs.readFileSync(new URL('../src/components/InventoryManagement.jsx', import.meta.url), 'utf8');
+  const records = fs.readFileSync(new URL('../src/components/ProductionRecordManagement.jsx', import.meta.url), 'utf8');
+  const entry = fs.readFileSync(new URL('../src/utils/sfgFgBatchEntry.js', import.meta.url), 'utf8');
+  assert.match(app, /<SFGStoreManagement[\s\S]*?canEditStore=\{roleCanEditSfgStore/);
+  assert.match(store, /assertSfgBatchWritable\(storeUi\.canAddBatch\)/);
+  assert.match(store, /storeUi\.canAddBatch \? \(/);
+  assert.match(inventory, /assertSfgBatchWritable\(sfgBatchAllowed\)/);
+  assert.match(inventory, /isSfgFgModalOpen && sfgBatchAllowed !== false/);
+  assert.match(records, /assertSfgBatchWritable\(canEditStore\)/);
+  assert.match(records, /isSfgFgModalOpen && canEditStore && \(/);
+  assert.doesNotMatch(entry, /Restoring the previous/);
+  assert.equal(entry.includes('insertOnly: true'), false);
 });
 
 test('opening-balance FG persists a barcode roll and keeps the roll metres', () => {

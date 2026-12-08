@@ -876,14 +876,22 @@ function mergeOutputHistory(existingRolls, outputs, batchCode, isFG) {
 }
 
 function printingInputRolls(existing, materialsList, batches) {
+  const existingList = Array.isArray(existing) ? existing : [];
+  // Saved input rolls are locked. Keep each recorded row as it is, and only
+  // append a film barcode that is not already on the list.
+  const locked = new Set(
+    existingList.map((roll) => text(roll?.barcodeId || roll?.barcode).toLowerCase()).filter(Boolean)
+  );
   const filmCodes = new Set();
   (batches || []).forEach((batch) => {
     (batch.ledgerLines || []).forEach((line) => {
       if (line.role === 'film') filmCodes.add(text(line.barcode).toLowerCase());
     });
   });
-  const others = (existing || []).filter((roll) => !filmCodes.has(text(roll?.barcodeId || roll?.barcode).toLowerCase()));
-  const ours = (materialsList || []).filter((line) => filmCodes.has(text(line.barcode).toLowerCase())).map((line) => ({
+  const ours = (materialsList || []).filter((line) => {
+    const code = text(line.barcode).toLowerCase();
+    return filmCodes.has(code) && !locked.has(code);
+  }).map((line) => ({
     barcodeId: line.barcode,
     barcode: line.barcode,
     consumedWeightKg: line.netConsumedQtyKg,
@@ -894,7 +902,7 @@ function printingInputRolls(existing, materialsList, batches) {
     stockItemId: line.stockItemId,
     stage: 'Printing'
   }));
-  return others.concat(ours);
+  return existingList.concat(ours);
 }
 
 function outputBatchFrom(entry, batchCode, outputs) {
@@ -1515,6 +1523,53 @@ async function resolveExistingChildRollBarcodes(
   return existingSet;
 }
 
+export function assertSfgBatchWritable(canEdit) {
+  if (canEdit === false) {
+    throw new Error('SFG / FG Store is view-only for this account.');
+  }
+}
+
+function assertRollsStayOnTheirOrder(rolls, existingInventoryRolls) {
+  for (const roll of rolls || []) {
+    const codeKey = String(roll?.barcodeId || roll?.id || '').trim().toLowerCase();
+    const ownedByOther = (existingInventoryRolls || []).some((row) => {
+      const code = String(row?.barcodeId || row?.id || '').trim().toLowerCase();
+      if (!code || code !== codeKey) return false;
+      const owner = String(row?.orderId || '').trim().toLowerCase();
+      const next = String(roll?.orderId || '').trim().toLowerCase();
+      return owner && next && owner !== next;
+    });
+    if (ownedByOther) {
+      throw new Error(`Roll ${roll.barcodeId || roll.id} belongs to another order and was not reassigned.`);
+    }
+  }
+}
+
+async function writeBatchRolls(rolls, {
+  saveInventoryRoll,
+  existingInventoryRolls = null,
+  resolveExistingRollBarcodes = null
+} = {}) {
+  const known = await resolveExistingChildRollBarcodes(rolls, {
+    existingInventoryRolls,
+    resolveExistingRollBarcodes
+  });
+  for (const roll of rolls) {
+    const codeKey = String(roll?.barcodeId || roll?.id || '').trim().toLowerCase();
+    const ownedByOther = (existingInventoryRolls || []).some((row) => {
+      const code = String(row?.barcodeId || row?.id || '').trim().toLowerCase();
+      if (!code || code !== codeKey) return false;
+      const owner = String(row?.orderId || '').trim().toLowerCase();
+      const next = String(roll?.orderId || '').trim().toLowerCase();
+      return owner && next && owner !== next;
+    });
+    if (ownedByOther) {
+      throw new Error(`Roll ${roll.barcodeId || roll.id} belongs to another order and was not reassigned.`);
+    }
+    await saveInventoryRoll(roll, { insertOnly: false, alreadyKnown: Boolean(codeKey && known.has(codeKey)) });
+  }
+}
+
 export async function commitSfgFgBatch({
   plan,
   saveProductionRecord,
@@ -1522,8 +1577,7 @@ export async function commitSfgFgBatch({
   saveInventoryRoll,
   existingInventoryRolls = null,
   resolveExistingRollBarcodes = null,
-  beforeWrite = null,
-  previousRecord = null
+  beforeWrite = null
 } = {}) {
   if (typeof beforeWrite === 'function') await beforeWrite();
   if (!plan?.ok) {
@@ -1535,43 +1589,31 @@ export async function commitSfgFgBatch({
   if (typeof saveSfgGood !== 'function') {
     throw new Error('This screen cannot write SFG / FG stock.');
   }
+  const childRolls = Array.isArray(plan.childInventoryRolls) ? plan.childInventoryRolls : [];
+  const balanceRolls = (Array.isArray(plan.balanceInventoryRolls) ? plan.balanceInventoryRolls : [])
+    .filter((roll) => Number(roll.lengthMeters) > 0);
+  assertRollsStayOnTheirOrder([...balanceRolls, ...childRolls], existingInventoryRolls);
   const savedRecord = await saveProductionRecord(plan.productionRecord);
-  try {
-    if (plan.printedLot) await saveSfgGood(plan.printedLot);
-    if (plan.outputBatch) await saveSfgGood(plan.outputBatch);
-    if (plan.parentLot) await saveSfgGood(plan.parentLot);
-    const childRolls = Array.isArray(plan.childInventoryRolls) ? plan.childInventoryRolls : [];
-    const balanceRolls = Array.isArray(plan.balanceInventoryRolls) ? plan.balanceInventoryRolls : [];
-    if ((childRolls.length > 0 || balanceRolls.length > 0) && typeof saveInventoryRoll === 'function') {
-      const existingSet = await resolveExistingChildRollBarcodes(childRolls, {
-        existingInventoryRolls,
-        resolveExistingRollBarcodes
-      });
-      for (const roll of childRolls) {
-        const codeKey = String(roll?.barcodeId || roll?.id || '').trim().toLowerCase();
-        const existsInDb = Boolean(codeKey && existingSet.has(codeKey));
-        await saveInventoryRoll(roll, { insertOnly: !existsInDb });
-      }
-      // The ledger trigger may already have inserted the -BAL row at 0 m.
-      // Upsert stamps the leftover length onto that row.
-      for (const roll of balanceRolls) {
-        if (!(Number(roll.lengthMeters) > 0)) continue;
-        await saveInventoryRoll(roll, { insertOnly: false });
-      }
-    }
-  } catch (error) {
-    const prior = previousRecord || plan.previousRecord;
-    if (prior && typeof saveProductionRecord === 'function') {
-      try {
-        await saveProductionRecord(prior);
-      } catch (restoreError) {
-        const restoreMessage = restoreError?.message || String(restoreError);
-        const wrapped = new Error(`${error?.message || 'The batch was not saved.'} Restoring the previous production record also failed: ${restoreMessage}`);
-        wrapped.cause = error;
-        throw wrapped;
-      }
-    }
-    throw error;
+  // The production-record ledger creates the -BAL row without a length.
+  // Stamp that length before any later stock write, so a later failure does
+  // not leave the balance roll at 0 m. Upsert: a plain insert 409s on the
+  // barcode the ledger just inserted.
+  if (balanceRolls.length > 0 && typeof saveInventoryRoll === 'function') {
+    await writeBatchRolls(balanceRolls, {
+      saveInventoryRoll,
+      existingInventoryRolls,
+      resolveExistingRollBarcodes
+    });
+  }
+  if (plan.printedLot) await saveSfgGood(plan.printedLot);
+  if (plan.outputBatch) await saveSfgGood(plan.outputBatch);
+  if (plan.parentLot) await saveSfgGood(plan.parentLot);
+  if (childRolls.length > 0 && typeof saveInventoryRoll === 'function') {
+    await writeBatchRolls(childRolls, {
+      saveInventoryRoll,
+      existingInventoryRolls,
+      resolveExistingRollBarcodes
+    });
   }
   const warnings = Array.isArray(savedRecord?.consumptionWarnings) ? savedRecord.consumptionWarnings : [];
   return {

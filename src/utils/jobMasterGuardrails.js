@@ -491,6 +491,21 @@ function push(list, item) {
  * ENFORCE_PRESS_SPEED_CHECK. While it is false, every speed finding is a
  * non-blocking note.
  */
+/**
+ * Findings shown on the end-job confirmation screen.
+ * A press-speed note is hidden while the speed check is off, and the heading
+ * is omitted when this list is empty.
+ */
+export function visibleEndJobChecks(guardrail, enforceSpeed = ENFORCE_PRESS_SPEED_CHECK) {
+  if (!guardrail) return [];
+  const warnings = Array.isArray(guardrail.warnings) ? guardrail.warnings : [];
+  return [
+    ...(Array.isArray(guardrail.blocks) ? guardrail.blocks : []),
+    ...(Array.isArray(guardrail.filmTypeBlocks) ? guardrail.filmTypeBlocks : []),
+    ...warnings.filter((item) => enforceSpeed === true || item?.rule !== 'speed')
+  ];
+}
+
 export function classifyPressSpeed({
   speed,
   rated,

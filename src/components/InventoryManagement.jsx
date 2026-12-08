@@ -59,7 +59,7 @@ import DirectSlittingModal from './DirectSlittingModal';
 import SearchableSelect from './SearchableSelect';
 import GrnPoSuggestion from './GrnPoSuggestion';
 import SFGFGEntryModal, { SFG_TYPES, FG_TYPES } from './SFGFGEntryModal';
-import { commitSfgFgBatch } from '../utils/sfgFgBatchEntry';
+import { assertSfgBatchWritable, commitSfgFgBatch } from '../utils/sfgFgBatchEntry';
 import { getNextDocRefNumber, generateDocRefNumber, getInventoryAgeingSettings, getDocumentPrefixes } from '../services/settingsService';
 import {
   acceptNewerBarcodeChoice,
@@ -2291,9 +2291,7 @@ export default function InventoryManagement({
   const handleSaveSFGFG = async (plan) => {
     const result = await commitSfgFgBatch({
       plan,
-      beforeWrite: () => {
-        if (!sfgBatchAllowed) throw new Error('SFG / FG Store is view-only for this account.');
-      },
+      beforeWrite: () => assertSfgBatchWritable(sfgBatchAllowed),
       saveProductionRecord: (record) => onSaveProductionRecord(record, { deferState: true }),
       saveSfgGood: onSaveSFGGood,
       saveInventoryRoll: onAddRoll,
@@ -5835,7 +5833,7 @@ export default function InventoryManagement({
       )}
 
       {/* SFG & FG Master Rolls Entry Modal */}
-      {isSfgFgModalOpen && (
+      {isSfgFgModalOpen && sfgBatchAllowed !== false && (
         <SFGFGEntryModal 
           mode={sfgFgModalMode}
           orders={orders}
