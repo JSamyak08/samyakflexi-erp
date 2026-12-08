@@ -41,7 +41,7 @@ function extractManualPartCSql() {
     .join('\n');
 }
 
-async function createVariantDb({ seedBeforeMigration = null } = {}) {
+async function createVariantDb({ seedBeforeMigration = null, withLamination = false } = {}) {
   const db = new PGlite();
   await db.exec(`
     CREATE SCHEMA IF NOT EXISTS auth;
@@ -153,6 +153,23 @@ async function createVariantDb({ seedBeforeMigration = null } = {}) {
       );
     $$;
 
+    ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS orders_access ON public.orders;
+    CREATE POLICY orders_access
+      ON public.orders
+      FOR ALL
+      TO authenticated
+      USING (private.can_any(ARRAY['orders', 'job_punching', 'sales', 'production_records', 'printing_scheduler']::text[]))
+      WITH CHECK (private.can_any(ARRAY['orders', 'job_punching', 'sales', 'production_records', 'printing_scheduler']::text[]));
+
+    ALTER TABLE public.role_permissions ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS role_permissions_read ON public.role_permissions;
+    CREATE POLICY role_permissions_read
+      ON public.role_permissions
+      FOR SELECT
+      TO authenticated
+      USING (COALESCE(array_length(private.app_roles(), 1), 0) > 0);
+
     INSERT INTO public.role_permissions (role, permissions) VALUES
       ('Admin',              '{"orders":true,"sales":true,"job_punching":true,"production_records":true,"printing_scheduler":true,"lamination":true}'::jsonb),
       ('Plant Manager',      '{"orders":true,"sales":true,"job_punching":true,"production_records":true,"printing_scheduler":true,"lamination":true}'::jsonb),
@@ -174,8 +191,10 @@ async function createVariantDb({ seedBeforeMigration = null } = {}) {
       ('U-PURCH',  '20000000-0000-0000-0000-000000000008', 'Purchase Manager',   ARRAY['Purchase Manager']);
   `);
 
-  await db.exec(laminationRoleSql);
-  await db.exec(tightenLaminationSql);
+  if (withLamination) {
+    await db.exec(laminationRoleSql);
+    await db.exec(tightenLaminationSql);
+  }
   if (seedBeforeMigration) await seedBeforeMigration(db);
   await db.exec(variantV0Sql);
   await db.exec(`
@@ -185,6 +204,7 @@ async function createVariantDb({ seedBeforeMigration = null } = {}) {
     GRANT EXECUTE ON FUNCTION private.has_role(text[]) TO authenticated;
     GRANT EXECUTE ON FUNCTION private.can_any(text[]) TO authenticated;
     GRANT SELECT ON public.orders TO authenticated;
+    GRANT SELECT ON public.role_permissions TO authenticated;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.system_settings TO authenticated;
   `);
   return db;
@@ -353,92 +373,148 @@ test('dispatch_shipments.invoice_no pre-check lists duplicates clearly and parti
   await db.close();
 });
 
-test('per-role RLS probes match orders read access and restrict writes to order-entry SECURITY DEFINER RPC only', async () => {
-  const db = await createVariantDb({
-    seedBeforeMigration: async (pre) => {
-      await pre.exec(`
-        INSERT INTO public.orders (id, job_name, order_qty_kg, job_details)
-        VALUES ('ORD-PROBE', 'Probe Order', 500, '{"variants":[{"id":"var-p1","variantName":"Mint","allocatedQtyKg":250}]}'::jsonb);
-      `);
-    }
-  });
+test('variants migration applies without lamination migrations (production shape)', async () => {
+  const db = await createVariantDb();
+  const regProc = await db.query(`SELECT to_regprocedure('private.can_read_lamination()') AS fn`);
+  assert.equal(regProc.rows[0].fn, null);
 
-  const resetRole = async () => {
-    await db.exec('RESET ROLE');
-    await db.query(`SELECT set_config('request.jwt.claim.sub', '', false)`);
-    await db.query(`SELECT set_config('request.jwt.claim.role', '', false)`);
-  };
+  const pol = await db.query(`
+    SELECT pol.polname, pg_get_expr(pol.polqual, pol.polrelid) AS qual
+    FROM pg_policy pol
+    JOIN pg_class cls ON cls.oid = pol.polrelid
+    JOIN pg_namespace nsp ON nsp.oid = cls.relnamespace
+    WHERE nsp.nspname = 'public'
+      AND cls.relname = 'order_variants'
+      AND pol.polname = 'order_variants_select'
+  `);
+  assert.equal(pol.rows.length, 1);
+  assert.equal(/can_read_lamination/i.test(pol.rows[0].qual || ''), false);
+  await db.close();
+});
 
-  const switchUser = async (uid, jwtRole = 'authenticated') => {
-    await resetRole();
-    await db.query(`SELECT set_config('request.jwt.claim.sub', $1, false)`, [uid]);
-    await db.query(`SELECT set_config('request.jwt.claim.role', $1, false)`, [jwtRole]);
-    await db.exec('SET ROLE authenticated');
-  };
-
-  const roles = [
-    { role: 'Admin',               uid: '20000000-0000-0000-0000-000000000001', canRead: true,  canRpcWrite: true },
-    { role: 'Plant Manager',       uid: '20000000-0000-0000-0000-000000000002', canRead: true,  canRpcWrite: true },
-    { role: 'Production Manager',  uid: '20000000-0000-0000-0000-000000000003', canRead: true,  canRpcWrite: true },
-    { role: 'Sales Manager',       uid: '20000000-0000-0000-0000-000000000004', canRead: true,  canRpcWrite: true },
-    { role: 'Store Manager',       uid: '20000000-0000-0000-0000-000000000005', canRead: true,  canRpcWrite: false },
-    { role: 'Printing Operator',   uid: '20000000-0000-0000-0000-000000000006', canRead: true,  canRpcWrite: false },
-    { role: 'Shop Floor Operator', uid: '20000000-0000-0000-0000-000000000007', canRead: true,  canRpcWrite: false },
-    { role: 'Purchase Manager',    uid: '20000000-0000-0000-0000-000000000008', canRead: false, canRpcWrite: false }
+test('static check: variants migration avoids objects from unapplied 20261130160000-20261204140000 migrations', () => {
+  const forbiddenObjects = [
+    'can_read_lamination',
+    'can_edit_lamination',
+    'can_edit_sfg_store',
+    'production_record_flags',
+    'production_record_corrections',
+    'pr4_',
+    'resolve_print_balance_meters',
+    'guard_wastage_allowances',
+    'evaluate_production_record_flags',
+    'preview_production_record_correction',
+    'apply_production_record_correction',
+    'server_check_',
+    'enforce_sfg_consume_log_meters',
+    'enforce_production_record_meters',
+    'assert_consume_log_meters',
+    'is_consume_meter_stage',
+    'can_read_setting'
   ];
-
-  let expectedVariants = 1;
-  for (const r of roles) {
-    await switchUser(r.uid);
-
-    // SELECT visibility on order_variants must equal SELECT visibility on orders
-    const orderRows = await db.query(`SELECT id FROM public.orders WHERE id = 'ORD-PROBE'`);
-    const variantRows = await db.query(`SELECT id FROM public.order_variants WHERE order_id = 'ORD-PROBE'`);
-    assert.equal(orderRows.rows.length, r.canRead ? 1 : 0, `${r.role} orders read`);
-    assert.equal(variantRows.rows.length, r.canRead ? expectedVariants : 0, `${r.role} order_variants read`);
-
-    // Direct INSERT/UPDATE/DELETE rejected for ALL authenticated roles
-    await assert.rejects(
-      () => db.query(`INSERT INTO public.order_variants (id, order_id, variant_no, label) VALUES ('direct-x', 'ORD-PROBE', 9, 'Direct')`),
-      /permission denied/i,
-      `${r.role} direct insert must fail`
+  for (const name of forbiddenObjects) {
+    assert.equal(
+      variantV0Sql.includes(name),
+      false,
+      `20261207110000_variants_v0_data_model.sql must not reference unapplied object: ${name}`
     );
-    await assert.rejects(
-      () => db.query(`UPDATE public.order_variants SET label = 'Tampered' WHERE id = 'var-p1'`),
-      /permission denied/i,
-      `${r.role} direct update must fail`
-    );
-    await assert.rejects(
-      () => db.query(`DELETE FROM public.order_variants WHERE id = 'var-p1'`),
-      /permission denied/i,
-      `${r.role} direct delete must fail`
-    );
-
-    if (r.canRpcWrite) {
-      const updated = await db.query(
-        `SELECT * FROM public.sync_order_variants('ORD-PROBE', $1::jsonb)`,
-        [JSON.stringify([
-          { id: 'var-p1', variantName: 'Mint', allocatedQtyKg: 300 },
-          { variantName: 'Chocolate', allocatedQtyKg: 200 }
-        ])]
-      );
-      expectedVariants = 2;
-      assert.equal(updated.rows.length, 2);
-      assert.equal(updated.rows[0].variant_no, 1);
-      assert.equal(updated.rows[1].variant_no, 2);
-      assert.equal(updated.rows[1].id, 'ORD-PROBE-V02');
-    } else {
-      await assert.rejects(
-        () => db.query(
-          `SELECT * FROM public.sync_order_variants('ORD-PROBE', '[{"variantName":"Denied"}]'::jsonb)`
-        ),
-        /Only order-entry roles/,
-        `${r.role} RPC write must fail`
-      );
-    }
   }
+});
 
-  // V5: omitting an existing variant raises 22023 and rolls back without changing rows
+test('per-role RLS probes match orders read access and restrict writes to order-entry SECURITY DEFINER RPC only', async () => {
+  for (const withLamination of [false, true]) {
+    const db = await createVariantDb({
+      withLamination,
+      seedBeforeMigration: async (pre) => {
+        await pre.exec(`
+          INSERT INTO public.orders (id, job_name, order_qty_kg, job_details)
+          VALUES ('ORD-PROBE', 'Probe Order', 500, '{"variants":[{"id":"var-p1","variantName":"Mint","allocatedQtyKg":250}]}'::jsonb);
+        `);
+      }
+    });
+
+    const resetRole = async () => {
+      await db.exec('RESET ROLE');
+      await db.query(`SELECT set_config('request.jwt.claim.sub', '', false)`);
+      await db.query(`SELECT set_config('request.jwt.claim.role', '', false)`);
+    };
+
+    const switchUser = async (uid, jwtRole = 'authenticated') => {
+      await resetRole();
+      await db.query(`SELECT set_config('request.jwt.claim.sub', $1, false)`, [uid]);
+      await db.query(`SELECT set_config('request.jwt.claim.role', $1, false)`, [jwtRole]);
+      await db.exec('SET ROLE authenticated');
+    };
+
+    const roles = [
+      { role: 'Admin',               uid: '20000000-0000-0000-0000-000000000001', canRead: true,  canRpcWrite: true },
+      { role: 'Plant Manager',       uid: '20000000-0000-0000-0000-000000000002', canRead: true,  canRpcWrite: true },
+      { role: 'Production Manager',  uid: '20000000-0000-0000-0000-000000000003', canRead: true,  canRpcWrite: true },
+      { role: 'Sales Manager',       uid: '20000000-0000-0000-0000-000000000004', canRead: true,  canRpcWrite: true },
+      { role: 'Store Manager',       uid: '20000000-0000-0000-0000-000000000005', canRead: true,  canRpcWrite: false },
+      { role: 'Printing Operator',   uid: '20000000-0000-0000-0000-000000000006', canRead: true,  canRpcWrite: false },
+      { role: 'Shop Floor Operator', uid: '20000000-0000-0000-0000-000000000007', canRead: true,  canRpcWrite: false },
+      { role: 'Purchase Manager',    uid: '20000000-0000-0000-0000-000000000008', canRead: false, canRpcWrite: false }
+    ];
+
+    let expectedVariants = 1;
+    for (const r of roles) {
+      await switchUser(r.uid);
+
+      // orders pre-lamination excludes Store Manager (lamination = 'view'); order_variants allows it in both modes
+      const orderRows = await db.query(`SELECT id FROM public.orders WHERE id = 'ORD-PROBE'`);
+      const variantRows = await db.query(`SELECT id FROM public.order_variants WHERE order_id = 'ORD-PROBE'`);
+      const expectOrderRead = r.canRead && (withLamination || r.role !== 'Store Manager');
+      assert.equal(orderRows.rows.length, expectOrderRead ? 1 : 0, `${r.role} orders read (withLamination=${withLamination})`);
+      assert.equal(variantRows.rows.length, r.canRead ? expectedVariants : 0, `${r.role} order_variants read (withLamination=${withLamination})`);
+
+      // Direct INSERT/UPDATE/DELETE rejected for ALL authenticated roles
+      await assert.rejects(
+        () => db.query(`INSERT INTO public.order_variants (id, order_id, variant_no, label) VALUES ('direct-x', 'ORD-PROBE', 9, 'Direct')`),
+        /permission denied/i,
+        `${r.role} direct insert must fail`
+      );
+      await assert.rejects(
+        () => db.query(`UPDATE public.order_variants SET label = 'Tampered' WHERE id = 'var-p1'`),
+        /permission denied/i,
+        `${r.role} direct update must fail`
+      );
+      await assert.rejects(
+        () => db.query(`DELETE FROM public.order_variants WHERE id = 'var-p1'`),
+        /permission denied/i,
+        `${r.role} direct delete must fail`
+      );
+
+      if (r.canRpcWrite) {
+        const updated = await db.query(
+          `SELECT * FROM public.sync_order_variants('ORD-PROBE', $1::jsonb)`,
+          [JSON.stringify([
+            { id: 'var-p1', variantName: 'Mint', allocatedQtyKg: 300 },
+            { variantName: 'Chocolate', allocatedQtyKg: 200 }
+          ])]
+        );
+        expectedVariants = 2;
+        assert.equal(updated.rows.length, 2);
+        assert.equal(updated.rows[0].variant_no, 1);
+        assert.equal(updated.rows[1].variant_no, 2);
+        assert.equal(updated.rows[1].id, 'ORD-PROBE-V02');
+      } else {
+        await assert.rejects(
+          () => db.query(
+            `SELECT * FROM public.sync_order_variants('ORD-PROBE', '[{"variantName":"Denied"}]'::jsonb)`
+          ),
+          /Only order-entry roles/,
+          `${r.role} RPC write must fail`
+        );
+      }
+    }
+
+    if (!withLamination) {
+      await db.close();
+      continue;
+    }
+
+    // V5: omitting an existing variant raises 22023 and rolls back without changing rows
   await switchUser('20000000-0000-0000-0000-000000000001');
   await assert.rejects(
     () => db.query(
@@ -526,6 +602,7 @@ test('per-role RLS probes match orders read access and restrict writes to order-
   );
 
   await db.close();
+  }
 });
 
 test('V2 guard_variant_v0_settings enforces Admin-only INSERT/UPDATE/DELETE and validates/normalizes values', async () => {

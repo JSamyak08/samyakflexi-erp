@@ -73,8 +73,14 @@ CREATE POLICY order_variants_select
   FOR SELECT
   TO authenticated
   USING (
-    private.can_any(ARRAY['orders', 'job_punching', 'sales', 'production_records', 'printing_scheduler']::text[])
-    OR private.can_read_lamination()
+    private.can_any(ARRAY['orders', 'job_punching', 'sales', 'production_records', 'printing_scheduler', 'lamination']::text[])
+    OR EXISTS (
+      SELECT 1
+      FROM unnest(private.app_roles()) AS granted(role_name)
+      JOIN public.role_permissions AS rp
+        ON rp.role = granted.role_name
+      WHERE rp.permissions ->> 'lamination' = 'view'
+    )
   );
 
 -- Write RPC for order entry only: variant_no is assigned once and never reused.
