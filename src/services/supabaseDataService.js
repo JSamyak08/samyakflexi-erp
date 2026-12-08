@@ -70,7 +70,8 @@ import {
   parseStandardDate,
   applyAuditLogBoundary,
   applyOperatorSfgViewBoundary,
-  applyPrintRunAnalyticsBoundary
+  applyPrintRunAnalyticsBoundary,
+  storedOrderWastagePct
 } from '../factoryStore';
 import { buildEmployeeAttendanceRow, factoryCalendarDate, mapEmployeeAttendanceRow } from './employeeAttendance';
 import { toSalaryAdvanceRow } from './salaryAdvance';
@@ -316,7 +317,7 @@ function isDuplicateOrderError(error) {
   return code === '23505' || message.includes('duplicate key') || message.includes('orders_pkey');
 }
 
-const ORDER_SCHEMA_FALLBACK = /closed_by|close_mode|close_reason|closed_at|close_dispatched_kg|over_dispatch_warning|job_master_id|schema cache/i;
+const ORDER_SCHEMA_FALLBACK = /closed_by|close_mode|close_reason|closed_at|close_dispatched_kg|over_dispatch_warning|job_master_id|wastage_percentage|schema cache/i;
 
 export async function saveOrderToSupabase(order, options = {}) {
   const mode = options.mode === 'insert' ? 'insert' : 'update';
@@ -365,7 +366,7 @@ export async function saveOrderToSupabase(order, options = {}) {
     repeatLengthMm: order.repeatLengthMm || order.jobDetails?.repeatLengthMm || null,
     colorsCount: order.colorsCount || order.jobDetails?.colorsCount || 6,
     orderDate: order.orderDate || order.jobDetails?.orderDate || new Date().toISOString().split('T')[0],
-    wastagePct: Number(order.wastagePct) || Number(order.calculationDetails?.wastagePct) || 5,
+    wastagePct: storedOrderWastagePct(order),
     wastageKg: Number(order.wastageKg) || Number(order.calculationDetails?.wastageKg) || 0,
     calculationDetails: order.calculationDetails || order.jobDetails?.calculationDetails || null,
     poIssued: order.poIssued || false,
@@ -390,7 +391,7 @@ export async function saveOrderToSupabase(order, options = {}) {
     reopenedBy: closeDetail(order, 'reopenedBy'),
     reopenedAt: closeDetail(order, 'reopenedAt'),
     reopenReason: closeDetail(order, 'reopenReason'),
-    jobMasterId: order.jobMasterId || order.jobDetails?.jobMasterId || null,
+    jobMasterId: order.jobMasterId || order.job_master_id || order.jobDetails?.jobMasterId || null,
     skuCode: order.skuCode || order.jobDetails?.skuCode || null,
     jobCode: order.jobCode || order.jobDetails?.jobCode || order.skuCode || null,
     printedSfgUse: order.printedSfgUse || order.jobDetails?.printedSfgUse || null
@@ -436,7 +437,8 @@ export async function saveOrderToSupabase(order, options = {}) {
     ...fullPayload,
     ...closeColumns,
     over_dispatch_warning: jobDetails.overDispatchWarning,
-    job_master_id: jobDetails.jobMasterId || null
+    job_master_id: jobDetails.jobMasterId || null,
+    wastage_percentage: jobDetails.wastagePct
   };
   const writeOrder = (row) => {
     const query = mode === 'insert'

@@ -29,7 +29,9 @@ test('a print-run patch keeps output and scrap fields and still drops a close', 
 });
 
 test('printed roll barcodes follow the job code, then the order id', () => {
-  assert.equal(printedRollBarcode('JOB 9', 'ORD-1', 2), 'SFG-BC-JOB9-2');
+  assert.equal(printedRollBarcode('JOB 9', 'ORD-1', 2), 'SFG-BC-JOB9-ORD-1-2');
+  assert.equal(printedRollBarcode('JOB 9', 'ORD-2', 2), 'SFG-BC-JOB9-ORD-2-2');
+  assert.notEqual(printedRollBarcode('JOB 9', 'ORD-1', 2), printedRollBarcode('JOB 9', 'ORD-2', 2));
   assert.equal(printBarcodeBase('', 'ORD/1'), 'ORD1');
   assert.equal(printedRollBarcode('', 'ORD/1', 1), 'SFG-BC-ORD1-1');
 });

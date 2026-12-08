@@ -208,6 +208,15 @@ export const DEFAULT_PROCESSING_RATES = {
 /**
  * Calculates wastage percentage based on order quantity and process type
  */
+/** Costing wastage, not the 5% column default. A positive saved percent wins, then the calculation. */
+export function storedOrderWastagePct(order) {
+  const own = Number(order?.wastagePct);
+  if (own > 0) return own;
+  const calc = Number(order?.calculationDetails?.wastagePct ?? order?.jobDetails?.wastagePct);
+  if (calc > 0) return calc;
+  return 5;
+}
+
 export const getWastagePercentage = (orderQtyKg, isPouching = false) => {
   const qty = parseFloat(orderQtyKg) || 0;
   if (qty >= 2000) return isPouching ? 5.0 : 4.5;

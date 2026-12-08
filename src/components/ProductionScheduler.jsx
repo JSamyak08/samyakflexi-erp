@@ -7,8 +7,10 @@ import {
   densityForFilm,
   printingLayer,
   recordedPrintWidthMm,
+  ENFORCE_PRESS_SPEED_CHECK,
   resolveJobMaster,
-  validateProductionEntry
+  validateProductionEntry,
+  visibleEndJobChecks
 } from '../utils/jobMasterGuardrails';
 import { factoryCalendarDate } from '../services/employeeAttendance';
 import { fetchSystemSetting } from '../services/supabaseDataService';
@@ -112,7 +114,7 @@ import {
   validatePrintHold
 } from '../utils/printHold';
 import { rollsEligibleForBarcodeLabel } from '../utils/scrapIdentity';
-import { earlierRunBarcodes, validateInputFilmRolls, validateSingleInputFilmRoll } from '../utils/printingFilmIssue';
+import { earlierRunBarcodes, roundFilmKg, validateInputFilmRolls, validateSingleInputFilmRoll } from '../utils/printingFilmIssue';
 import { derivedBalanceMeters, enteredMetersRun, metersBeforeRun, stampInputRollMeters } from '../utils/printRunMeters';
 import { canSeeInkCosting } from '../utils/inkCostVisibility';
 
@@ -1646,7 +1648,7 @@ export default function ProductionScheduler({
       const actualMetersNum = finiteNumber(inputActualMeters);
       const inkGsmNum = finiteNumber(inputInkGsm);
       const totalRollsKg = outputRollsList.reduce((sum, r) => sum + (parseFloat(r.netWeightKg) || 0), 0);
-      const outputKgNum = totalRollsKg > 0 ? totalRollsKg : (parseFloat(inputPrintedOutputKg) || 0);
+      const outputKgNum = roundFilmKg(totalRollsKg > 0 ? totalRollsKg : (parseFloat(inputPrintedOutputKg) || 0));
 
       // Determine routing: Reverse Printing Job -> Lamination Machine, Surface Printing Job -> Slitting Machine
       const matchingJM = resolveJobMaster({ order: endJobTargetOrder, jobMasters }).jobMaster;
@@ -3774,7 +3776,7 @@ export default function ProductionScheduler({
                     ))}
                   </div>
                 )}
-                {endJobGuardrail && endJobGuardrail.warnings.some((item) => item.rule === 'speed' && item.nonBlocking) && (
+                {ENFORCE_PRESS_SPEED_CHECK && endJobGuardrail && endJobGuardrail.warnings.some((item) => item.rule === 'speed' && item.nonBlocking) && (
                   <div data-testid="end-job-speed-note" style={{ background: '#fffbeb', border: '1.5px solid #f59e0b', borderRadius: '10px', padding: '12px 14px', color: '#92400e' }}>
                     <div style={{ fontWeight: '900', marginBottom: '6px' }}>Press speed note</div>
                     {endJobGuardrail.warnings.filter((item) => item.rule === 'speed' && item.nonBlocking).map((item, index) => (
@@ -4160,10 +4162,13 @@ export default function ProductionScheduler({
             {endJobStep === 'confirm' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
                 
-                {endJobGuardrail && (endJobGuardrail.warnings.length > 0 || endJobGuardrail.filmTypeBlocks.length > 0 || endJobGuardrail.blocks.length > 0) && (
+                {endJobGuardrail && (() => {
+                  const reviewFindings = visibleEndJobChecks(endJobGuardrail, ENFORCE_PRESS_SPEED_CHECK);
+                  if (reviewFindings.length === 0) return null;
+                  return (
                   <div data-testid="end-job-guardrail-review" style={{ background: endJobGuardrail.blocks.length ? '#fef2f2' : '#fffbeb', border: '1.5px solid #f59e0b', borderRadius: '10px', padding: '12px 14px' }}>
                     <div style={{ fontWeight: '900', marginBottom: '6px' }}>Job Master checks</div>
-                    {[...endJobGuardrail.blocks, ...endJobGuardrail.filmTypeBlocks, ...endJobGuardrail.warnings].map((item, index) => (
+                    {reviewFindings.map((item, index) => (
                       <div key={`${item.rule}-${index}`} style={{ fontSize: '0.82rem', marginTop: '4px' }}>{item.message}</div>
                     ))}
                     {endJobGuardrail.warnings.some((item) => !item.nonBlocking) && (
@@ -4179,7 +4184,8 @@ export default function ProductionScheduler({
                       </label>
                     )}
                   </div>
-                )}
+                  );
+                })()}
 
                 <div style={{ background: '#ecfdf5', border: '1.5px solid #a7f3d0', padding: '16px 20px', borderRadius: '12px', color: '#065f46' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -4199,26 +4205,26 @@ export default function ProductionScheduler({
                   <div style={{ background: '#ffffff', padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
                       <span style={{ fontSize: '0.72rem', color: '#64748b', fontWeight: '800', textTransform: 'uppercase' }}>Actual Meters Printed</span>
-                      {endJobTargetOrder.targetMeters > 0 && (
+                      {endJobTargetMetersNum > 0 && (
                         <span 
                           style={{ 
                             fontSize: '0.72rem', 
                             fontWeight: '900', 
                             padding: '2px 6px', 
                             borderRadius: '4px',
-                            background: parseFloat(inputActualMeters) < endJobTargetOrder.targetMeters ? '#fef3c7' : '#ecfdf5',
-                            color: parseFloat(inputActualMeters) < endJobTargetOrder.targetMeters ? '#b45309' : '#047857',
-                            border: parseFloat(inputActualMeters) < endJobTargetOrder.targetMeters ? '1px solid #fde68a' : '1px solid #a7f3d0'
+                            background: parseFloat(inputActualMeters) < endJobTargetMetersNum ? '#fef3c7' : '#ecfdf5',
+                            color: parseFloat(inputActualMeters) < endJobTargetMetersNum ? '#b45309' : '#047857',
+                            border: parseFloat(inputActualMeters) < endJobTargetMetersNum ? '1px solid #fde68a' : '1px solid #a7f3d0'
                           }}
                         >
-                          {((parseFloat(inputActualMeters) / endJobTargetOrder.targetMeters) * 100).toFixed(1)}% of Target
+                          {((parseFloat(inputActualMeters) / endJobTargetMetersNum) * 100).toFixed(1)}% of Target
                         </span>
                       )}
                     </div>
-                    <div style={{ fontSize: '1.3rem', fontWeight: '900', color: parseFloat(inputActualMeters) < (endJobTargetOrder?.targetMeters || 0) ? '#b45309' : '#0284c7', marginTop: '2px' }}>
+                    <div style={{ fontSize: '1.3rem', fontWeight: '900', color: parseFloat(inputActualMeters) < endJobTargetMetersNum ? '#b45309' : '#0284c7', marginTop: '2px' }}>
                       {(parseFloat(inputActualMeters) || 0).toLocaleString()} m
                     </div>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b' }}>Target: {(endJobTargetOrder?.targetMeters || 0).toLocaleString()} m</span>
+                    <span style={{ fontSize: '0.72rem', color: '#64748b' }}>Target: {(endJobTargetMetersNum || 0).toLocaleString()} m</span>
                   </div>
 
                   <div style={{ background: '#ffffff', padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>

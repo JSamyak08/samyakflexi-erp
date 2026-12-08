@@ -39,7 +39,7 @@ import BarcodePrinterModal from './BarcodePrinterModal';
 import CylinderJobCardForm from '../CylinderJobCardForm';
 import { cylindersLinkedToJobMaster } from '../utils/jobMasterLink';
 import SFGFGEntryModal from './SFGFGEntryModal';
-import { carryProcessMeasures, commitSfgFgBatch } from '../utils/sfgFgBatchEntry';
+import { assertSfgBatchWritable, carryProcessMeasures, commitSfgFgBatch } from '../utils/sfgFgBatchEntry';
 import { DEFAULT_EXTRA_PRINT_PERCENT, extraPrintShortfall, planOrderExtraPrint } from '../utils/extraPrintRule';
 import { ExtraPrintShortfallNote, ExtraPrintTargetFigure } from './ExtraPrintRuleNote';
 import { DEFAULT_DAILY_RATES, generateBarcodeId, calculateJobRawMaterials, calculatePreVsPostCosting, getFilmSubstrateMap, getOrderStageInfo } from '../factoryStore';
@@ -652,7 +652,8 @@ export default function ProductionRecordManagement({
   onAddRoll,
   onManualCloseOrder,
   extraPrintPercent = DEFAULT_EXTRA_PRINT_PERCENT,
-  wastageAllowances = null
+  wastageAllowances = null,
+  canEditStore = true
 }) {
   const [searchTerm, setSearchTerm] = useState('');
   const isPlantManager = userHasAnyRole(currentUser, ['Plant Manager', 'Admin', 'Production Manager']);
@@ -1522,10 +1523,10 @@ export default function ProductionRecordManagement({
     }
 
     // 5. Action Deep Link: add_sfg or add_fg
-    if (urlParams.action === 'add_sfg') {
+    if (canEditStore && urlParams.action === 'add_sfg') {
       setSfgFgModalMode('SFG');
       setIsSfgFgModalOpen(true);
-    } else if (urlParams.action === 'add_fg') {
+    } else if (canEditStore && urlParams.action === 'add_fg') {
       setSfgFgModalMode('FG');
       setIsSfgFgModalOpen(true);
     }
@@ -2211,12 +2212,14 @@ export default function ProductionRecordManagement({
   const handleSaveSFGFG = async (plan) => {
     const result = await commitSfgFgBatch({
       plan,
-      saveProductionRecord: onSaveProductionRecord,
+      beforeWrite: () => assertSfgBatchWritable(canEditStore),
+      saveProductionRecord: (record) => onSaveProductionRecord(record, { deferState: true }),
       saveSfgGood: onSaveSFGGood,
       saveInventoryRoll: onAddRoll,
       existingInventoryRolls: inventoryRolls,
       resolveExistingRollBarcodes: (codes) => fetchInventoryRollsByBarcodes(codes)
     });
+    if (typeof result.savedRecord?.applyLocal === 'function') result.savedRecord.applyLocal();
     savedBatchRollsRef.current = (plan.childInventoryRolls && plan.childInventoryRolls.length)
       ? plan.childInventoryRolls
       : plan.outputRolls;
@@ -2226,7 +2229,7 @@ export default function ProductionRecordManagement({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
       {/* SFG / FG Digital Scale Barcode Entry Modal */}
-      {isSfgFgModalOpen && (
+      {isSfgFgModalOpen && canEditStore && (
         <SFGFGEntryModal 
           isOpen={isSfgFgModalOpen}
           mode={sfgFgModalMode}
@@ -2260,6 +2263,7 @@ export default function ProductionRecordManagement({
       {/* Header Actions Bar */}
       <div className="glass-panel" style={{ padding: '14px 20px', display: 'flex', justifyContent: 'flex-end', alignItems: 'center' }}>
         <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+          {canEditStore && (
           <button 
             className="btn-primary" 
             style={{ background: '#6d28d9', borderColor: '#6d28d9', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '6px' }} 
@@ -2268,7 +2272,9 @@ export default function ProductionRecordManagement({
           >
             + Add SFG
           </button>
+          )}
 
+          {canEditStore && (
           <button 
             className="btn-primary" 
             style={{ background: '#059669', borderColor: '#059669', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '6px' }} 
@@ -2277,6 +2283,7 @@ export default function ProductionRecordManagement({
           >
             + Add FG
           </button>
+          )}
 
           <button 
             className={`tab-pill ${activeTab === 'punched_jobs' ? 'active' : ''}`}
@@ -3625,8 +3632,8 @@ export default function ProductionRecordManagement({
             inventoryRolls={inventoryRolls}
             sfgGoods={sfgGoods}
             materialsList={selectedRecord.materialsList || []}
-            onOpenSfgModal={handleOpenSfgModal}
-            onOpenFgModal={handleOpenFgModal}
+            onOpenSfgModal={canEditStore ? handleOpenSfgModal : null}
+            onOpenFgModal={canEditStore ? handleOpenFgModal : null}
             onSelectRollForBarcodeModal={setSelectedRollForBarcodeModal}
           />
 
@@ -4691,8 +4698,8 @@ export default function ProductionRecordManagement({
             inventoryRolls={inventoryRolls}
             sfgGoods={sfgGoods}
             materialsList={materialsList}
-            onOpenSfgModal={handleOpenSfgModal}
-            onOpenFgModal={handleOpenFgModal}
+            onOpenSfgModal={canEditStore ? handleOpenSfgModal : null}
+            onOpenFgModal={canEditStore ? handleOpenFgModal : null}
             onSelectRollForBarcodeModal={setSelectedRollForBarcodeModal}
           />
 

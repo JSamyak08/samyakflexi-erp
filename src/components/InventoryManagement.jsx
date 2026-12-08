@@ -59,7 +59,7 @@ import DirectSlittingModal from './DirectSlittingModal';
 import SearchableSelect from './SearchableSelect';
 import GrnPoSuggestion from './GrnPoSuggestion';
 import SFGFGEntryModal, { SFG_TYPES, FG_TYPES } from './SFGFGEntryModal';
-import { commitSfgFgBatch } from '../utils/sfgFgBatchEntry';
+import { assertSfgBatchWritable, commitSfgFgBatch } from '../utils/sfgFgBatchEntry';
 import { getNextDocRefNumber, generateDocRefNumber, getInventoryAgeingSettings, getDocumentPrefixes } from '../services/settingsService';
 import {
   acceptNewerBarcodeChoice,
@@ -369,6 +369,7 @@ export default function InventoryManagement({
   onWriteOffInventoryItems,
   onSaveProductionRecord,
   onSaveSFGGood,
+  sfgBatchAllowed = true,
   sfgGoods = [],
   onAddVendor,
   inventoryRolls = [],
@@ -2290,12 +2291,14 @@ export default function InventoryManagement({
   const handleSaveSFGFG = async (plan) => {
     const result = await commitSfgFgBatch({
       plan,
-      saveProductionRecord: onSaveProductionRecord,
+      beforeWrite: () => assertSfgBatchWritable(sfgBatchAllowed),
+      saveProductionRecord: (record) => onSaveProductionRecord(record, { deferState: true }),
       saveSfgGood: onSaveSFGGood,
       saveInventoryRoll: onAddRoll,
       existingInventoryRolls: inventoryRolls,
       resolveExistingRollBarcodes: (codes) => fetchInventoryRollsByBarcodes(codes)
     });
+    if (typeof result.savedRecord?.applyLocal === 'function') result.savedRecord.applyLocal();
     setSelectedRollForBarcodeModal((plan.childInventoryRolls && plan.childInventoryRolls.length) ? plan.childInventoryRolls : plan.outputRolls);
     setIsSfgFgModalOpen(false);
     return result;
@@ -5830,7 +5833,7 @@ export default function InventoryManagement({
       )}
 
       {/* SFG & FG Master Rolls Entry Modal */}
-      {isSfgFgModalOpen && (
+      {isSfgFgModalOpen && sfgBatchAllowed !== false && (
         <SFGFGEntryModal 
           mode={sfgFgModalMode}
           orders={orders}

@@ -12,6 +12,7 @@ import {
   trimKgForWiderRoll,
   ENFORCE_PRESS_SPEED_CHECK,
   classifyPressSpeed,
+  visibleEndJobChecks,
   validateProductionEntry,
   decideGuardrailSave,
   applyGuardrailFields,
@@ -238,6 +239,26 @@ test('press speed warns above rated speed, blocks above twice rated, and warns w
   assert.ok(unset.warnings.some((item) => item.rule === 'speed' && item.message.includes('not set') && item.nonBlocking !== true));
 });
 
+test('opening-balance FG blocks metres that do not match the roll weight', () => {
+  const blocked = run(baseEntry({
+    meters: '',
+    printInputKg: '',
+    durationMinutes: '',
+    filmType: 'PET',
+    widthMm: 500,
+    micron: 12,
+    outputRolls: [{
+      barcodeId: 'FG-SLT-1',
+      filmType: 'PET',
+      micron: 12,
+      widthMm: 500,
+      netWeightKg: 5,
+      lengthMeters: 3000
+    }]
+  }), { context: 'sfg-fg' });
+  assert.ok(blocked.blocks.some((item) => item.rule === 'meters-kg' && /3000/.test(item.message)));
+});
+
 test('ENFORCE_PRESS_SPEED_CHECK is off, so a fast press run is a note and still saves', () => {
   assert.equal(ENFORCE_PRESS_SPEED_CHECK, false);
 
@@ -276,6 +297,22 @@ test('ENFORCE_PRESS_SPEED_CHECK is off, so a fast press run is a note and still 
   assert.ok(unset.warnings.some((item) => item.rule === 'speed' && item.message.includes('not set') && item.nonBlocking === true));
   assert.equal(rules(unset, 'block').includes('speed'), false);
   assert.equal(decideGuardrailSave(unset, { role: 'Admin' }).ok, true);
+  assert.deepEqual(visibleEndJobChecks({
+    blocks: [],
+    filmTypeBlocks: [],
+    warnings: [{ rule: 'speed', message: 'Press speed note' }]
+  }, false), []);
+  const filmWarning = { rule: 'film', message: 'Film differs' };
+  assert.deepEqual(visibleEndJobChecks({
+    blocks: [],
+    filmTypeBlocks: [],
+    warnings: [filmWarning, { rule: 'speed', message: 'Press speed note' }]
+  }, false), [filmWarning]);
+  assert.equal(visibleEndJobChecks({
+    blocks: [],
+    filmTypeBlocks: [],
+    warnings: [{ rule: 'speed', message: 'Press speed note' }]
+  }, true).length, 1);
 });
 
 test('ink gain warns outside 0 to 4 g/m², blocks above 8, and blocks input lost with zero scrap', () => {

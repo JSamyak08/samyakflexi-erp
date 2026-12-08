@@ -20,6 +20,10 @@ export function printBarcodeBase(jobCode, orderId) {
 }
 
 export function printedRollBarcode(jobCode, orderId, sequence) {
+  const job = text(jobCode).replace(/[^a-zA-Z0-9-]/g, '');
+  const order = text(orderId).replace(/[^a-zA-Z0-9-]/g, '');
+  // Same SKU on two orders must not share a barcode. Saved barcodes are not rewritten.
+  if (job && order) return `SFG-BC-${job}-${order}-${sequence}`;
   return `SFG-BC-${printBarcodeBase(jobCode, orderId)}-${sequence}`;
 }
 

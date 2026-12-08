@@ -563,8 +563,10 @@ export default function JobPunchingForm({
       return;
     }
 
+    const punchedJobMasterId = activeJobMaster?.id || initialJobMasterData?.id || '';
     const newOrder = {
       id: orderId,
+      jobMasterId: punchedJobMasterId,
       ocnNumber,
       ocnId: ocnNumber,
       jobName,
@@ -585,6 +587,7 @@ export default function JobPunchingForm({
       orderComments,
       comments: orderComments,
       jobDetails: { 
+        jobMasterId: punchedJobMasterId,
         layers: finalLayers, 
         printWidthMm: parseFloat(printWidthMm), 
         repeatLengthMm: parseFloat(repeatLengthMm), 

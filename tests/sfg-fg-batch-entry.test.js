@@ -1121,11 +1121,11 @@ test('child roll metres are the printed metres shared by weight and are written 
     saveInventoryRoll: async (roll, opts) => { calls.push({ barcodeId: roll.barcodeId, insertOnly: opts?.insertOnly }); }
   });
   assert.deepEqual(calls, [
-    { barcodeId: 'SFG-PRN-A', insertOnly: true },
-    { barcodeId: 'SFG-PRN-B', insertOnly: true }
+    { barcodeId: 'SFG-PRN-A', insertOnly: false },
+    { barcodeId: 'SFG-PRN-B', insertOnly: false }
   ]);
 
-  // Re-saving an existing batch uses insertOnly=false for barcodes already in inventory_rolls (including historical) and insertOnly=true for newly added child rolls
+  // A roll the ledger trigger already created is updated, not inserted again.
   const resaveCalls = [];
   await commitSfgFgBatch({
     plan,
@@ -1137,7 +1137,7 @@ test('child roll metres are the printed metres shared by weight and are written 
   });
   assert.deepEqual(resaveCalls, [
     { barcodeId: 'SFG-PRN-A', insertOnly: false },
-    { barcodeId: 'SFG-PRN-B', insertOnly: true }
+    { barcodeId: 'SFG-PRN-B', insertOnly: false }
   ]);
 
   const opening = buildSfgFgBatchPlan(base({
@@ -1185,4 +1185,171 @@ test('ink shortfall blocks the save until an Admin confirms it', () => {
     confirmFilmOverMass: true
   }));
   assert.equal(accepted.ok, true, accepted.errors?.join('\n'));
+});
+
+test('adding a printing batch accumulates metres and gross without putting the total on the new roll', () => {
+  const plan = buildSfgFgBatchPlan(base({
+    actualMeters: 1000,
+    filmDensity: 1.4,
+    plainSettingKg: 0,
+    printingWastageKg: 0,
+    printingWasteMeters: 0,
+    inputRolls: [{ barcode: 'RM-BC-100', initialKg: 20, balanceLeftKg: 7, balanceLeftMeters: 800 }],
+    outputRolls: [{ barcodeId: 'SFG-PRN-NEW', grossWeightKg: 10, tareWeightKg: 0, netWeightKg: 10, lengthMeters: 99999 }],
+    existingRecord: {
+      id: 'PR-ORD-2026-153',
+      orderId: 'ORD-2026-153',
+      actualMetersPrinted: 5000,
+      qtyPrinting: 49.2,
+      qtyFirstPassL1: 49.2,
+      printedOutputKg: 49.2,
+      grossProductionKg: 49.2,
+      totalProductionQtyKg: 49.2,
+      sfgFgBatches: []
+    },
+    existingLot: {
+      id: 'lot-1',
+      sfgBatchCode: 'SFG-LOT-ORD-2026-153',
+      isPrintedLot: true,
+      orderId: 'ORD-2026-153',
+      jobCode: 'CYL-2026-232',
+      jobName: 'Darshan Milk Double Decker Inner',
+      totalNetKg: 49.2,
+      totalGrossKg: 49.2,
+      totalMeters: 5000,
+      consumedKg: 0,
+      availableKg: 49.2,
+      childRolls: [
+        { barcodeId: 'SFG-PRN-OLD', netWeightKg: 49.2, lengthMeters: 5000 }
+      ]
+    }
+  }));
+  assert.equal(plan.ok, true, plan.errors?.join('\n'));
+  assert.equal(plan.productionRecord.actualMetersPrinted, 6000);
+  assert.equal(plan.productionRecord.qtyFirstPassL1, 59.2);
+  assert.equal(plan.productionRecord.grossProductionKg, 59.2);
+  assert.equal(plan.productionRecord.sfgFgBatches.length, 1);
+  const added = plan.printedLot.childRolls.find((roll) => roll.barcodeId === 'SFG-PRN-NEW');
+  assert.equal(added.lengthMeters, 1000);
+  assert.equal(plan.childInventoryRolls.find((roll) => roll.barcodeId === 'SFG-PRN-NEW').lengthMeters, 1000);
+  assert.equal(plan.printedLot.totalMeters, 6000);
+  assert.equal(plan.balanceRolls[0].balanceMeters, 800);
+  assert.equal(plan.balanceInventoryRolls[0].lengthMeters, 800);
+  assert.equal(plan.balanceInventoryRolls[0].barcodeId, 'RM-BC-100-BAL');
+});
+
+test('a view-only save is rejected before any write and a later stock failure does not rewrite the record', async () => {
+  const plan = buildSfgFgBatchPlan(base());
+  const calls = [];
+  await assert.rejects(
+    () => commitSfgFgBatch({
+      plan,
+      beforeWrite: () => { throw new Error('SFG / FG Store is view-only for this account.'); },
+      saveProductionRecord: async () => { calls.push('record'); },
+      saveSfgGood: async () => { calls.push('sfg'); }
+    }),
+    /view-only/
+  );
+  assert.deepEqual(calls, []);
+
+  const writes = [];
+  await assert.rejects(
+    () => commitSfgFgBatch({
+      plan,
+      saveProductionRecord: async () => { writes.push('record'); return {}; },
+      saveSfgGood: async () => { throw new Error('stock write failed'); }
+    }),
+    /stock write failed/
+  );
+  assert.deepEqual(writes, ['record']);
+});
+
+test('an already saved input roll keeps its consumed kilograms and meters run', () => {
+  const plan = buildSfgFgBatchPlan(base({
+    existingRecord: {
+      id: 'PR-ORD-2026-153',
+      inputRollsList: [{
+        barcodeId: 'RM-BC-100',
+        consumedWeightKg: 40,
+        metersRun: 3200,
+        initialWeightKg: 400
+      }]
+    }
+  }));
+  assert.equal(plan.ok, true, plan.errors?.join('\n'));
+  const listed = plan.productionRecord.inputRollsList.find((row) => row.barcodeId === 'RM-BC-100');
+  assert.equal(listed.consumedWeightKg, 40);
+  assert.equal(listed.metersRun, 3200);
+});
+
+test('balance length is saved before the SFG row and a foreign roll stops the save', async () => {
+  const plan = buildSfgFgBatchPlan(base({
+    actualMeters: 1000,
+    filmDensity: 1.4,
+    plainSettingKg: 0,
+    printingWastageKg: 0,
+    printingWasteMeters: 0,
+    inputRolls: [{ barcode: 'RM-BC-100', initialKg: 20, balanceLeftKg: 7, balanceLeftMeters: 800 }],
+    outputRolls: [{ barcodeId: 'SFG-PRN-NEW', grossWeightKg: 10, tareWeightKg: 0, netWeightKg: 10, lengthMeters: 1000 }]
+  }));
+  assert.equal(plan.ok, true, plan.errors?.join('\n'));
+  const calls = [];
+  await commitSfgFgBatch({
+    plan,
+    saveProductionRecord: async () => { calls.push('record'); return {}; },
+    saveSfgGood: async (item) => { calls.push(`sfg:${item.sfgBatchCode}`); },
+    saveInventoryRoll: async (roll, opts) => {
+      calls.push(`roll:${roll.barcodeId}:${roll.lengthMeters}:${opts?.insertOnly}`);
+    }
+  });
+  const balanceAt = calls.findIndex((step) => step.startsWith('roll:RM-BC-100-BAL:800:false'));
+  const sfgAt = calls.findIndex((step) => step.startsWith('sfg:'));
+  assert.ok(balanceAt > calls.indexOf('record'));
+  assert.ok(sfgAt > balanceAt);
+  assert.equal(calls.filter((step) => step === 'record').length, 1);
+
+  const blocked = [];
+  await assert.rejects(
+    () => commitSfgFgBatch({
+      plan,
+      existingInventoryRolls: [{ barcodeId: 'RM-BC-100-BAL', orderId: 'ORD-OTHER' }],
+      saveProductionRecord: async () => { blocked.push('record'); },
+      saveSfgGood: async () => { blocked.push('sfg'); },
+      saveInventoryRoll: async () => { blocked.push('roll'); }
+    }),
+    /was not reassigned/
+  );
+  assert.deepEqual(blocked, []);
+});
+
+test('the SFG store, inventory, and production records check edit rights before writing', () => {
+  const app = fs.readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
+  const store = fs.readFileSync(new URL('../src/components/SFGStoreManagement.jsx', import.meta.url), 'utf8');
+  const inventory = fs.readFileSync(new URL('../src/components/InventoryManagement.jsx', import.meta.url), 'utf8');
+  const records = fs.readFileSync(new URL('../src/components/ProductionRecordManagement.jsx', import.meta.url), 'utf8');
+  const entry = fs.readFileSync(new URL('../src/utils/sfgFgBatchEntry.js', import.meta.url), 'utf8');
+  assert.match(app, /<SFGStoreManagement[\s\S]*?canEditStore=\{roleCanEditSfgStore/);
+  assert.match(store, /assertSfgBatchWritable\(storeUi\.canAddBatch\)/);
+  assert.match(store, /storeUi\.canAddBatch \? \(/);
+  assert.match(inventory, /assertSfgBatchWritable\(sfgBatchAllowed\)/);
+  assert.match(inventory, /isSfgFgModalOpen && sfgBatchAllowed !== false/);
+  assert.match(records, /assertSfgBatchWritable\(canEditStore\)/);
+  assert.match(records, /isSfgFgModalOpen && canEditStore && \(/);
+  assert.doesNotMatch(entry, /Restoring the previous/);
+  assert.equal(entry.includes('insertOnly: true'), false);
+});
+
+test('opening-balance FG persists a barcode roll and keeps the roll metres', () => {
+  const plan = buildSfgFgBatchPlan(base({
+    mode: 'FG',
+    isOpeningBalance: true,
+    stageType: 'Slitted Rolls',
+    outputRolls: [{ barcodeId: 'FG-SLT-ORD-R01', grossWeightKg: 5, tareWeightKg: 0, netWeightKg: 5, lengthMeters: 595 }]
+  }));
+  assert.equal(plan.ok, true, plan.errors?.join('\n'));
+  assert.equal(plan.childInventoryRolls.length, 1);
+  assert.equal(plan.childInventoryRolls[0].barcodeId, 'FG-SLT-ORD-R01');
+  assert.equal(plan.childInventoryRolls[0].lengthMeters, 595);
+  assert.equal(plan.childInventoryRolls[0].netWeightKg, 5);
+  assert.equal(plan.childInventoryRolls[0].rollType, 'FG');
 });

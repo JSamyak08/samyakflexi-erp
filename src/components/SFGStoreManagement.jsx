@@ -84,7 +84,7 @@ import {
 import { orderClosedStockLabel } from '../utils/orderAutoClose';
 import { finiteRate, scrapValueRs, withoutScrapBarcode } from '../utils/scrapIdentity';
 import { isPrintedLotChild, omitPrintedLotChildren } from '../utils/printingSfgLot';
-import { commitSfgFgBatch, openingBalanceStoreLabel } from '../utils/sfgFgBatchEntry';
+import { assertSfgBatchWritable, commitSfgFgBatch, openingBalanceStoreLabel } from '../utils/sfgFgBatchEntry';
 import { pushSlugState } from '../utils/slugRouter';
 import { sfgStoreUi } from '../sfgStoreAccess';
 import RevertConsumptionModal from './RevertConsumptionModal';
@@ -5027,14 +5027,19 @@ export default function SFGStoreManagement({
           inventoryRolls={inventoryRolls}
           sfgGoods={sfgGoods}
           productionRecords={productionRecords}
-          onSave={async (plan) => commitSfgFgBatch({
-            plan,
-            saveProductionRecord: onSaveProductionRecord,
-            saveSfgGood: onSaveSFGGood,
-            saveInventoryRoll: onAddRoll,
-            existingInventoryRolls: inventoryRolls,
-            resolveExistingRollBarcodes: (codes) => fetchInventoryRollsByBarcodes(codes)
-          })}
+          onSave={async (plan) => {
+            const result = await commitSfgFgBatch({
+              plan,
+              beforeWrite: () => assertSfgBatchWritable(storeUi.canAddBatch),
+              saveProductionRecord: (record) => onSaveProductionRecord(record, { deferState: true }),
+              saveSfgGood: onSaveSFGGood,
+              saveInventoryRoll: onAddRoll,
+              existingInventoryRolls: inventoryRolls,
+              resolveExistingRollBarcodes: (codes) => fetchInventoryRollsByBarcodes(codes)
+            });
+            if (typeof result.savedRecord?.applyLocal === 'function') result.savedRecord.applyLocal();
+            return result;
+          }}
         />
       )}
 

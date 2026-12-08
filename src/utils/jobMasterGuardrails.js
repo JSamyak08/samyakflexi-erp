@@ -491,6 +491,21 @@ function push(list, item) {
  * ENFORCE_PRESS_SPEED_CHECK. While it is false, every speed finding is a
  * non-blocking note.
  */
+/**
+ * Findings shown on the end-job confirmation screen.
+ * A press-speed note is hidden while the speed check is off, and the heading
+ * is omitted when this list is empty.
+ */
+export function visibleEndJobChecks(guardrail, enforceSpeed = ENFORCE_PRESS_SPEED_CHECK) {
+  if (!guardrail) return [];
+  const warnings = Array.isArray(guardrail.warnings) ? guardrail.warnings : [];
+  return [
+    ...(Array.isArray(guardrail.blocks) ? guardrail.blocks : []),
+    ...(Array.isArray(guardrail.filmTypeBlocks) ? guardrail.filmTypeBlocks : []),
+    ...warnings.filter((item) => enforceSpeed === true || item?.rule !== 'speed')
+  ];
+}
+
 export function classifyPressSpeed({
   speed,
   rated,
@@ -847,6 +862,31 @@ export function validateProductionEntry({
       const compared = compareRollToSpec({ ...roll, label: roll.label || `Output roll ${index + 1}` }, spec, limits);
       compared.blocks.forEach((item) => blocks.push(item));
       compared.warnings.forEach((item) => warnings.push(item));
+      const net = finiteNumber(roll?.netWeightKg);
+      const rollMeters = finiteNumber(roll?.lengthMeters);
+      if (!(net > 0) || !(rollMeters > 0)) return;
+      const expected = expectedFilmKg({
+        meters: rollMeters,
+        widthMm: finiteNumber(roll.widthMm) ?? finiteNumber(entry.widthMm),
+        micron: finiteNumber(roll.micron) ?? finiteNumber(entry.micron),
+        filmType: roll.filmType || entry.filmType,
+        density: finiteNumber(entry.filmDensity),
+        densities: densityTable
+      });
+      if (expected.kg === null) return;
+      const gap = percentGap(net, expected.kg);
+      const label = roll.barcodeId || `Output roll ${index + 1}`;
+      if (gap > limits.metersKgBlockPct) {
+        blocks.push(finding('meters-kg', 'block', `${label}: ${net} kg at ${rollMeters} m differs from the film estimate ${expected.kg} kg by ${round2(gap)}% (block above ${limits.metersKgBlockPct}%).`, {
+          actual: net,
+          expected: expected.kg
+        }));
+      } else if (gap > limits.metersKgWarnPct) {
+        warnings.push(finding('meters-kg', 'warn', `${label}: ${net} kg at ${rollMeters} m differs from the film estimate ${expected.kg} kg by ${round2(gap)}% (warn above ${limits.metersKgWarnPct}%).`, {
+          actual: net,
+          expected: expected.kg
+        }));
+      }
     });
     if (outputRolls.length === 0) {
       const loose = compareRollToSpec({
