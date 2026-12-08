@@ -102,7 +102,7 @@ test('the packing list being issued does not count as dispatch already finished'
     dispatchId: 'PL-2',
     packingStatus: 'Finalised',
     orderId: 'ORD-B',
-    items: [{ orderId: 'ORD-B', jobName: 'Beta Pouch', netWeightKg: 100, unit: 'Kg' }],
+    items: [{ orderId: 'ORD-B', jobName: 'Beta Pouch', netWeightKg: 102, unit: 'Kg' }],
   };
   assert.equal(saleChallanConflicts([orders[1]], challans, [first, balance]).length, 1);
   assert.equal(saleChallanConflicts([orders[1]], challans, [first, balance], { exceptShipmentIds: ['PL-2'] }).length, 0);
@@ -176,17 +176,25 @@ test('a sale challan moves a slitting job to dispatch or balance dispatch pendin
   }];
   const records = [{ orderId: 'ORD-SLIT', qtySlitting: '1100' }];
   assert.equal(getOrderStageInfo(order, slitting, records).stage, 'Slitting & Rewinding');
-  const over = getOrderStageInfo(order, slitting, records, {
+  const over = getOrderStageInfo(order, [], records, {
+    orders: [order],
     challans: [{ id: 'DC-K', jobName: 'Kasa Creamy Donuts', challanNature: 'Sale of Goods', items: [{ quantity: 1137.1, unit: 'Kg' }] }],
     shipments: [],
-    settings: { enabled: true, tolerancePct: 10 },
+    settings: { enabled: true, dispatchPct: 95 },
   });
   assert.equal(over.stage, 'Completed');
   assert.match(over.stageLabel, /Completed/);
+  const heldByStock = getOrderStageInfo(order, slitting, records, {
+    orders: [order],
+    challans: [{ id: 'DC-K', jobName: 'Kasa Creamy Donuts', challanNature: 'Sale of Goods', items: [{ quantity: 1137.1, unit: 'Kg' }] }],
+    shipments: [],
+    settings: { enabled: true, dispatchPct: 95 },
+  });
+  assert.equal(heldByStock.stage, 'Balance Dispatch Pending');
   const short = getOrderStageInfo({ ...order, orderQtyKg: 1000 }, slitting, records, {
     challans: [{ id: 'DC-S', orderId: 'ORD-SLIT', challanNature: 'Sale of Goods', items: [{ quantity: 400, unit: 'Kg' }] }],
     shipments: [],
-    settings: { tolerancePct: 10 },
+    settings: { dispatchPct: 95 },
   });
   assert.equal(short.stage, 'Balance Dispatch Pending');
 });

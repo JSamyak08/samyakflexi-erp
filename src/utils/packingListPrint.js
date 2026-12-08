@@ -1,4 +1,5 @@
 import { formatPlantDateTime } from './dbDates.js';
+import { cleanOrderIdToken, findUniqueOrderByJobName } from './jobRouting.js';
 
 const EMPTY_MARKS = new Set([
   'n/a',
@@ -121,14 +122,11 @@ export function nextBarcodeSuffix(rolls) {
 
 export function matchPackingOrder(orders, { orderId, jobName } = {}) {
   const list = Array.isArray(orders) ? orders : [];
-  const id = exactText(orderId);
-  if (id && exactKey(id) !== 'n/a') {
-    const byId = list.find((order) => order && String(order.id) === id);
-    if (byId) return byId;
+  const idToken = cleanOrderIdToken(orderId);
+  if (idToken) {
+    return list.find((order) => order && cleanOrderIdToken(order.id) === idToken) || null;
   }
-  const name = exactText(jobName);
-  if (!name) return null;
-  return list.find((order) => order && exactText(order.jobName) === name) || null;
+  return findUniqueOrderByJobName(list, jobName);
 }
 
 export function matchJobMaster(jobMasters, { jobMasterId, jobName } = {}) {

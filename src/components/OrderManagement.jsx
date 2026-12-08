@@ -42,7 +42,16 @@ import {
   requirementStockKey,
   isSupersededMaterialLine
 } from '../factoryStore';
-import { readyForDispatchLots, isAdminRole } from '../utils/orderAutoClose';
+import {
+  readyForDispatchLots,
+  isAdminRole,
+  canShowAdminClose,
+  buildManualClose,
+  buildManualReopen,
+  ORDER_CLOSE_DISPATCH_PCT,
+  promptAdminCloseOrder,
+  promptAdminReopenOrder
+} from '../utils/orderAutoClose';
 import { anyAssignedRole } from '../assignedRoles';
 import { receiptKg } from '../services/grnLifecycle';
 import { planPrintedSfgAllocation } from '../utils/printedSfgReuse';
@@ -88,7 +97,7 @@ export default function OrderManagement({
   onAddGRN,
   onNavigateToPunching,
   onNavigateToProductionRecords,
-  orderCloseSettings = { enabled: true, tolerancePct: 10 },
+  orderCloseSettings = { enabled: true, dispatchPct: ORDER_CLOSE_DISPATCH_PCT },
   onSaveOrderCloseSettings,
   onManualCloseOrder,
   onManualReopenOrder,
@@ -620,32 +629,25 @@ export default function OrderManagement({
     };
 
     if (editStatus === 'Completed' && editingOrder.closeMode !== 'manual' && editingOrder.status !== 'Completed') {
-      if (!isAdminRole(currentUser)) {
-        alert('Only Admin can manually close an order.');
-        return;
-      }
-      const reason = window.prompt(`Close order ${editingOrder.id}?\nEnter the reason. This overrides the ±10% auto-close rule.`);
-      if (!reason || !reason.trim()) return;
-      updatedOrder.closeMode = 'manual';
-      updatedOrder.closedBy = currentUser?.name || 'Admin';
-      updatedOrder.closedAt = new Date().toISOString();
-      updatedOrder.closeReason = reason.trim();
-      updatedOrder.overDispatchWarning = null;
+      const ok = promptAdminCloseOrder(updatedOrder, {
+        currentUser,
+        dispatchPct: orderCloseSettings?.dispatchPct ?? ORDER_CLOSE_DISPATCH_PCT,
+        onManualCloseOrder: (_ord, reason) => {
+          const res = buildManualClose(updatedOrder, { user: currentUser, reason });
+          if (res.ok) Object.assign(updatedOrder, res.order);
+        }
+      });
+      if (!ok) return;
     }
-    if (editingOrder.closeMode === 'manual' && editStatus !== 'Completed') {
-      if (!isAdminRole(currentUser)) {
-        alert('Only Admin can reopen a manually closed order.');
-        return;
-      }
-      const reason = window.prompt(`Reopen order ${editingOrder.id}?\nEnter the reason.`);
-      if (!reason || !reason.trim()) return;
-      updatedOrder.closeMode = null;
-      updatedOrder.closedBy = null;
-      updatedOrder.closedAt = null;
-      updatedOrder.closeReason = null;
-      updatedOrder.reopenedBy = currentUser?.name || 'Admin';
-      updatedOrder.reopenedAt = new Date().toISOString();
-      updatedOrder.reopenReason = reason.trim();
+    if (editingOrder.status === 'Completed' && editStatus !== 'Completed') {
+      const ok = promptAdminReopenOrder(editingOrder, {
+        currentUser,
+        onManualReopenOrder: (_ord, reason) => {
+          const res = buildManualReopen(updatedOrder, { user: currentUser, reason });
+          if (res.ok) Object.assign(updatedOrder, res.order, { status: editStatus });
+        }
+      });
+      if (!ok) return;
     }
 
     try {
@@ -708,7 +710,8 @@ export default function OrderManagement({
         challans: deliveryChallans,
         shipments: dispatchShipments,
         settings: orderCloseSettings,
-        jobMasters
+        jobMasters,
+        orders
       }),
     });
   }, [orders, sfgGoods, productionRecords, deliveryChallans, dispatchShipments, orderCloseSettings, currentUser, printingLeadDays, reminderContext]);
@@ -880,26 +883,6 @@ export default function OrderManagement({
   }, [allMaterialRequirements, reqSearchTerm, reqStatusFilter, reqVendorFilter, reqCategoryFilter]);
 
   const requirementsPagination = usePagination(filteredRequirements, 50);
-
-  // Job Completion Guard Handler
-  const handleMarkJobCompleted = (order, e) => {
-    if (e) e.stopPropagation();
-    
-    // Check if Production Record exists and is approved by Admin
-    const rec = productionRecords.find(r => r.orderId === order.id);
-    if (!rec || rec.status !== 'Approved by Admin') {
-      alert(`⚠️ CANNOT COMPLETE JOB "${order.id}":\n\nA Job cannot be completed until its Production Record is completely filled by the Plant Manager AND approved by the Admin.\n\nCurrent Status: ${rec ? rec.status : 'Record Not Filled'}\n\nPlease complete the Production Record first.`);
-      if (onNavigateToProductionRecords) onNavigateToProductionRecords();
-      return;
-    }
-
-    onUpdateOrder({
-      ...order,
-      status: 'Completed'
-    });
-
-    alert(`🎉 Job "${order.id} - ${order.jobName}" has been successfully marked as COMPLETED!`);
-  };
 
   // Track expanded order IDs
   const [expandedOrders, setExpandedOrders] = useState({});
@@ -1460,26 +1443,19 @@ export default function OrderManagement({
 
   const handleAdminClose = (order, event) => {
     if (event) event.stopPropagation();
-    if (!isAdminRole(currentUser)) {
-      alert('Only Admin can manually close an order.');
-      return;
-    }
-    const reason = window.prompt(`Close order ${order.id} at your discretion.\nThis overrides the ±10% auto-close rule.\nEnter the reason.`);
-    if (!reason || !reason.trim()) return;
-    if (!window.confirm(`Close ${order.id} as Completed?\n\n${reason.trim()}`)) return;
-    if (onManualCloseOrder) onManualCloseOrder(order, reason.trim());
+    promptAdminCloseOrder(order, {
+      currentUser,
+      dispatchPct: orderCloseSettings?.dispatchPct ?? ORDER_CLOSE_DISPATCH_PCT,
+      onManualCloseOrder
+    });
   };
 
   const handleAdminReopen = (order, event) => {
     if (event) event.stopPropagation();
-    if (!isAdminRole(currentUser)) {
-      alert('Only Admin can reopen an order.');
-      return;
-    }
-    const reason = window.prompt(`Reopen order ${order.id}?\nEnter the reason.`);
-    if (!reason || !reason.trim()) return;
-    if (!window.confirm(`Reopen ${order.id}?\n\n${reason.trim()}`)) return;
-    if (onManualReopenOrder) onManualReopenOrder(order, reason.trim());
+    promptAdminReopenOrder(order, {
+      currentUser,
+      onManualReopenOrder
+    });
   };
 
   // Filter orders. The CSV uses this full list, not the page on screen.
@@ -1825,19 +1801,20 @@ export default function OrderManagement({
                       enabled: event.target.checked
                     })}
                   />
-                  Auto-close within ±
+                  Auto-close above
                   <input
                     type="number"
-                    min="1"
+                    min="50"
+                    max="100"
                     step="1"
-                    value={orderCloseSettings.tolerancePct}
+                    value={orderCloseSettings.dispatchPct}
                     onChange={(event) => onSaveOrderCloseSettings?.({
                       ...orderCloseSettings,
-                      tolerancePct: Number(event.target.value) || 10
+                      dispatchPct: Number(event.target.value) || ORDER_CLOSE_DISPATCH_PCT
                     })}
                     style={{ width: '64px' }}
                   />
-                  %
+                  % dispatched (no pending stock)
                 </label>
               )}
 
@@ -1945,7 +1922,8 @@ export default function OrderManagement({
                   challans: deliveryChallans,
                   shipments: dispatchShipments,
                   settings: orderCloseSettings,
-                  jobMasters
+                  jobMasters,
+                  orders
                 });
                 const isOverdue = statusInfo.isOverdue;
                 const isNearing = statusInfo.isNearingDeadline;
@@ -2209,22 +2187,13 @@ export default function OrderManagement({
                             style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
                             onClick={e => e.stopPropagation()}
                           >
-                            {order.status !== 'Completed' && (
-                              <button 
-                                className="btn-secondary" 
-                                style={{ padding: '6px 12px', fontSize: '0.78rem', color: '#047857', borderColor: '#a7f3d0', background: '#ecfdf5', borderRadius: '6px', fontWeight: '600', whiteSpace: 'nowrap' }}
-                                onClick={(e) => handleMarkJobCompleted(order, e)}
-                                title="Mark Job Completed (Requires Approved Production Record)"
-                              >
-                                <CheckCircle2 size={13} /> Complete
-                              </button>
-                            )}
-                            {isAdminRole(currentUser) && order.status !== 'Completed' && (
+                            {canShowAdminClose(order, currentUser) && (
                               <button
                                 className="btn-secondary"
+                                data-testid="order-admin-close"
                                 style={{ padding: '6px 12px', fontSize: '0.78rem', color: '#7c2d12', borderColor: '#fdba74', background: '#fff7ed', borderRadius: '6px', fontWeight: '700', whiteSpace: 'nowrap' }}
                                 onClick={(e) => handleAdminClose(order, e)}
-                                title="Admin only. Closes the order even outside the ±10% band."
+                                title="Admin only. Closes the order at Admin discretion (reason required)."
                               >
                                 Admin close
                               </button>
@@ -2234,7 +2203,7 @@ export default function OrderManagement({
                                 className="btn-secondary"
                                 style={{ padding: '6px 12px', fontSize: '0.78rem', borderRadius: '6px', fontWeight: '700', whiteSpace: 'nowrap' }}
                                 onClick={(e) => handleAdminReopen(order, e)}
-                                title="Admin only. Reopen is a default and can be changed."
+                                title="Admin only. Reopens the order (reason required). The current job summary will be marked superseded."
                               >
                                 Reopen
                               </button>
@@ -3231,7 +3200,8 @@ export default function OrderManagement({
                                   challans: deliveryChallans,
                                   shipments: dispatchShipments,
                                   settings: orderCloseSettings,
-                                  jobMasters
+                                  jobMasters,
+                                  orders
                                 }) : null;
                                 if (!rStageInfo) return <span style={{ color: 'var(--text-muted)' }}>—</span>;
                                 return (

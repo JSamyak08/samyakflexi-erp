@@ -7,6 +7,7 @@
 import { describeSaveError } from './businessRecords.js';
 import { codeText, firstCodeValue } from '../utils/barcodeCode.js';
 import { isFinishedGoodsStock } from '../utils/finishedGoods.js';
+import { cleanOrderIdToken, recordBelongsToOrder } from '../utils/jobRouting.js';
 
 export class PartialSaveError extends Error {
   constructor(message, details = {}) {
@@ -160,13 +161,13 @@ function isFinishedGood(row) {
  * Plan the SFG / FG balance rows a packing list should reduce.
  * The returned `after` rows are what to write. Nothing here changes the screen.
  */
-export function planDispatchSfgDeductions(sfgGoods, shipment) {
+export function planDispatchSfgDeductions(sfgGoods, shipment, options = {}) {
   const source = Array.isArray(sfgGoods) ? sfgGoods : [];
   const shipmentItems = Array.isArray(shipment?.items) ? shipment.items : [];
   const totalDispatchNetKg = Number(shipment?.totalNetWeightKg)
     || shipmentItems.reduce((sum, item) => sum + (Number(item.netWeightKg) || 0), 0);
-  const shipJobName = (shipment?.jobName || '').trim().toLowerCase();
-  const shipOrderId = shipment?.orderId;
+  const shipOrderId = cleanOrderIdToken(shipment?.orderId);
+  const targetOrder = { id: shipment?.orderId || '', jobName: shipment?.jobName || '' };
   const working = source.map((row) => ({ ...row }));
   const updates = [];
   let remainingNetToDeduct = totalDispatchNetKg;
@@ -198,8 +199,16 @@ export function planDispatchSfgDeductions(sfgGoods, shipment) {
   if (remainingNetToDeduct > 0.01) {
     for (let index = 0; index < working.length && remainingNetToDeduct > 0.01; index += 1) {
       const row = working[index];
-      const isJobMatch = (shipJobName && (row.jobName || '').trim().toLowerCase() === shipJobName)
-        || (shipOrderId && String(row.orderId) === String(shipOrderId));
+      const rowOrderId = cleanOrderIdToken(row.orderId || row.order_id);
+      const isJobMatch = shipOrderId
+        ? rowOrderId === shipOrderId
+        : (!rowOrderId && recordBelongsToOrder(row, targetOrder, {
+            includeBatchId: false,
+            matchJobCode: false,
+            matchJobName: true,
+            orders: options.orders,
+            ambiguousNames: options.ambiguousNames
+          }));
       const available = Number(row.availableKg) || 0;
       if (!isJobMatch || !isFinishedGood(row) || available <= 0) continue;
 
@@ -231,13 +240,13 @@ function isInventoryFinishedGood(row) {
  * Barcode matches do not consume the leftover job-level weight, matching the
  * previous screen calculation.
  */
-export function planDispatchRollDeductions(rolls, shipment) {
+export function planDispatchRollDeductions(rolls, shipment, options = {}) {
   const source = Array.isArray(rolls) ? rolls : [];
   const shipmentItems = Array.isArray(shipment?.items) ? shipment.items : [];
   const totalDispatchNetKg = Number(shipment?.totalNetWeightKg)
     || shipmentItems.reduce((sum, item) => sum + (Number(item.netWeightKg) || 0), 0);
-  const shipJobName = (shipment?.jobName || '').trim().toLowerCase();
-  const shipOrderId = shipment?.orderId;
+  const shipOrderId = cleanOrderIdToken(shipment?.orderId);
+  const targetOrder = { id: shipment?.orderId || '', jobName: shipment?.jobName || '' };
   let remainingToDeduct = totalDispatchNetKg;
   const updates = [];
 
@@ -268,8 +277,16 @@ export function planDispatchRollDeductions(rolls, shipment) {
       return;
     }
 
-    const isJobMatch = (shipJobName && (roll.jobName || '').trim().toLowerCase() === shipJobName)
-      || (shipOrderId && String(roll.orderId) === String(shipOrderId));
+    const rollOrderId = cleanOrderIdToken(roll.orderId || roll.order_id);
+    const isJobMatch = shipOrderId
+      ? rollOrderId === shipOrderId
+      : (!rollOrderId && recordBelongsToOrder(roll, targetOrder, {
+          includeBatchId: false,
+          matchJobCode: false,
+          matchJobName: true,
+          orders: options.orders,
+          ambiguousNames: options.ambiguousNames
+        }));
     const available = Number(roll.availableWeightKg ?? roll.netWeightKg) || 0;
     if (isJobMatch && isInventoryFinishedGood(roll) && available > 0 && remainingToDeduct > 0.01) {
       const weightKg = Math.min(available, remainingToDeduct);
