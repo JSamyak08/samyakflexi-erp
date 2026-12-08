@@ -4,6 +4,13 @@
  */
 
 import { supabase, isSupabaseConfigured } from './supabaseClient';
+import {
+  invoiceNoDuplicateMessage,
+  isInvoiceNoConflict,
+  lookupInvoiceConflictingPackingListWithClient,
+  packingListDuplicateMessage,
+  resolveDispatchShipmentError
+} from '../utils/dispatchShipmentErrors.js';
 import { uploadArtworkFile, uploadDocumentFile, openArtworkViewer, fileToDataUrl } from './supabaseStorageService';
 import { isMetalloceneEligibleFilm, getFilmTypeCode } from '../factoryStore';
 import { assertPersistableMeasures } from '../utils/productionRecordQuality';
@@ -1640,17 +1647,16 @@ export async function allocateQuotationNumberFromServer() {
   return number;
 }
 
-export function packingListDuplicateMessage(dispatchId) {
-  const number = String(dispatchId || '').trim() || 'This number';
-  return `Packing list number ${number} is already used. Existing lists keep their numbers.`;
-}
+export {
+  invoiceNoDuplicateMessage,
+  isInvoiceNoConflict,
+  packingListDuplicateMessage,
+  resolveDispatchShipmentError
+};
 
-function isPackingListConflict(error) {
-  const code = String(error?.code || '');
-  const message = String(error?.message || error?.details || '').toLowerCase();
-  return code === '23505'
-    || message.includes('already used')
-    || message.includes('cannot overwrite');
+async function lookupInvoiceConflictingPackingList(invoiceNo, currentDispatchId) {
+  if (!isSupabaseConfigured()) return '';
+  return lookupInvoiceConflictingPackingListWithClient(supabase, invoiceNo, currentDispatchId);
 }
 
 export async function allocatePackingListNo() {
@@ -3343,9 +3349,10 @@ export async function saveDispatchShipmentToSupabase(shipment, { insertOnly = fa
   if (insertOnly) {
     const { error: insertErr } = await supabase.from('dispatch_shipments').insert(fullPayload);
     if (insertErr) {
-      if (isPackingListConflict(insertErr)) {
-        throw new Error(packingListDuplicateMessage(fullPayload.dispatch_id));
-      }
+      const mapped = await resolveDispatchShipmentError(insertErr, fullPayload, {
+        findConflict: lookupInvoiceConflictingPackingList
+      });
+      if (mapped) throw mapped;
       handleSupabaseError(insertErr, 'dispatch_shipments');
     }
     return;
@@ -3357,9 +3364,10 @@ export async function saveDispatchShipmentToSupabase(shipment, { insertOnly = fa
     .eq('dispatch_id', fullPayload.dispatch_id)
     .select('dispatch_id');
   if (updateErr) {
-    if (isPackingListConflict(updateErr)) {
-      throw new Error(packingListDuplicateMessage(fullPayload.dispatch_id));
-    }
+    const mapped = await resolveDispatchShipmentError(updateErr, fullPayload, {
+      findConflict: lookupInvoiceConflictingPackingList
+    });
+    if (mapped) throw mapped;
     handleSupabaseError(updateErr, 'dispatch_shipments');
   }
   if (!Array.isArray(updated) || updated.length === 0) {
