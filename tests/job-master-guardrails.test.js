@@ -238,6 +238,26 @@ test('press speed warns above rated speed, blocks above twice rated, and warns w
   assert.ok(unset.warnings.some((item) => item.rule === 'speed' && item.message.includes('not set') && item.nonBlocking !== true));
 });
 
+test('opening-balance FG blocks metres that do not match the roll weight', () => {
+  const blocked = run(baseEntry({
+    meters: '',
+    printInputKg: '',
+    durationMinutes: '',
+    filmType: 'PET',
+    widthMm: 500,
+    micron: 12,
+    outputRolls: [{
+      barcodeId: 'FG-SLT-1',
+      filmType: 'PET',
+      micron: 12,
+      widthMm: 500,
+      netWeightKg: 5,
+      lengthMeters: 3000
+    }]
+  }), { context: 'sfg-fg' });
+  assert.ok(blocked.blocks.some((item) => item.rule === 'meters-kg' && /3000/.test(item.message)));
+});
+
 test('ENFORCE_PRESS_SPEED_CHECK is off, so a fast press run is a note and still saves', () => {
   assert.equal(ENFORCE_PRESS_SPEED_CHECK, false);
 

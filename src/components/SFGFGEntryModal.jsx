@@ -37,7 +37,7 @@ import {
 } from '../utils/jobMasterGuardrails';
 import { factoryCalendarDate } from '../services/employeeAttendance';
 import { fetchOrders, fetchSystemSetting } from '../services/supabaseDataService';
-import { buildSfgFgBatchPlan, OPENING_BALANCE_TOGGLE_LABEL, processKindForType, processRecordBlockVisible, rollMetreWarnings, shareMetersByWeight } from '../utils/sfgFgBatchEntry';
+import { buildSfgFgBatchPlan, OPENING_BALANCE_TOGGLE_LABEL, processKindForType, processRecordBlockVisible, rollMetreWarnings, shareMetersByWeight, validateSfgFgEntry } from '../utils/sfgFgBatchEntry';
 import { useModalDismiss } from './useModalDismiss';
 
 export const SFG_TYPES = [
@@ -187,6 +187,7 @@ export default function SFGFGEntryModal({
   const [laminationWasteMeters, setLaminationWasteMeters] = useState('');
   const [isOpeningBalance, setIsOpeningBalance] = useState(false);
   const [confirmMetreDrift, setConfirmMetreDrift] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [metersVarianceTolerancePct, setMetersVarianceTolerancePct] = useState(8);
 
   useEffect(() => {
@@ -268,12 +269,24 @@ export default function SFGFGEntryModal({
   };
 
   // Helper to generate next roll barcode
-  const generateRollBarcode = (rollIdx, jobCode, typeStr) => {
+  const generateRollBarcode = (rollIdx, jobCode, typeStr, orderId) => {
     const prefix = isSFG ? 'SFG' : 'FG';
     const subCode = getSubtypeShortCode(typeStr);
     const cleanJobCode = (jobCode || 'JOB').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    const cleanOrder = String(orderId || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
     const rollNumStr = String(rollIdx).padStart(2, '0');
-    return `${prefix}-${subCode}-${cleanJobCode}-R${rollNumStr}`;
+    const stem = cleanOrder ? `${cleanJobCode}-${cleanOrder}` : cleanJobCode;
+    return `${prefix}-${subCode}-${stem}-R${rollNumStr}`;
+  };
+
+  const rollMatchesMode = (roll) => {
+    const type = String(roll?.rollType || '').toUpperCase();
+    const category = String(roll?.category || '');
+    if (isSFG) {
+      return type === 'SFG' || type === 'SEMI_FINISHED_GOODS' || /semi-finished/i.test(category);
+    }
+    if (/semi-finished/i.test(category)) return false;
+    return type === 'FG' || type === 'FINISHED_GOODS' || /finished/i.test(category);
   };
 
   // Fetch Existing Rolls for the selected Job and Stage from Inventory & Production Records
@@ -287,10 +300,7 @@ export default function SFGFGEntryModal({
     (inventoryRolls || []).forEach(r => {
       const matchJob = sameOrderId(r.orderId, currentJob.orderId);
       
-      const matchType = (r.rollType === (isSFG ? 'SFG' : 'FG')) || 
-                        ((r.category || '').includes(isSFG ? 'Semi-Finished' : 'Finished'));
-
-      if (matchJob && matchType && r.barcodeId && !seenBarcodes.has(r.barcodeId)) {
+      if (matchJob && rollMatchesMode(r) && r.barcodeId && !seenBarcodes.has(r.barcodeId)) {
         seenBarcodes.add(r.barcodeId);
         existingList.push({
           id: r.id || r.barcodeId,
@@ -313,42 +323,8 @@ export default function SFGFGEntryModal({
       }
     });
 
-    // 2. Check productionRecords outputRolls
-    (productionRecords || []).forEach(pr => {
-      const matchJob = sameOrderId(pr.orderId, currentJob.orderId);
-
-      if (matchJob && Array.isArray(pr.outputRolls)) {
-        pr.outputRolls.forEach(r => {
-          const matchType = (r.rollType === (isSFG ? 'SFG' : 'FG')) || 
-                            ((r.category || '').includes(isSFG ? 'Semi-Finished' : 'Finished'));
-
-          if (matchType && r.barcodeId && !seenBarcodes.has(r.barcodeId)) {
-            seenBarcodes.add(r.barcodeId);
-            existingList.push({
-              id: r.id || r.barcodeId,
-              barcodeId: r.barcodeId,
-              grossWeightKg: parseFloat(r.grossWeightKg || r.netWeightKg || 0),
-              tareWeightKg: parseFloat(r.tareWeightKg || 0),
-              netWeightKg: parseFloat(r.netWeightKg || 0),
-              widthMm: r.widthMm || currentJob.widthMm || '',
-              micron: r.micron || currentJob.micron || '',
-              lengthMeters: r.lengthMeters || 0,
-              jointCount: r.jointCount || 0,
-              qcStatus: r.qcStatus || 'Passed',
-              machineName: r.machine || r.stationId || '',
-              operatorName: r.operator || '',
-              shift: r.shift || '',
-              productionDate: r.productionDate || '',
-              isExisting: true,
-              isLocked: true
-            });
-          }
-        });
-      }
-    });
-
     return existingList;
-  }, [currentJob, inventoryRolls, productionRecords, isSFG]);
+  }, [currentJob, inventoryRolls, isSFG]);
 
   // Master Rolls State (Combines existing locked rolls + newly added rolls)
   const [masterRolls, setMasterRolls] = useState([]);
@@ -399,7 +375,7 @@ export default function SFGFGEntryModal({
     const initialNewRoll = {
       id: `new-roll-${Date.now()}-${nextRollIdx}`,
       rollIndex: nextRollIdx,
-      barcodeId: generateRollBarcode(nextRollIdx, currentJob.jobCode, selectedType),
+      barcodeId: generateRollBarcode(nextRollIdx, currentJob.jobCode, selectedType, currentJob.orderId),
       grossWeightKg: '',
       tareWeightKg: defaultTareKg !== '' ? defaultTareKg : '',
       netWeightKg: 0,
@@ -453,7 +429,7 @@ export default function SFGFGEntryModal({
 
         return {
           ...r,
-          barcodeId: r.barcodeId || generateRollBarcode(r.rollIndex || (i + 1), currentJob.jobCode, selectedType),
+          barcodeId: r.barcodeId || generateRollBarcode(r.rollIndex || (i + 1), currentJob.jobCode, selectedType, currentJob.orderId),
           netWeightKg: gross > 0 ? parseFloat(net.toFixed(2)) : 0,
           widthMm: width || '',
           micron: micron || '',
@@ -520,7 +496,7 @@ export default function SFGFGEntryModal({
     });
 
     const nextIdx = maxIdx + 1;
-    const autoBarcode = currentJob ? generateRollBarcode(nextIdx, currentJob.jobCode, selectedType) : '';
+    const autoBarcode = currentJob ? generateRollBarcode(nextIdx, currentJob.jobCode, selectedType, currentJob.orderId) : '';
     const tare = defaultTareKg !== '' ? defaultTareKg : '';
 
     setMasterRolls(prev => [
@@ -563,7 +539,7 @@ export default function SFGFGEntryModal({
       return {
         ...r,
         rollIndex: idx + 1,
-        barcodeId: r.isBarcodeCustom ? r.barcodeId : (currentJob ? generateRollBarcode(idx + 1, currentJob.jobCode, selectedType) : '')
+        barcodeId: r.isBarcodeCustom ? r.barcodeId : (currentJob ? generateRollBarcode(idx + 1, currentJob.jobCode, selectedType, currentJob.orderId) : '')
       };
     }));
   };
@@ -680,6 +656,12 @@ export default function SFGFGEntryModal({
     setConfirmMetreDrift(false);
   }, [metreDriftKey]);
 
+  const showProcessRecord = processRecordBlockVisible({ selectedType, isOpeningBalance, processKind });
+  const liveProcessErrors = showProcessRecord ? validateSfgFgEntry(entryDraft()).errors : [];
+  const processMessages = (Array.isArray(formErrors.process) && formErrors.process.length > 0)
+    ? formErrors.process
+    : liveProcessErrors;
+
   // Validate all fields before submission
   const validateForm = (order = null) => {
     const errors = {};
@@ -734,6 +716,9 @@ export default function SFGFGEntryModal({
   // Submit Handler
   const handleSaveAndSubmit = async (e) => {
     e.preventDefault();
+    if (isSaving) return;
+    setFormErrors({});
+    setGuardrailMessages([]);
 
     let liveOrder = null;
     if (selectedJobId) {
@@ -847,18 +832,24 @@ export default function SFGFGEntryModal({
     plan.productionRecord.guardrail = decision.fields;
 
     let saved;
+    setIsSaving(true);
     try {
       saved = onSave ? await onSave(plan) : plan;
     } catch (err) {
       setGuardrailMessages([err?.message || 'The production record was not saved.']);
+      setIsSaving(false);
       return;
     }
+    setIsSaving(false);
+    setFormErrors({});
+    setGuardrailMessages([]);
 
     if (onPrintRolls) {
       onPrintRolls(formattedNewRolls);
     }
 
-    setPostResult(saved || plan);
+    if (onClose) onClose();
+    else setPostResult(saved || plan);
   };
 
   return (
@@ -1339,18 +1330,18 @@ export default function SFGFGEntryModal({
                   <input className="form-control" placeholder="Or scan the adhesive barcode" value={adhesiveBarcode} onChange={(event) => setAdhesiveBarcode(event.target.value)} />
                 </div>
               )}
-              {Array.isArray(formErrors.process) && formErrors.process.length > 0 && (
-                <div style={{ marginTop: '8px', color: '#b91c1c', fontSize: '0.78rem', fontWeight: 600 }}>
-                  {formErrors.process.map((message) => <div key={message}>{message}</div>)}
+              {processMessages.length > 0 && (
+                <div data-testid="sfg-process-errors" style={{ marginTop: '8px', color: '#b91c1c', fontSize: '0.78rem', fontWeight: 600 }}>
+                  {processMessages.map((message) => <div key={message}>{message}</div>)}
                 </div>
               )}
-              {Array.isArray(formErrors.process) && formErrors.process.some((message) => /Confirm this weight/i.test(message)) && (
+              {processMessages.some((message) => /Confirm this weight/i.test(message)) && (
                 <label style={{ display: 'flex', gap: '8px', alignItems: 'flex-start', marginTop: '8px', fontSize: '0.78rem', fontWeight: 700 }}>
                   <input data-testid="confirm-film-over-mass" type="checkbox" checked={confirmFilmOverMass} onChange={(event) => setConfirmFilmOverMass(event.target.checked)} />
                   I confirm the film weight is above the expected mass.
                 </label>
               )}
-              {isAdmin && Array.isArray(formErrors.process) && formErrors.process.some((message) => /Admin must confirm the shortfall/i.test(message)) && (
+              {isAdmin && processMessages.some((message) => /Admin must confirm the shortfall/i.test(message)) && (
                 <label style={{ display: 'flex', gap: '8px', alignItems: 'flex-start', marginTop: '8px', fontSize: '0.78rem', fontWeight: 700 }}>
                   <input data-testid="confirm-stock-shortfall" type="checkbox" checked={confirmStockShortfall} onChange={(event) => setConfirmStockShortfall(event.target.checked)} />
                   Admin confirm: save even though ink or adhesive stock is short.
@@ -1704,7 +1695,8 @@ export default function SFGFGEntryModal({
             <div style={{ display: 'flex', gap: '10px' }}>
               <button 
                 type="submit" 
-                className="btn-primary" 
+                className="btn-primary"
+                disabled={isSaving} 
                 style={{ 
                   background: isSFG ? '#6d28d9' : '#059669', 
                   borderColor: isSFG ? '#6d28d9' : '#059669', 

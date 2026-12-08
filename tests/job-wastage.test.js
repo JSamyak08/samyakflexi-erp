@@ -13,6 +13,7 @@ import {
   wastagePctOfDispatch
 } from '../src/utils/jobWastage.js';
 import { PLAIN_SETTING_TYPE, PRINTING_WASTAGE_TYPE, printingScrapId } from '../src/utils/printingScrap.js';
+import { getWastagePercentage, storedOrderWastagePct } from '../src/factoryStore.js';
 
 function applyPlan(store, registry, plan) {
   plan.scrap.deleteIds.forEach((id) => store.delete(id));
@@ -292,4 +293,11 @@ test('unified scrap table keeps Record Source & ID after defect remarks', () => 
   assert.match(source, /Not dispatched/);
   assert.doesNotMatch(source, /of order quantity/);
   assert.doesNotMatch(source, /% of order/);
+});
+
+test('a small order keeps the costing wastage instead of the 5% column default', () => {
+  assert.equal(getWastagePercentage(60, false), 7);
+  assert.equal(storedOrderWastagePct({ calculationDetails: { wastagePct: 7 } }), 7);
+  assert.equal(storedOrderWastagePct({ wastagePct: 7, calculationDetails: { wastagePct: 5 } }), 7);
+  assert.equal(storedOrderWastagePct({}), 5);
 });

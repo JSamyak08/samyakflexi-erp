@@ -369,6 +369,7 @@ export default function InventoryManagement({
   onWriteOffInventoryItems,
   onSaveProductionRecord,
   onSaveSFGGood,
+  sfgBatchAllowed = true,
   sfgGoods = [],
   onAddVendor,
   inventoryRolls = [],
@@ -2290,12 +2291,16 @@ export default function InventoryManagement({
   const handleSaveSFGFG = async (plan) => {
     const result = await commitSfgFgBatch({
       plan,
-      saveProductionRecord: onSaveProductionRecord,
+      beforeWrite: () => {
+        if (!sfgBatchAllowed) throw new Error('SFG / FG Store is view-only for this account.');
+      },
+      saveProductionRecord: (record) => onSaveProductionRecord(record, { deferState: true }),
       saveSfgGood: onSaveSFGGood,
       saveInventoryRoll: onAddRoll,
       existingInventoryRolls: inventoryRolls,
       resolveExistingRollBarcodes: (codes) => fetchInventoryRollsByBarcodes(codes)
     });
+    if (typeof result.savedRecord?.applyLocal === 'function') result.savedRecord.applyLocal();
     setSelectedRollForBarcodeModal((plan.childInventoryRolls && plan.childInventoryRolls.length) ? plan.childInventoryRolls : plan.outputRolls);
     setIsSfgFgModalOpen(false);
     return result;

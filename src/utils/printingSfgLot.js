@@ -129,6 +129,46 @@ export function isPrintedLotChild(roll, sfgGoods) {
   return false;
 }
 
+/**
+ * Printed child rolls keep their own net weight, but available weight follows the lot.
+ * A slitting consume that uses up the lot must not leave each child at its full weight,
+ * or SFG stock is counted twice.
+ */
+export function planPrintedChildRollAvailability(lot, rolls = []) {
+  if (!isReusablePrintedLot(lot)) return [];
+  const codes = new Set();
+  (lot.childRolls || []).forEach((roll) => {
+    const barcode = String(roll?.barcodeId || roll?.id || '').trim().toLowerCase();
+    if (barcode) codes.add(barcode);
+  });
+  if (codes.size === 0) return [];
+  const children = (rolls || []).filter((roll) => {
+    const barcode = String(roll?.barcodeId || roll?.id || '').trim().toLowerCase();
+    return barcode && codes.has(barcode);
+  });
+  if (children.length === 0) return [];
+  const total = Math.max(0, Number(lot.totalNetKg ?? lot.netWeightKg) || 0);
+  const available = lot.availableKg !== undefined && lot.availableKg !== null && lot.availableKg !== ''
+    ? Math.max(0, Number(lot.availableKg) || 0)
+    : Math.max(0, total - (Number(lot.consumedKg) || 0) - (Number(lot.dispatchedKg) || 0));
+  const childNet = children.reduce((sum, roll) => sum + (Number(roll.netWeightKg) || 0), 0);
+  let remaining = roundFilmKg(available);
+  return children.map((roll, index) => {
+    const net = Math.max(0, Number(roll.netWeightKg) || 0);
+    let next;
+    if (available <= 0 || childNet <= 0) next = 0;
+    else if (index === children.length - 1) next = roundFilmKg(Math.min(net, Math.max(0, remaining)));
+    else {
+      next = roundFilmKg(Math.min(net, (net / childNet) * available));
+      remaining = roundFilmKg(remaining - next);
+    }
+    let status = roll.status || 'In Stock (SFG)';
+    if (next <= 0) status = 'Fully Consumed';
+    else if (next + 0.009 < net) status = 'Partially Consumed';
+    return { ...roll, availableWeightKg: next, status };
+  });
+}
+
 /** Stock rows that would double-count a lot's child barcodes. The lot itself stays. */
 export function omitPrintedLotChildren(items) {
   const childCodes = printedLotChildCodes(items);

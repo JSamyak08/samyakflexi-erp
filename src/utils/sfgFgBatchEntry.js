@@ -716,10 +716,21 @@ function buildRecord(entry, batch, outputs, printedLot) {
 
   if (batch.process === 'printing') {
     const lotNet = kg(printedLot?.totalNetKg) || net;
-    record.qtyPrinting = lotNet;
-    record.qtyFirstPassL1 = lotNet;
-    record.printedOutputKg = lotNet;
-    record.actualMetersPrinted = kg(entry.actualMeters);
+    // A later batch adds to the print run. Replacing the running total with
+    // this batch alone is a decrease, and the production-record lock rejects it.
+    const batchMeters = kg(entry.actualMeters) || 0;
+    record.actualMetersPrinted = replaceContribution(existing?.actualMetersPrinted, prior?.meters, batchMeters);
+    record.qtyPrinting = roundFilmKg(Math.max(kg(existing?.qtyPrinting) || 0, lotNet || 0));
+    record.qtyFirstPassL1 = roundFilmKg(Math.max(kg(existing?.qtyFirstPassL1) || 0, lotNet || 0));
+    record.printedOutputKg = roundFilmKg(Math.max(kg(existing?.printedOutputKg) || 0, lotNet || 0));
+    const batchGross = roundFilmKg(outputs.reduce((sum, roll) => sum + (roll.grossWeightKg ?? roll.netWeightKg), 0));
+    const nextGross = replaceContribution(
+      existing?.grossProductionKg ?? existing?.totalProductionQtyKg,
+      prior?.grossKg,
+      batchGross
+    );
+    record.grossProductionKg = roundFilmKg(Math.max(kg(existing?.grossProductionKg) || 0, nextGross || 0));
+    record.totalProductionQtyKg = record.grossProductionKg;
     const nextPrintWaste = kg(entry.printingWasteMeters ?? entry.wasteMeters);
     if (nextPrintWaste !== null || prior?.wasteMeters != null || existing?.printingWasteMeters != null) {
       record.printingWasteMeters = replaceContribution(existing?.printingWasteMeters, prior?.wasteMeters, nextPrintWaste);
@@ -1192,6 +1203,13 @@ function buildOpeningBalancePlan(entry, process, batchCode) {
     delete outputBatch.parentSfgBatchCode;
     delete outputBatch.parentBarcode;
   }
+  const stockRows = [printedLot, outputBatch].filter(Boolean);
+  const childInventoryRolls = outputBatch
+    ? outputs.map((roll, index) => childInventoryRoll({
+      ...entry,
+      mode: isFG ? 'FG' : entry.mode
+    }, roll, index, outputBatch.sfgBatchCode))
+    : undefined;
   return {
     ok: true,
     errors: [],
@@ -1203,7 +1221,9 @@ function buildOpeningBalancePlan(entry, process, batchCode) {
     parentLot: null,
     productionRecord,
     outputRolls: outputs,
-    stockRows: [printedLot, outputBatch].filter(Boolean),
+    stockRows,
+    childInventoryRolls,
+    previousRecord: entry.existingRecord || null,
     createsInventoryMaster: false
   };
 }
@@ -1332,14 +1352,15 @@ export function buildSfgFgBatchPlan(entry = {}) {
 
   const parentCode = printedLot?.sfgBatchCode || outputBatch?.sfgBatchCode || batchCode;
   const childInventoryRolls = outputs.map((roll, index) => childInventoryRoll(entry, roll, index, parentCode));
-  const balanceRolls = rollLines(process === 'printing' ? entry.inputRolls : entry.substrateRolls)
-    .filter((row) => row.barcode && row.balanceLeftKg > 0)
-    .map((row) => ({
-      parentBarcodeId: row.barcode,
-      balanceBarcodeId: `${row.barcode}-BAL`,
-      balanceKg: row.balanceLeftKg,
-      balanceMeters: row.balanceLeftMeters
-    }));
+  const balanceSource = rollLines(process === 'printing' ? entry.inputRolls : entry.substrateRolls)
+    .filter((row) => row.barcode && row.balanceLeftKg > 0);
+  const balanceRolls = balanceSource.map((row) => ({
+    parentBarcodeId: row.barcode,
+    balanceBarcodeId: `${row.barcode}-BAL`,
+    balanceKg: row.balanceLeftKg,
+    balanceMeters: balanceLengthMeters(row, entry)
+  }));
+  const balanceInventoryRolls = balanceRolls.map((row) => balanceInventoryRoll(entry, row));
 
   return {
     ok: true,
@@ -1355,7 +1376,63 @@ export function buildSfgFgBatchPlan(entry = {}) {
     stockRows,
     childInventoryRolls,
     balanceRolls,
+    balanceInventoryRolls,
+    previousRecord: entry.existingRecord || null,
     createsInventoryMaster: false
+  };
+}
+
+/** Leftover length for a balance roll. Typed metres win; otherwise scale the parent length by weight. */
+export function balanceLengthMeters(row, entry = {}) {
+  const typed = kg(row?.balanceLeftMeters ?? row?.balanceMeters);
+  if (typed > 0) return typed;
+  const parent = findRoll(entry.inventoryRolls, row?.barcode || row?.parentBarcodeId);
+  const before = kg(parent?.lengthMeters ?? parent?.totalMeters);
+  const initial = kg(row?.initialKg) || kg(parent?.netWeightKg ?? parent?.availableWeightKg);
+  const balanceKg = kg(row?.balanceLeftKg ?? row?.balanceKg);
+  if (before > 0 && initial > 0 && balanceKg > 0) {
+    return Math.round((before * balanceKg) / initial);
+  }
+  const fromFilm = expectedRollMeters({
+    netKg: balanceKg,
+    widthMm: parent?.widthMm || entry.widthMm,
+    micron: parent?.micron || entry.micron,
+    density: entry.filmDensity
+  });
+  return fromFilm > 0 ? fromFilm : 0;
+}
+
+function balanceInventoryRoll(entry, row) {
+  const parent = findRoll(entry.inventoryRolls, row.parentBarcodeId);
+  const meters = balanceLengthMeters({
+    barcode: row.parentBarcodeId,
+    balanceLeftKg: row.balanceKg,
+    balanceLeftMeters: row.balanceMeters
+  }, entry);
+  return {
+    barcodeId: row.balanceBarcodeId,
+    id: row.balanceBarcodeId,
+    rollType: 'RAW_MATERIAL',
+    category: 'Raw Material (RM)',
+    itemName: `${parent?.itemName || parent?.filmType || entry.filmType || 'Film'} - Remaining Balance Roll`,
+    itemId: parent?.itemId || '',
+    filmType: parent?.filmType || entry.filmType || '',
+    micron: kg(parent?.micron) || kg(entry.micron) || 0,
+    widthMm: kg(parent?.widthMm) || kg(entry.widthMm) || 0,
+    netWeightKg: row.balanceKg,
+    availableWeightKg: row.balanceKg,
+    grossWeightKg: row.balanceKg,
+    lengthMeters: meters,
+    status: 'In Stock (RM)',
+    qcStatus: 'Approved',
+    orderId: entry.orderId || parent?.orderId || '',
+    jobName: entry.jobName || parent?.jobName || '',
+    jobCode: entry.jobCode || parent?.jobCode || '',
+    clientName: entry.clientName || parent?.clientName || '',
+    locationBay: parent?.locationBay || 'RM Store - Substrate Rolls',
+    parentBarcodeId: row.parentBarcodeId,
+    balanceRoll: true,
+    metadata: { balanceRoll: true, parentBarcodeId: row.parentBarcodeId }
   };
 }
 
@@ -1444,8 +1521,11 @@ export async function commitSfgFgBatch({
   saveSfgGood,
   saveInventoryRoll,
   existingInventoryRolls = null,
-  resolveExistingRollBarcodes = null
+  resolveExistingRollBarcodes = null,
+  beforeWrite = null,
+  previousRecord = null
 } = {}) {
+  if (typeof beforeWrite === 'function') await beforeWrite();
   if (!plan?.ok) {
     throw new Error((plan?.errors || ['This batch is not ready to save.']).join('\n'));
   }
@@ -1456,20 +1536,42 @@ export async function commitSfgFgBatch({
     throw new Error('This screen cannot write SFG / FG stock.');
   }
   const savedRecord = await saveProductionRecord(plan.productionRecord);
-  if (plan.printedLot) await saveSfgGood(plan.printedLot);
-  if (plan.outputBatch) await saveSfgGood(plan.outputBatch);
-  if (plan.parentLot) await saveSfgGood(plan.parentLot);
-  const childRolls = Array.isArray(plan.childInventoryRolls) ? plan.childInventoryRolls : [];
-  if (childRolls.length > 0 && typeof saveInventoryRoll === 'function') {
-    const existingSet = await resolveExistingChildRollBarcodes(childRolls, {
-      existingInventoryRolls,
-      resolveExistingRollBarcodes
-    });
-    for (const roll of childRolls) {
-      const codeKey = String(roll?.barcodeId || roll?.id || '').trim().toLowerCase();
-      const existsInDb = Boolean(codeKey && existingSet.has(codeKey));
-      await saveInventoryRoll(roll, { insertOnly: !existsInDb });
+  try {
+    if (plan.printedLot) await saveSfgGood(plan.printedLot);
+    if (plan.outputBatch) await saveSfgGood(plan.outputBatch);
+    if (plan.parentLot) await saveSfgGood(plan.parentLot);
+    const childRolls = Array.isArray(plan.childInventoryRolls) ? plan.childInventoryRolls : [];
+    const balanceRolls = Array.isArray(plan.balanceInventoryRolls) ? plan.balanceInventoryRolls : [];
+    if ((childRolls.length > 0 || balanceRolls.length > 0) && typeof saveInventoryRoll === 'function') {
+      const existingSet = await resolveExistingChildRollBarcodes(childRolls, {
+        existingInventoryRolls,
+        resolveExistingRollBarcodes
+      });
+      for (const roll of childRolls) {
+        const codeKey = String(roll?.barcodeId || roll?.id || '').trim().toLowerCase();
+        const existsInDb = Boolean(codeKey && existingSet.has(codeKey));
+        await saveInventoryRoll(roll, { insertOnly: !existsInDb });
+      }
+      // The ledger trigger may already have inserted the -BAL row at 0 m.
+      // Upsert stamps the leftover length onto that row.
+      for (const roll of balanceRolls) {
+        if (!(Number(roll.lengthMeters) > 0)) continue;
+        await saveInventoryRoll(roll, { insertOnly: false });
+      }
     }
+  } catch (error) {
+    const prior = previousRecord || plan.previousRecord;
+    if (prior && typeof saveProductionRecord === 'function') {
+      try {
+        await saveProductionRecord(prior);
+      } catch (restoreError) {
+        const restoreMessage = restoreError?.message || String(restoreError);
+        const wrapped = new Error(`${error?.message || 'The batch was not saved.'} Restoring the previous production record also failed: ${restoreMessage}`);
+        wrapped.cause = error;
+        throw wrapped;
+      }
+    }
+    throw error;
   }
   const warnings = Array.isArray(savedRecord?.consumptionWarnings) ? savedRecord.consumptionWarnings : [];
   return {

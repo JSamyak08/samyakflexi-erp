@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   planPrintingSfgLot,
+  planPrintedChildRollAvailability,
   isPrintedLotChild,
   omitPrintedLotChildren,
   printingSfgLotCode
@@ -67,4 +68,31 @@ test('child roll barcodes stay traceable and are omitted from the stock sum', ()
   assert.equal(isPrintedLotChild(laminated, rows), false);
   const visible = omitPrintedLotChildren([...rows, laminated]);
   assert.deepEqual(visible.map((row) => row.sfgBatchCode || row.barcodeId), ['SFG-LOT-ORD-1', 'SFG-OLD', 'SFG-BC-LAM-1']);
+});
+
+test('a used-up printed lot zeroes each child roll instead of leaving the full weight available', () => {
+  const lot = planPrintingSfgLot({
+    orderId: 'ORD-1',
+    outputRolls: [
+      { barcodeId: 'SFG-BC-1', netWeightKg: 30 },
+      { barcodeId: 'SFG-BC-2', netWeightKg: 20 }
+    ]
+  });
+  lot.consumedKg = 50;
+  lot.availableKg = 0;
+  lot.status = 'Fully Consumed';
+  const rolls = [
+    { barcodeId: 'SFG-BC-1', netWeightKg: 30, availableWeightKg: 30, status: 'In Stock (SFG)' },
+    { barcodeId: 'SFG-BC-2', netWeightKg: 20, availableWeightKg: 20, status: 'In Stock (SFG)' },
+    { barcodeId: 'FG-OTHER', netWeightKg: 8, availableWeightKg: 8, status: 'In Stock (FG)' }
+  ];
+  const next = planPrintedChildRollAvailability(lot, rolls);
+  assert.deepEqual(next.map((roll) => [roll.barcodeId, roll.availableWeightKg, roll.status]), [
+    ['SFG-BC-1', 0, 'Fully Consumed'],
+    ['SFG-BC-2', 0, 'Fully Consumed']
+  ]);
+  lot.availableKg = 25;
+  const partial = planPrintedChildRollAvailability(lot, rolls);
+  const available = partial.reduce((sum, roll) => sum + roll.availableWeightKg, 0);
+  assert.equal(available, 25);
 });

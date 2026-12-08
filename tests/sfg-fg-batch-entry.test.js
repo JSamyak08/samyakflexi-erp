@@ -1186,3 +1186,98 @@ test('ink shortfall blocks the save until an Admin confirms it', () => {
   }));
   assert.equal(accepted.ok, true, accepted.errors?.join('\n'));
 });
+
+test('adding a printing batch accumulates metres and gross without putting the total on the new roll', () => {
+  const plan = buildSfgFgBatchPlan(base({
+    actualMeters: 1000,
+    filmDensity: 1.4,
+    plainSettingKg: 0,
+    printingWastageKg: 0,
+    printingWasteMeters: 0,
+    inputRolls: [{ barcode: 'RM-BC-100', initialKg: 20, balanceLeftKg: 7, balanceLeftMeters: 800 }],
+    outputRolls: [{ barcodeId: 'SFG-PRN-NEW', grossWeightKg: 10, tareWeightKg: 0, netWeightKg: 10, lengthMeters: 99999 }],
+    existingRecord: {
+      id: 'PR-ORD-2026-153',
+      orderId: 'ORD-2026-153',
+      actualMetersPrinted: 5000,
+      qtyPrinting: 49.2,
+      qtyFirstPassL1: 49.2,
+      printedOutputKg: 49.2,
+      grossProductionKg: 49.2,
+      totalProductionQtyKg: 49.2,
+      sfgFgBatches: []
+    },
+    existingLot: {
+      id: 'lot-1',
+      sfgBatchCode: 'SFG-LOT-ORD-2026-153',
+      isPrintedLot: true,
+      orderId: 'ORD-2026-153',
+      jobCode: 'CYL-2026-232',
+      jobName: 'Darshan Milk Double Decker Inner',
+      totalNetKg: 49.2,
+      totalGrossKg: 49.2,
+      totalMeters: 5000,
+      consumedKg: 0,
+      availableKg: 49.2,
+      childRolls: [
+        { barcodeId: 'SFG-PRN-OLD', netWeightKg: 49.2, lengthMeters: 5000 }
+      ]
+    }
+  }));
+  assert.equal(plan.ok, true, plan.errors?.join('\n'));
+  assert.equal(plan.productionRecord.actualMetersPrinted, 6000);
+  assert.equal(plan.productionRecord.qtyFirstPassL1, 59.2);
+  assert.equal(plan.productionRecord.grossProductionKg, 59.2);
+  assert.equal(plan.productionRecord.sfgFgBatches.length, 1);
+  const added = plan.printedLot.childRolls.find((roll) => roll.barcodeId === 'SFG-PRN-NEW');
+  assert.equal(added.lengthMeters, 1000);
+  assert.equal(plan.childInventoryRolls.find((roll) => roll.barcodeId === 'SFG-PRN-NEW').lengthMeters, 1000);
+  assert.equal(plan.printedLot.totalMeters, 6000);
+  assert.equal(plan.balanceRolls[0].balanceMeters, 800);
+  assert.equal(plan.balanceInventoryRolls[0].lengthMeters, 800);
+  assert.equal(plan.balanceInventoryRolls[0].barcodeId, 'RM-BC-100-BAL');
+});
+
+test('a view-only save is rejected before any write, and a later failure restores the previous record', async () => {
+  const plan = buildSfgFgBatchPlan(base());
+  const calls = [];
+  await assert.rejects(
+    () => commitSfgFgBatch({
+      plan,
+      beforeWrite: () => { throw new Error('SFG / FG Store is view-only for this account.'); },
+      saveProductionRecord: async () => { calls.push('record'); },
+      saveSfgGood: async () => { calls.push('sfg'); }
+    }),
+    /view-only/
+  );
+  assert.deepEqual(calls, []);
+
+  const previous = { id: 'PR-ORD-2026-153', actualMetersPrinted: 4000 };
+  const restoring = buildSfgFgBatchPlan(base({ existingRecord: previous }));
+  const writes = [];
+  await assert.rejects(
+    () => commitSfgFgBatch({
+      plan: restoring,
+      previousRecord: previous,
+      saveProductionRecord: async (record) => { writes.push(record.actualMetersPrinted); },
+      saveSfgGood: async () => { throw new Error('SFG / FG Store is view-only for this account.'); }
+    }),
+    /view-only/
+  );
+  assert.deepEqual(writes, [restoring.productionRecord.actualMetersPrinted, 4000]);
+});
+
+test('opening-balance FG persists a barcode roll and keeps the roll metres', () => {
+  const plan = buildSfgFgBatchPlan(base({
+    mode: 'FG',
+    isOpeningBalance: true,
+    stageType: 'Slitted Rolls',
+    outputRolls: [{ barcodeId: 'FG-SLT-ORD-R01', grossWeightKg: 5, tareWeightKg: 0, netWeightKg: 5, lengthMeters: 595 }]
+  }));
+  assert.equal(plan.ok, true, plan.errors?.join('\n'));
+  assert.equal(plan.childInventoryRolls.length, 1);
+  assert.equal(plan.childInventoryRolls[0].barcodeId, 'FG-SLT-ORD-R01');
+  assert.equal(plan.childInventoryRolls[0].lengthMeters, 595);
+  assert.equal(plan.childInventoryRolls[0].netWeightKg, 5);
+  assert.equal(plan.childInventoryRolls[0].rollType, 'FG');
+});

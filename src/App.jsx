@@ -262,9 +262,10 @@ import {
   planPrintingFilmIssue,
   planLaminationFilmIssue,
   planSubstrateBalanceRolls,
-  substrateRollsFromLog
+  substrateRollsFromLog,
+  roundFilmKg
 } from './utils/printingFilmIssue';
-import { planPrintingSfgLot, printingSfgLotCode } from './utils/printingSfgLot';
+import { planPrintingSfgLot, planPrintedChildRollAvailability, printingSfgLotCode } from './utils/printingSfgLot';
 import { inheritBalanceDetails } from './utils/balanceRollDetails';
 import { buildConsumeStageUpdates, substrateBalanceLengthMeters } from './utils/consumeProductionSync';
 import { canSeeInkCosting, isInkCostItem } from './utils/inkCostVisibility';
@@ -552,6 +553,8 @@ export default function App() {
     };
   }, []);
 
+  const [isDataFetched, setIsDataFetched] = useState(false);
+
   // Sync URL path with auth state and deep links.
   // Recovery hashes and /reset-password stay put so the email link can finish.
   // A signed-out visit stores the page and returns there after sign-in.
@@ -589,6 +592,7 @@ export default function App() {
       return;
     }
     const route = getRouteFromUrl();
+    if (!isDataFetched) return;
     if (!route.unknown && !isTabAllowed(activeTab)) {
       const home = nextModuleForDeniedTab(rolePermissions, assignedRolesOf(currentUser), activeTab);
       if (home !== activeTab) {
@@ -597,7 +601,7 @@ export default function App() {
       }
     }
     if (!route.unknown) pushSlugState(activeTab, urlParams, true);
-  }, [isAuthenticated, currentUser, isAuthReady, activeTab]);
+  }, [isAuthenticated, currentUser, isAuthReady, activeTab, isDataFetched]);
 
   // Supabase is the store of record. Screens stay on the loader until that fetch finishes.
   const [orders, setOrders] = useState([]);
@@ -624,7 +628,6 @@ export default function App() {
   const [ordersLoading, setOrdersLoading] = useState(true);
   const [ordersError, setOrdersError] = useState(null);
   const [isDataLoading, setIsDataLoading] = useState(true);
-  const [isDataFetched, setIsDataFetched] = useState(false);
   const [deletingOrderId, setDeletingOrderId] = useState(null);
   const deletedOrderIdsRef = useRef(new Set());
   const ordersFetchVersion = useRef(0);
@@ -902,11 +905,12 @@ export default function App() {
 
   useEffect(() => {
     if (!isAuthReady || !isAuthenticated || !currentUser || typeof window === 'undefined') return;
+    if (!isDataFetched) return;
     if (isAuthCallbackLocation(window.location) || routeInfo.unknown) return;
     if (isTabAllowed(activeTab)) return;
     const home = nextModuleForDeniedTab(rolePermissions, currentUser, activeTab);
     if (home !== activeTab) handleTabChange(home);
-  }, [isAuthReady, isAuthenticated, currentUser, activeTab, rolePermissions, routeInfo.unknown]);
+  }, [isAuthReady, isAuthenticated, currentUser, activeTab, rolePermissions, routeInfo.unknown, isDataFetched]);
 
   const [isBarcodeScannerOpen, setIsBarcodeScannerOpen] = useState(false);
   const [bugReportOpen, setBugReportOpen] = useState(false);
@@ -2673,14 +2677,17 @@ export default function App() {
     }
   };
 
-  const handleSaveProductionRecord = async (newRecord) => {
+  const handleSaveProductionRecord = async (newRecord, options = {}) => {
     requireDatabaseConnection('save production record');
     const saveResult = await saveProductionRecordToSupabase(newRecord);
     const savedRecord = saveResult?.serverChecks
       ? { ...newRecord, serverChecks: saveResult.serverChecks }
       : newRecord;
 
-    setProductionRecords(prev => [savedRecord, ...prev.filter(r => r.orderId !== savedRecord.orderId)]);
+    const applyLocal = () => {
+      setProductionRecords(prev => [savedRecord, ...prev.filter(r => r.orderId !== savedRecord.orderId)]);
+    };
+    if (!options.deferState) applyLocal();
     logAudit('CREATE', 'Production Records', `Logged production record ${newRecord.id} for "${newRecord.jobName}" (Usable: ${newRecord.netUsableKg} kg, Wastage: ${newRecord.totalWastageKg} kg)`, newRecord.id);
     await syncRecordedWastage(newRecord);
 
@@ -2738,7 +2745,7 @@ export default function App() {
       fetchRecordBalanceRolls(newRecord.id),
       fetchRollConsumptionExceptions({ recordId: newRecord.id })
     ]);
-    return { balanceRolls, consumptionWarnings, serverChecks: savedRecord.serverChecks || null };
+    return { balanceRolls, consumptionWarnings, serverChecks: savedRecord.serverChecks || null, applyLocal: options.deferState ? applyLocal : null };
   };
 
   const handleApproveProductionRecord = async (recordId, adminName) => {
@@ -3475,7 +3482,7 @@ export default function App() {
 
     const actualMetersPrinted = parseFloat(endData.actualMetersPrinted) || parseFloat(order.targetMeters) || 0;
     const inkGsmInSpeed = Number.isFinite(parseFloat(endData.inkGsmInSpeed)) ? parseFloat(endData.inkGsmInSpeed) : null;
-    const printedOutputKg = parseFloat(endData.printedOutputKg) || parseFloat(order.printLayerNetKg || order.quantityKg || order.quantity || order.orderQtyKg || 0);
+    const printedOutputKg = roundFilmKg(parseFloat(endData.printedOutputKg) || parseFloat(order.printLayerNetKg || order.quantityKg || order.quantity || order.orderQtyKg || 0));
 
     let balanceRolls = [];
     let printedRolls = [];
@@ -5019,6 +5026,22 @@ export default function App() {
       }
       return [updatedSfgItem, ...prev];
     });
+
+    // Printed child rolls follow the lot. Leaving them at full weight double-counts SFG stock.
+    const childUpdates = planPrintedChildRollAvailability(updatedSfgItem, inventoryRolls);
+    for (const child of childUpdates) {
+      try {
+        await writeWithRetry(() => setInventoryRollAvailability(child.barcodeId || child.id, {
+          availableWeightKg: child.availableWeightKg,
+          status: child.status
+        }));
+        setInventoryRolls((prev) => prev.map((roll) => (
+          String(roll.barcodeId || roll.id) === String(child.barcodeId || child.id) ? { ...roll, ...child } : roll
+        )));
+      } catch (e) {
+        followUpFailures.push({ label: `printed roll ${child.barcodeId || child.id}`, error: e });
+      }
+    }
 
     // 2. Also synchronize deduction to inventory_rolls if this item is a roll
     const rollBarcode = updatedSfgItem.sfgBatchCode || updatedSfgItem.id;
@@ -6796,6 +6819,7 @@ export default function App() {
             onSaveProductionRecord={handleSaveProductionRecord}
             onRecordCorrected={handleProductionRecordCorrected}
             onSaveSFGGood={handleSaveSFGGood}
+            canEditStore={roleCanEditSfgStore(rolePermissions, assignedRolesOf(currentUser))}
             onApproveProductionRecord={handleApproveProductionRecord}
             onUpdateJobMaster={handleUpdateJobMaster}
             onUpdateCylinder={handleUpdateCylinder}
@@ -7007,6 +7031,7 @@ export default function App() {
             onUpdateInventoryRolls={handleUpdateInventoryRolls}
             onPatchInventoryRoll={handlePatchInventoryRollAvailability}
             onSaveSFGGood={handleSaveSFGGood}
+            sfgBatchAllowed={roleCanEditSfgStore(rolePermissions, assignedRolesOf(currentUser))}
             sfgGoods={sfgGoods}
             onInwardQcDeleted={handleInwardQcDeleted}
             onAddDispatchShipment={handleAddDispatchShipment}
@@ -7047,7 +7072,6 @@ export default function App() {
             onConsumeSFG={handleConsumeSFG}
             onDeleteSFGGood={handleDeleteSFGGood}
             onConsumptionReverted={refreshAfterConsumptionRevert}
-            canEditStore={roleCanEditSfgStore(rolePermissions, assignedRolesOf(currentUser))}
             canRevertConsumption={canRevertConsumption(currentUser)}
           />
         )}
