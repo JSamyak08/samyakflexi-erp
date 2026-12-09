@@ -347,7 +347,7 @@ function savedInwardTime(roll) {
  */
 export function withPrintedRollInwardDatetime(rolls, { plannedRolls = [], inventoryRolls = [], now } = {}) {
   const stamp = text(now) || new Date().toISOString();
-  return (Array.isArray(rolls) ? rolls : []).map((roll, index) => {
+  return (Array.isArray(rolls) ? rolls : []).map((roll) => {
     if (!roll || typeof roll !== 'object') return roll;
     if (savedInwardTime(roll)) return roll;
     const barcode = text(roll.barcodeId || roll.barcode || roll.id).toLowerCase();
@@ -358,7 +358,7 @@ export function withPrintedRollInwardDatetime(rolls, { plannedRolls = [], invent
     }) || (plannedRolls || []).find((item) => {
       const plannedNo = finite(item?.rollNo ?? item?.unitNo);
       return rollNo !== null && plannedNo !== null && plannedNo === rollNo;
-    }) || (plannedRolls || [])[index] || null;
+    }) || null;
     const inventory = barcode
       ? (inventoryRolls || []).find((item) => text(item?.barcodeId || item?.id).toLowerCase() === barcode)
       : null;

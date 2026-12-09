@@ -299,4 +299,10 @@ test('printed rolls from the press save keep an inward time from the plan, stock
     { barcodeId: 'SFG-BC-JOB-1', inwardDatetime: '2026-12-01T00:00:00.000Z' }
   ], { plannedRolls: planned, now: '2026-12-08T06:05:00.000Z' });
   assert.equal(kept[0].inwardDatetime, '2026-12-01T00:00:00.000Z');
+
+  // Positional mismatch when barcode and rollNo do not match must NOT copy plannedRolls[index]'s time
+  const noPositionalCopy = withPrintedRollInwardDatetime([
+    { barcodeId: 'SFG-BC-OTHER', rollNo: 9, netWeightKg: 12 }
+  ], { plannedRolls: planned, now: '2026-12-08T06:05:00.000Z' });
+  assert.equal(noPositionalCopy[0].inwardDatetime, '2026-12-08T06:05:00.000Z');
 });

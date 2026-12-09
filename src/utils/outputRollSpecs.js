@@ -13,6 +13,10 @@ import { finiteNumber, printLayerSpec } from './jobMasterGuardrails.js';
 const ROLL_PREFIX = /^roll\s*#\s*/i;
 const BLANK_TEXT = new Set(['', '-', 'not recorded', 'null', 'undefined']);
 
+export function isPrintingOutputStage(stage = '') {
+  return /(print|rotogravure)/i.test(text(stage));
+}
+
 function text(value) {
   if (value === null || value === undefined) return '';
   return String(value).trim();
@@ -100,7 +104,19 @@ function sameBarcode(row, barcode) {
   ].some((value) => codeKey(value) === key);
 }
 
-export function jobMasterOutputSpec(jobMaster) {
+export function maxNumericRollNo(rolls = []) {
+  return (Array.isArray(rolls) ? rolls : []).reduce((max, roll) => {
+    const stripped = stripRollNumberLabel(roll?.rollNo ?? roll?.unitNo);
+    if (!/^\d+$/.test(stripped)) return max;
+    const num = Number(stripped);
+    return Number.isSafeInteger(num) && num > max ? num : max;
+  }, 0);
+}
+
+export function jobMasterOutputSpec(jobMaster, stage = 'Printing') {
+  if (!isPrintingOutputStage(stage)) {
+    return { filmType: '', micron: null, widthMm: null };
+  }
   const layer = printLayerSpec(jobMaster);
   return {
     filmType: usefulText(layer?.filmType || jobMaster?.filmType || jobMaster?.printFilmType),
@@ -110,11 +126,14 @@ export function jobMasterOutputSpec(jobMaster) {
 }
 
 /**
- * Parent lot first. A blank or zero on the lot falls through to the job's
- * print layer. Unknown values stay empty so a later read can still fall back.
+ * Printing stage outputs inherit from the parent lot or job's print layer.
+ * Non-printing stages (Lamination, Slitting, Pouching) must not copy print film specs.
  */
-export function specsFromParentOrJob(parent, jobMaster) {
-  const job = jobMasterOutputSpec(jobMaster);
+export function specsFromParentOrJob(parent, jobMaster, stage = '') {
+  if (!isPrintingOutputStage(stage)) {
+    return { filmType: '', micron: null, widthMm: null };
+  }
+  const job = jobMasterOutputSpec(jobMaster, stage);
   return {
     filmType: firstText([parent?.filmType, job.filmType]),
     micron: firstMeasure([parent?.micron, job.micron]),
@@ -128,11 +147,24 @@ function stockForBarcode(barcode, { inventoryRolls = [], sfgGoods = [] } = {}) {
   return { sfg, inventory };
 }
 
+export function isPrintingOutputRoll(roll, { sfg = null, inventory = null } = {}) {
+  const stage = usefulText(roll?.stage);
+  if (stage) return isPrintingOutputStage(stage);
+  const rollType = codeKey(roll?.rollType);
+  const category = codeKey(roll?.category);
+  const barcode = outputRollBarcode(roll);
+  if (rollType === 'fg' || category.startsWith('finished') || /^fg-/i.test(barcode)) {
+    return false;
+  }
+  const stockStage = usefulText(sfg?.sfgType || sfg?.sfg_type || inventory?.sfgType || inventory?.sfg_type);
+  if (stockStage) return isPrintingOutputStage(stockStage);
+  return true;
+}
+
 /**
- * Saved values win. Missing film, size, or time comes from the matching
- * sfg_goods row, then inventory_rolls, then the job (and the record's saved
- * print film fields). A saved status is kept. A blank status may use the
- * live stock status. That does not change finished-goods classification.
+ * Saved values win. Missing film or size comes from stock or the job for
+ * Printing rolls only; non-printing rolls never fall back to print film.
+ * Missing inward times come from matching stock rows for all stages.
  */
 export function resolveOutputRollView(roll, {
   inventoryRolls = [],
@@ -143,29 +175,38 @@ export function resolveOutputRollView(roll, {
 } = {}) {
   const source = roll && typeof roll === 'object' ? roll : {};
   const { sfg, inventory } = stockForBarcode(outputRollBarcode(source), { inventoryRolls, sfgGoods });
-  const job = jobMasterOutputSpec(jobMaster);
-  const printFilm = recordPrint && typeof recordPrint === 'object' ? recordPrint : {};
-  const filmType = firstText([
-    source.filmType,
-    sfg?.filmType,
-    inventory?.filmType,
-    job.filmType,
-    printFilm.filmType
-  ]);
-  const micron = firstMeasure([
-    source.micron,
-    sfg?.micron,
-    inventory?.micron,
-    job.micron,
-    printFilm.micron
-  ]);
-  const widthMm = firstMeasure([
-    source.widthMm,
-    sfg?.widthMm,
-    inventory?.widthMm,
-    job.widthMm,
-    printFilm.widthMm
-  ]);
+  const allowPrintSpecFallback = isPrintingOutputRoll(source, { sfg, inventory });
+  const job = allowPrintSpecFallback
+    ? jobMasterOutputSpec(jobMaster, usefulText(source.stage) || 'Printing')
+    : { filmType: '', micron: null, widthMm: null };
+  const printFilm = allowPrintSpecFallback && recordPrint && typeof recordPrint === 'object' ? recordPrint : {};
+  const filmType = allowPrintSpecFallback
+    ? firstText([
+      source.filmType,
+      sfg?.filmType,
+      inventory?.filmType,
+      job.filmType,
+      printFilm.filmType
+    ])
+    : firstText([source.filmType]);
+  const micron = allowPrintSpecFallback
+    ? firstMeasure([
+      source.micron,
+      sfg?.micron,
+      inventory?.micron,
+      job.micron,
+      printFilm.micron
+    ])
+    : firstMeasure([source.micron]);
+  const widthMm = allowPrintSpecFallback
+    ? firstMeasure([
+      source.widthMm,
+      sfg?.widthMm,
+      inventory?.widthMm,
+      job.widthMm,
+      printFilm.widthMm
+    ])
+    : firstMeasure([source.widthMm]);
   const inwardDatetime = firstTime([
     source.inwardDatetime,
     source.inward_datetime,
@@ -198,6 +239,7 @@ export function buildConsumeProductionOutputRoll({
   barcode,
   roll = {},
   index = 0,
+  existingRolls = null,
   existingCount = 0,
   stage = '',
   parentItem = null,
@@ -212,11 +254,14 @@ export function buildConsumeProductionOutputRoll({
   netWeightKg,
   parentSfgBatchCode = ''
 } = {}) {
-  const spec = specsFromParentOrJob(parentItem, jobMaster);
+  const spec = specsFromParentOrJob(parentItem, jobMaster, stage);
   const stamp = usefulText(createdAt) || new Date().toISOString();
+  const baseRollNo = Array.isArray(existingRolls)
+    ? maxNumericRollNo(existingRolls)
+    : (Number(existingCount) || 0);
   const net = Number(netWeightKg) || 0;
   const entry = {
-    rollNo: (Number(existingCount) || 0) + (Number(index) || 0) + 1,
+    rollNo: baseRollNo + (Number(index) || 0) + 1,
     rollId: barcode,
     barcodeId: barcode,
     grossWeightKg,

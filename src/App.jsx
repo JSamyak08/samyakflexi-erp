@@ -3533,8 +3533,6 @@ export default function App() {
       consumedRolls = Array.isArray(saved?.consumedRolls) ? saved.consumedRolls : [];
       if (printedRolls.length) {
         endData.rollsBreakdown = printedRolls;
-      } else if (plannedRolls.length) {
-        endData.rollsBreakdown = withPrintedRollInwardDatetime(plannedRolls, { inventoryRolls, now: endIso });
       }
       updatedOrder = applyPrintRunResult({
         ...order,
@@ -5227,7 +5225,7 @@ export default function App() {
     }).jobMaster;
     const recordedAt = new Date().toISOString();
     if (multiOutputs) {
-      multiOutputs.forEach((roll, idx) => {
+      multiOutputs.forEach((roll) => {
         const rollNet = Number(roll.netWeightKg) || 0;
         const rollBarcode = roll.barcode;
         if (!(rollNet > 0) || !rollBarcode) return;
@@ -5235,8 +5233,8 @@ export default function App() {
         newOutputRolls.push(buildConsumeProductionOutputRoll({
           barcode: rollBarcode,
           roll,
-          index: idx,
-          existingCount: currentOutputRolls.length,
+          index: 0,
+          existingRolls: newOutputRolls,
           stage,
           parentItem: updatedSfgItem,
           jobMaster: parentJobMaster,
@@ -5256,7 +5254,7 @@ export default function App() {
         barcode: finalOutBarcode,
         roll: outRoll || {},
         index: 0,
-        existingCount: currentOutputRolls.length,
+        existingRolls: currentOutputRolls,
         stage,
         parentItem: updatedSfgItem,
         jobMaster: parentJobMaster,

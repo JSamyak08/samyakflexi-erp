@@ -111,6 +111,7 @@ import { canSeeWastageAllowances } from '../utils/wastageAllowances';
 import { userHasAnyRole } from '../assignedRoles';
 import { canShowAdminClose, ORDER_CLOSE_DISPATCH_PCT, promptAdminCloseOrder } from '../utils/orderAutoClose';
 import { cleanOrderIdToken, findOrderByRecordStrict, recordBelongsToOrder } from '../utils/jobRouting';
+import { readablePlantDate } from '../utils/barcodeMaterialTrace';
 import { resolveOutputRollView } from '../utils/outputRollSpecs';
 
 function measureInputValue(value, fallback) {
@@ -3404,7 +3405,7 @@ export default function ProductionRecordManagement({
                                   {r.locationBay || r.storageBay || r.nextProcess || (isFG ? 'FG Warehouse' : 'SFG Store (Pre-Lamination)')}
                                 </span>
                               </td>
-                              <td style={{ fontSize: '0.74rem', color: '#64748b' }}>{view.inwardDatetime || NOT_RECORDED}</td>
+                              <td style={{ fontSize: '0.74rem', color: '#64748b' }}>{readablePlantDate(view.inwardDatetime) || NOT_RECORDED}</td>
                             </tr>
                           );
                         })}

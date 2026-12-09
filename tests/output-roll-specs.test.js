@@ -27,11 +27,11 @@ test('a stored Roll # prefix is stripped, including a doubled label', () => {
   assert.equal(displayRollNumber({}, 2), '3');
 });
 
-test('consume output rolls take specs from the parent lot, then the job master, and store a numeric roll number', () => {
-  const fromParent = buildConsumeProductionOutputRoll({
+test('consume output rolls skip print film specs for non-printing stages and keep max numeric rollNo + 1', () => {
+  const fromLamination = buildConsumeProductionOutputRoll({
     barcode: 'SFG-BC-ORD2026290-1111',
     index: 2,
-    existingCount: 2,
+    existingRolls: [{ rollNo: 2, barcodeId: 'SFG-PREV-1' }],
     stage: 'Lamination (Pass 1)',
     parentItem: { filmType: 'METPET', micron: 12, widthMm: 520, sfgBatchCode: 'SFG-LOT-1' },
     jobMaster,
@@ -42,21 +42,22 @@ test('consume output rolls take specs from the parent lot, then the job master, 
     tareWeightKg: 0.4,
     parentSfgBatchCode: 'SFG-LOT-1'
   });
-  assert.equal(fromParent.rollNo, 5);
-  assert.equal(typeof fromParent.rollNo, 'number');
-  assert.equal(fromParent.filmType, 'METPET');
-  assert.equal(fromParent.micron, 12);
-  assert.equal(fromParent.widthMm, 520);
-  assert.equal(fromParent.inwardDatetime, '2026-12-08T10:00:00.000Z');
-  assert.equal(fromParent.status, 'In Stock (SFG)');
-  assert.doesNotMatch(JSON.stringify(fromParent), /Roll #/);
+  assert.equal(fromLamination.rollNo, 5);
+  assert.equal(typeof fromLamination.rollNo, 'number');
+  assert.equal(fromLamination.filmType, undefined);
+  assert.equal(fromLamination.micron, undefined);
+  assert.equal(fromLamination.widthMm, undefined);
+  assert.equal(fromLamination.inwardDatetime, '2026-12-08T10:00:00.000Z');
+  assert.equal(fromLamination.status, 'In Stock (SFG)');
+  assert.doesNotMatch(JSON.stringify(fromLamination), /Roll #/);
 
-  const fromJob = buildConsumeProductionOutputRoll({
+  // Gaps in existing rollNo (e.g. roll 1 removed, roll 3 remains) must yield 4 instead of length+1 (2)
+  const fromSlitting = buildConsumeProductionOutputRoll({
     barcode: 'FG-BC-ORD2026290-2222',
     index: 0,
-    existingCount: 7,
+    existingRolls: [{ rollNo: 'Roll #3', barcodeId: 'FG-PREV-3' }],
     stage: 'Slitting & Rewinding',
-    parentItem: { filmType: '', micron: 0, widthMm: null },
+    parentItem: { filmType: 'PET', micron: 12, widthMm: 610 },
     jobMaster,
     createdAt: '2026-12-08T11:00:00.000Z',
     isFg: true,
@@ -64,16 +65,24 @@ test('consume output rolls take specs from the parent lot, then the job master, 
     grossWeightKg: 8,
     tareWeightKg: 0
   });
-  assert.equal(fromJob.rollNo, 8);
-  assert.equal(fromJob.filmType, 'PET');
-  assert.equal(fromJob.micron, 12);
-  assert.equal(fromJob.widthMm, 610);
-  assert.equal(fromJob.status, 'Ready for Dispatch');
-  assert.equal(fromJob.rollType, 'FG');
-  assert.equal(specsFromParentOrJob({ filmType: 'BOPP', micron: 20, widthMm: 700 }, jobMaster).filmType, 'BOPP');
+  assert.equal(fromSlitting.rollNo, 4);
+  assert.equal(fromSlitting.filmType, undefined);
+  assert.equal(fromSlitting.micron, undefined);
+  assert.equal(fromSlitting.widthMm, undefined);
+  assert.equal(fromSlitting.status, 'Ready for Dispatch');
+  assert.equal(fromSlitting.rollType, 'FG');
+
+  // Non-printing stages never inherit specs via specsFromParentOrJob; Printing retains them
+  assert.deepEqual(specsFromParentOrJob({ filmType: 'BOPP', micron: 20, widthMm: 700 }, jobMaster, 'Lamination (Pass 1)'), {
+    filmType: '',
+    micron: null,
+    widthMm: null
+  });
+  assert.equal(specsFromParentOrJob({ filmType: 'BOPP', micron: 20, widthMm: 700 }, jobMaster, 'Printing').filmType, 'BOPP');
+  assert.equal(specsFromParentOrJob({}, jobMaster, 'Printing').filmType, 'PET');
 });
 
-test('the table falls back to sfg stock, then inventory, then the job, and keeps a saved status', () => {
+test('the table falls back only for Printing rolls, leaves non-printing specs blank, and keeps a saved status', () => {
   const laminated = resolveOutputRollView({
     rollNo: 'Roll #Roll #3',
     barcodeId: 'SFG-BC-ORD2026290-1111',
@@ -97,12 +106,13 @@ test('the table falls back to sfg stock, then inventory, then the job, and keeps
       inwardDatetime: '2026-12-01T09:00:00.000Z',
       status: 'Fully Consumed'
     }],
-    jobMaster
+    jobMaster,
+    recordPrint: { filmType: 'NYLON', micron: 15, widthMm: 800 }
   });
   assert.equal(laminated.rollNoLabel, '3');
-  assert.equal(laminated.filmType, 'PET');
-  assert.equal(laminated.micron, 12);
-  assert.equal(laminated.widthMm, 610);
+  assert.equal(laminated.filmType, '');
+  assert.equal(laminated.micron, null);
+  assert.equal(laminated.widthMm, null);
   assert.equal(laminated.inwardDatetime, '2026-12-01T09:00:00.000Z');
   assert.equal(laminated.status, 'In Stock (SFG)');
 
@@ -126,7 +136,7 @@ test('the table falls back to sfg stock, then inventory, then the job, and keeps
   assert.equal(printed.inwardDatetime, '2026-11-20T04:15:00.000Z');
   assert.equal(printed.status, 'In Stock');
 
-  const fromInventory = resolveOutputRollView({
+  const laminatedFg = resolveOutputRollView({
     barcodeId: 'FG-BC-1',
     rollNo: 'Roll #9'
   }, {
@@ -140,11 +150,11 @@ test('the table falls back to sfg stock, then inventory, then the job, and keeps
     }],
     jobMaster
   });
-  assert.equal(fromInventory.filmType, 'CPP');
-  assert.equal(fromInventory.micron, 25);
-  assert.equal(fromInventory.widthMm, 400);
-  assert.equal(fromInventory.inwardDatetime, '2026-10-02T01:00:00.000Z');
-  assert.equal(fromInventory.status, 'Ready for Dispatch');
+  assert.equal(laminatedFg.filmType, '');
+  assert.equal(laminatedFg.micron, null);
+  assert.equal(laminatedFg.widthMm, null);
+  assert.equal(laminatedFg.inwardDatetime, '2026-10-02T01:00:00.000Z');
+  assert.equal(laminatedFg.status, 'Ready for Dispatch');
 
   const fromJob = resolveOutputRollView({ barcodeId: 'SFG-BC-UNKNOWN', rollNo: 2 }, {
     jobMaster,
@@ -175,7 +185,7 @@ test('the table falls back to sfg stock, then inventory, then the job, and keeps
   assert.equal(zeroIsMissing.widthMm, 610);
 });
 
-test('an SFG or FG batch output roll stores the job film, a numeric roll number, and an inward time', () => {
+test('an SFG or FG batch output roll stores ISO inward time from now(), preserves re-saved batch rollNos, and skips print specs for non-printing', () => {
   const plan = buildSfgFgBatchPlan({
     mode: 'SFG',
     stageType: 'Printed Rolls',
@@ -231,8 +241,83 @@ test('an SFG or FG batch output roll stores the job film, a numeric roll number,
   assert.equal(saved.filmType, 'PET');
   assert.equal(saved.micron, 10);
   assert.equal(saved.widthMm, 910);
-  assert.equal(saved.inwardDatetime, '2026-11-18');
+  const expectedIsoNow = new Date(1794832369356).toISOString();
+  assert.equal(saved.inwardDatetime, expectedIsoNow);
   assert.equal(plan.productionRecord.rollsBreakdown, plan.productionRecord.outputRolls);
-  assert.equal(plan.childInventoryRolls[0].inwardDatetime, '2026-11-18');
+  assert.equal(plan.childInventoryRolls[0].inwardDatetime, expectedIsoNow);
   assert.equal(plan.childInventoryRolls[0].filmType, 'PET');
+
+  // Re-saving Batch A after Batch B preserves Batch A rollNos, assigns max + 1 to new rolls, and skips filmType/micron/widthMm for non-printing stages
+  const lamResave = buildSfgFgBatchPlan({
+    mode: 'SFG',
+    stageType: 'Laminated Rolls (First Pass) for Roll Form',
+    batchCode: 'SFG-LAM-A',
+    orderId: 'ORD-2026-153',
+    jobName: 'Darshan Milk',
+    jobCode: 'CYL-2026-232',
+    clientName: 'Nyra',
+    filmType: 'PET',
+    micron: 10,
+    widthMm: 910,
+    machineName: 'Lam 1',
+    operatorName: 'Ravi',
+    shift: 'Day Shift (8 AM - 8 PM)',
+    storageBay: 'SFG Bay 2',
+    productionDate: '2026-11-18',
+    now: 1794832999000,
+    parentBarcode: 'SFG-LOT-ORD-2026-153',
+    parentConsumedKg: 40,
+    stageMeters: 3000,
+    laminationWasteMeters: 50,
+    laminationPlainWastageKg: 0,
+    laminateWastageKg: 0,
+    adhesiveKg: 2,
+    adhesiveGsm: 2,
+    adhesiveItemId: 'ITEM-ADH',
+    substrateRolls: [{ barcode: 'RM-BOPP-2', consumedKg: 20, initialKg: 100, balanceLeftKg: 80, balanceMeters: 4000 }],
+    outputRolls: [
+      { barcodeId: 'SFG-LAM-A-R1', grossWeightKg: 30, tareWeightKg: 0, netWeightKg: 30, lengthMeters: 1500 },
+      { barcodeId: 'SFG-LAM-A-R2', grossWeightKg: 30, tareWeightKg: 0, netWeightKg: 30, lengthMeters: 1500 }
+    ],
+    inventory: [
+      { id: 'ITEM-ADH', itemCode: 'ADH-1', itemName: 'PU Adhesive', category: 'Adhesives', availableQtyKg: 50 }
+    ],
+    inventoryRolls: [{
+      barcodeId: 'RM-BOPP-2',
+      itemId: 'ITEM-BOPP',
+      filmType: 'BOPP',
+      micron: 20,
+      widthMm: 910,
+      availableWeightKg: 100,
+      netWeightKg: 100,
+      lengthMeters: 5000
+    }],
+    sfgGoods: [{
+      sfgBatchCode: 'SFG-LOT-ORD-2026-153',
+      orderId: 'ORD-2026-153',
+      availableKg: 100,
+      totalNetKg: 100
+    }],
+    existingRecord: {
+      id: 'PR-ORD-2026-153',
+      orderId: 'ORD-2026-153',
+      sfgFgBatches: [
+        { batchCode: 'SFG-LAM-A', process: 'lamination-1', netKg: 30, meters: 1500 },
+        { batchCode: 'SFG-LAM-B', process: 'lamination-1', netKg: 25, meters: 1200 }
+      ],
+      outputRolls: [
+        { batchCode: 'SFG-LAM-A', rollNo: 1, barcodeId: 'SFG-LAM-A-R1', netWeightKg: 30 },
+        { batchCode: 'SFG-LAM-B', rollNo: 2, barcodeId: 'SFG-LAM-B-R1', netWeightKg: 25 }
+      ]
+    }
+  });
+  assert.equal(lamResave.ok, true, (lamResave.errors || []).join('\n'));
+  assert.deepEqual(
+    lamResave.productionRecord.outputRolls.map((r) => [r.barcodeId, r.rollNo, r.filmType, r.micron, r.widthMm]),
+    [
+      ['SFG-LAM-B-R1', 2, undefined, undefined, undefined],
+      ['SFG-LAM-A-R1', 1, undefined, undefined, undefined],
+      ['SFG-LAM-A-R2', 3, undefined, undefined, undefined]
+    ]
+  );
 });
