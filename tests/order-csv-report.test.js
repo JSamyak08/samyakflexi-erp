@@ -400,7 +400,7 @@ test('the order screen downloads the filtered list and stays behind the orders p
   assert.match(app, /activeTab === 'orders'/);
   assert.match(app, /isTabAllowed\('orders'\)/);
   assert.match(app, /<LockIcon /);
-  assert.match(app, /\n  Lock as LockIcon,\n/);
+  assert.match(app, /\n {2}Lock as LockIcon,\n/);
   assert.doesNotMatch(app, /<Lock[\s/>]/);
   assert.equal(DEFAULT_ROLE_PERMISSIONS.Admin.orders, true);
   assert.equal(DEFAULT_ROLE_PERMISSIONS['Sales Manager'].orders, true);
