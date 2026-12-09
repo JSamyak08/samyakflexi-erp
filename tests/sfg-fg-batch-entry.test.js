@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import React from 'react';
@@ -493,9 +493,22 @@ test('opening balance hides the process record and skips film, parent, ink, adhe
   assert.match(modal, /data-testid="sfg-process-record"/);
 });
 
+const openHandlesToClose = new Set();
+after(async () => {
+  for (const resource of openHandlesToClose) {
+    try {
+      await resource?.close?.();
+    } catch {
+      // ignore cleanup errors on already-closed test resources
+    }
+  }
+  openHandlesToClose.clear();
+});
+
 test('the opening-balance toggle hides the process record on the Add Batch form', async () => {
   const { Window } = await import('happy-dom');
   const win = new Window({ url: 'http://localhost/sfg-store' });
+  openHandlesToClose.add(win);
   const previous = {
     window: globalThis.window,
     document: globalThis.document,
@@ -587,6 +600,8 @@ test('the opening-balance toggle hides the process record on the Add Batch form'
     assert.equal(marked.openingBalanceEnteredAt, '2026-11-18T08:30:00.000Z');
   } finally {
     await server.close();
+    await win.close();
+    openHandlesToClose.delete(win);
     globalThis.window = previous.window;
     globalThis.document = previous.document;
     globalThis.HTMLElement = previous.HTMLElement;
