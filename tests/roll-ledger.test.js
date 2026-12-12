@@ -274,3 +274,41 @@ test('direct slitting fully consumed parent roll (0 balance) outputs consumed we
   assert.match(issue.notes, /Input: 357.88 kg/);
   assert.match(issue.notes, /Fully consumed/);
 });
+
+test('roll_transfer entries render as Balance roll transfer with 0 inward/outward and unchanged stock totals', () => {
+  const mapped = mapRollLedgerRow({
+    id: 'transfer:ORD-2026-255:rm-100-bal',
+    entry_kind: 'roll_transfer',
+    barcode: 'RM-100-BAL',
+    qty_kg: '54.23',
+    applied_stock_kg: '0',
+    order_id: 'ORD-2026-255',
+    job_name: 'Job 255',
+    stage: 'Printing',
+    record_payload: {
+      fromOrderId: 'ORD-2026-232',
+      toOrderId: 'ORD-2026-255'
+    },
+    occurred_at: '2026-12-09T05:00:00.000Z'
+  });
+  assert.equal(mapped.entryKind, 'roll_transfer');
+  assert.deepEqual(mapped.recordPayload, {
+    fromOrderId: 'ORD-2026-232',
+    toOrderId: 'ORD-2026-255'
+  });
+
+  const lines = rollLedgerTransactions([mapped]);
+  assert.equal(lines.length, 1);
+  const transfer = lines[0];
+  assert.equal(transfer.category, 'transfer');
+  assert.equal(transfer.type, 'Balance roll transfer');
+  assert.equal(transfer.inwardQtyKg, 0);
+  assert.equal(transfer.outwardQtyKg, 0);
+  assert.equal(transfer.adjQtyKg, 0);
+  assert.equal(transfer.totalValue, 0);
+  assert.match(transfer.subParty, /ORD-2026-232/);
+  assert.match(transfer.subParty, /ORD-2026-255/);
+  assert.match(transfer.notes, /54\.23 kg/);
+  assert.match(transfer.notes, /ORD-2026-232/);
+  assert.match(transfer.notes, /ORD-2026-255/);
+});

@@ -67,7 +67,8 @@ export function mapRollLedgerRow(row) {
     parentNetKg: Number(row.parent_net_kg ?? row.parentNetKg ?? row.originalNetWeightKg) || 0,
     parentInwardAt: row.parent_inward_at || row.parentInwardAt || row.parentInwardDatetime || null,
     micron: row.micron,
-    widthMm: row.width_mm ?? row.widthMm
+    widthMm: row.width_mm ?? row.widthMm,
+    recordPayload: row.record_payload || row.recordPayload || null
   };
 }
 
@@ -258,6 +259,31 @@ export function rollLedgerTransactions(entries, rolls = []) {
             ? `Leftover balance returned: ${balanceKg} kg (${matchingBalance?.barcode || entry.balanceBarcode || 'balance roll'}).`
             : 'Fully consumed in slitting.',
           convId ? `Slitting Ref: ${convId}.` : ''
+        ].filter(Boolean).join(' ')
+      }];
+    }
+
+    if (entry.entryKind === 'roll_transfer') {
+      const payload = entry.recordPayload || entry.record_payload || {};
+      const fromOrder = String(payload.fromOrderId || payload.from_order_id || '').trim();
+      const toOrder = String(payload.toOrderId || payload.to_order_id || link.orderId || '').trim();
+      const transferKg = Number(entry.qtyKg ?? entry.qty_kg ?? payload.qtyKg ?? payload.qty_kg) || 0;
+      const transferRoute = [
+        fromOrder ? `From ${fromOrder}` : '',
+        toOrder ? `to ${toOrder}` : ''
+      ].filter(Boolean).join(' ');
+      return [{
+        ...common,
+        txId: entry.id,
+        category: 'transfer',
+        type: 'Balance roll transfer',
+        inwardQtyKg: 0,
+        outwardQtyKg: 0,
+        status: 'Transferred',
+        subParty: transferRoute || link.label || 'Balance roll transfer',
+        notes: [
+          `Balance roll ${entry.barcode || ''} transferred${transferRoute ? ` (${transferRoute})` : ''}: ${transferKg} kg.`,
+          'Item stock totals unchanged.'
         ].filter(Boolean).join(' ')
       }];
     }

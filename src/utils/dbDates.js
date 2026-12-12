@@ -142,16 +142,24 @@ function isIsoLike(value) {
   return /^\d{4}-\d{2}-\d{2}/.test(value);
 }
 
+/** Normalize a short numeric timezone offset (e.g. +05 -> +05:00) only when a time part is present. */
+export function normalizeShortTimezoneOffset(value) {
+  const text = String(value ?? '').trim();
+  const hasTimePart = (text.includes('T') || text.includes(' ')) && text.includes(':');
+  return hasTimePart ? text.replace(/([+-]\d{2})$/, '$1:00') : text;
+}
+
 /** Locale text for the screen. Strings that are already display text are left as stored. */
 export function formatPlantDateTime(value) {
   if (value === undefined || value === null || value === '') return '';
   const text = String(value).trim();
   if (!isIsoLike(text)) return text;
   const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(text);
+  const normalized = normalizeShortTimezoneOffset(text);
   const parsed = new Date(
     dateOnly
       ? `${text}T12:00:00${PLANT_OFFSET}`
-      : (text.includes('T') || text.includes(' ') ? text : `${text}T00:00:00${PLANT_OFFSET}`)
+      : (normalized.includes('T') || normalized.includes(' ') ? normalized : `${normalized}T00:00:00${PLANT_OFFSET}`)
   );
   if (Number.isNaN(parsed.getTime())) return text;
   if (dateOnly) {

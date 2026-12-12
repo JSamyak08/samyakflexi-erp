@@ -6,6 +6,7 @@ import {
   formatPlantDate,
   formatPlantDateTime,
   inventoryRollDateFields,
+  normalizeShortTimezoneOffset,
   toDatabaseDate,
   toDatabaseTimestamp
 } from '../src/utils/dbDates.js';
@@ -46,6 +47,23 @@ test('display formatting is applied to ISO values and leaves stored display text
   assert.match(formatPlantDateTime('2026-10-26T09:13:00.000Z'), /26 Oct 2026/i);
   assert.match(formatPlantDateTime('2026-10-26T09:13:00.000Z'), /2:43/i);
   assert.equal(formatPlantDateTime('2026-10-26'), '26 Oct 2026');
+  assert.equal(`${formatPlantDateTime('2026-12-01T08:30:00+00')} IST`, '1 Dec 2026, 2:00 pm IST');
+
+  // Short-offset normalization must ignore date-only strings and fix HH:MM[+-]HH timestamps
+  assert.equal(normalizeShortTimezoneOffset('2026-12-09'), '2026-12-09');
+  assert.equal(formatPlantDateTime('2026-12-09'), '9 Dec 2026');
+  assert.equal(normalizeShortTimezoneOffset('2026-12-09 10:15:00+05'), '2026-12-09 10:15:00+05:00');
+  assert.equal(normalizeShortTimezoneOffset('2026-12-09T04:45:00-03'), '2026-12-09T04:45:00-03:00');
+  assert.equal(`${formatPlantDateTime('2026-12-09 10:15:00+05')} IST`, '9 Dec 2026, 10:45 am IST');
+  assert.equal(`${formatPlantDateTime('2026-12-09T04:45:00-03')} IST`, '9 Dec 2026, 1:15 pm IST');
+
+  // Inward UTC timestamp must convert to Asia/Kolkata (+05:30), never UTC + "IST"
+  assert.equal(
+    new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })
+      .format(new Date('2026-12-08T11:12:00Z')),
+    '16:42'
+  );
+  assert.equal(`${formatPlantDateTime('2026-12-08T11:12:00Z')} IST`, '8 Dec 2026, 4:42 pm IST');
 });
 
 test('the ended print run balance roll is stored with a database timestamp', () => {
