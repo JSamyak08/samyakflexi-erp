@@ -16,6 +16,7 @@
 import { planPrintingSfgLot, printingSfgLotCode } from './printingSfgLot.js';
 import { roundFilmKg } from './printingFilmIssue.js';
 import { filmOnlyMeters, checkMetersVariance } from './filmMeters.js';
+import { isPrintingOutputStage } from './outputRollSpecs.js';
 
 export const LEDGER_SOURCE = 'sfg-fg-batch';
 
@@ -894,14 +895,13 @@ function mergeOutputHistory(existingRolls, outputs, batchCode, isFG, spec = {}) 
     return num !== null && num > max ? num : max;
   }, 0);
   const recordedAt = text(spec.recordedAt) || new Date().toISOString();
-  const isPrinting = spec.process === 'printing' || /(print|rotogravure)/i.test(text(spec.stage));
+  const isPrinting = spec.process === 'printing' || isPrintingOutputStage(spec.stage);
   const filmType = isPrinting ? text(spec.filmType) : '';
   const micron = isPrinting ? kg(spec.micron) : null;
   const widthMm = isPrinting ? kg(spec.widthMm) : null;
   return kept.concat(outputs.map((roll) => {
     const code = text(roll?.barcodeId || roll?.barcode || roll?.rollId || roll?.id).toLowerCase();
-    const preservedRollNo = numericRollNo(roll?.rollNo ?? roll?.unitNo)
-      ?? (code ? (priorByCode.get(code) ?? null) : null);
+    const preservedRollNo = code ? (priorByCode.get(code) ?? null) : null;
     let assignedRollNo = preservedRollNo;
     if (assignedRollNo == null) {
       nextSeq += 1;

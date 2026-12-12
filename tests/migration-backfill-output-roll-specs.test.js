@@ -9,19 +9,15 @@ const migrationFiles = fs.readdirSync(migrationsDir)
   .sort();
 
 const backfillSql = fs.readFileSync(
-  new URL('../supabase/migrations/20261208143000_backfill_output_roll_specs.sql', import.meta.url),
-  'utf8'
-);
-const trgLedgerSql = fs.readFileSync(
-  new URL('../supabase/migrations/20261208144000_trg_production_record_roll_ledger_sfg_only.sql', import.meta.url),
+  new URL('../supabase/migrations/20261209110000_backfill_output_roll_specs.sql', import.meta.url),
   'utf8'
 );
 const dryRunSql = fs.readFileSync(
-  new URL('../supabase/manual/20261208143000_backfill_output_roll_specs_dry_run.sql', import.meta.url),
+  new URL('../supabase/manual/20261209110000_backfill_output_roll_specs_dry_run.sql', import.meta.url),
   'utf8'
 );
 
-async function createRealSchemaDb({ upToInclusive = '20261208120000' } = {}) {
+async function createRealSchemaDb({ upToInclusive = '20261209100000' } = {}) {
   const db = new PGlite();
   await db.exec(`
     CREATE SCHEMA IF NOT EXISTS auth;
@@ -70,29 +66,45 @@ async function createRealSchemaDb({ upToInclusive = '20261208120000' } = {}) {
   return db;
 }
 
-test('backfill SQL safety guards, helper cleanup, non-printing skip, trigger disable, and self-contained dry run', () => {
+test('backfill SQL has no transaction/trigger disable wrappers, requires 20261209090000, and dry run uses pg_temp ending with SELECT', () => {
   assert.doesNotMatch(backfillSql, /eamstsaqkbeiywfaanhi/);
   assert.doesNotMatch(backfillSql, /DROP\s+(TABLE|TRIGGER|VIEW)/i);
-  assert.match(backfillSql, /ALTER TABLE public\.production_records DISABLE TRIGGER production_record_roll_ledger/);
-  assert.match(backfillSql, /ALTER TABLE public\.production_records ENABLE TRIGGER production_record_roll_ledger/);
+  assert.doesNotMatch(backfillSql, /^\s*(BEGIN|COMMIT);/im);
+  assert.doesNotMatch(backfillSql, /DISABLE\s+TRIGGER/i);
+  assert.doesNotMatch(backfillSql, /ENABLE\s+TRIGGER/i);
+  assert.match(backfillSql, /Apply 20261209090000_stop_bal_roll_rehome first/);
+  assert.match(backfillSql, /\^\(printing\|printed\|print run\|rotogravure\)/);
+  assert.match(backfillSql, /\^SFG-PRN-/);
   assert.match(backfillSql, /DROP FUNCTION IF EXISTS private\.fill_output_roll_specs/);
   assert.match(backfillSql, /ORDER BY s\.created_at DESC NULLS LAST/);
   assert.match(backfillSql, /ORDER BY i\.inward_datetime DESC NULLS LAST/);
   assert.match(backfillSql, /to_char\(v_inward AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS\.MS"Z"'\)/);
   assert.match(backfillSql, /UPDATE public\.production_records/);
   assert.doesNotMatch(backfillSql, /UPDATE public\.(sfg_goods|inventory_rolls|orders)/);
+
   assert.doesNotMatch(dryRunSql, /UPDATE\s+public/i);
-  assert.match(dryRunSql, /^\s*BEGIN;/m);
-  assert.match(dryRunSql, /ROLLBACK;\s*$/m);
-  assert.match(dryRunSql, /fill_output_roll_specs/);
-  assert.match(trgLedgerSql, /OLD\.process_logs -> 'sfgConsumptions'\).*IS NOT DISTINCT FROM.*NEW\.process_logs -> 'sfgConsumptions'/);
+  assert.doesNotMatch(dryRunSql, /^\s*(BEGIN|ROLLBACK);/im);
+  assert.match(dryRunSql, /CREATE OR REPLACE FUNCTION pg_temp\.fill_output_roll_specs/);
+  assert.match(dryRunSql, /pg_temp\.fill_output_roll_specs\(/);
+  assert.match(dryRunSql, /ORDER BY spec_rows\.id, listed\.array_name, listed\.ordinality;\s*$/);
 });
 
-test('real schema (baseline + all migrations incl. 20261208120000): backfill handles barcode col, reused -BAL roll, laminated FG roll, and leaves ledger/inventory untouched', async () => {
+test('backfill guard raises when 20261209090000_stop_bal_roll_rehome has not been applied', async () => {
   const db = await createRealSchemaDb({ upToInclusive: '20261208120000' });
+  await assert.rejects(
+    () => db.exec(backfillSql),
+    (err) => /Apply 20261209090000_stop_bal_roll_rehome first/.test(String(err?.message))
+  );
+  await db.close();
+});
+
+test('real schema through 20261209100000: backfill runs without trigger disable, handles 209/216/unknown stages, and dry run returns preview last', async () => {
+  const db = await createRealSchemaDb({ upToInclusive: '20261209100000' });
 
   await db.exec(`
     INSERT INTO public.orders (id, job_name, client_name, order_qty_kg, status) VALUES
+      ('ORD-2026-209', 'Job 209 (PET 12 / METPET 12 / NGP 30)', 'Test Client', 1000, 'In Production'),
+      ('ORD-2026-216', 'Job 216 (PET 12 / NGP 55)', 'Test Client', 800, 'In Production'),
       ('ORD-2026-232', 'Backfill Job 232', 'Test Client', 1000, 'In Production'),
       ('ORD-2026-255', 'Later Job 255', 'Test Client', 500, 'In Production'),
       ('ORD-2026-290', 'Peas 400gm', 'Test Client', 1000, 'In Production'),
@@ -101,7 +113,8 @@ test('real schema (baseline + all migrations incl. 20261208120000): backfill han
     INSERT INTO public.sfg_goods (id, sfg_batch_code, sfg_type, order_id, job_name, film_type, micron, width_mm, created_at) VALUES
       ('10000000-0000-0000-0000-000000000001', 'SFG-BC-ORD2026290-1111', 'Lamination - First Pass', 'ORD-2026-290', 'Peas 400gm', 'PET', 12, 610, '2026-12-01T08:00:00Z'),
       ('10000000-0000-0000-0000-000000000002', 'FG-BC-ORD2026290-2222', 'Laminated Rolls (Second Pass)', 'ORD-2026-290', 'Peas 400gm', 'METPET', 12, 520, '2026-12-02T09:00:00Z'),
-      ('10000000-0000-0000-0000-000000000003', 'SFG-BC-PRINT-1', 'Printed Rolls', 'ORD-2026-290', 'Peas 400gm', 'PET', 12, 610, '2026-11-20T04:00:00Z');
+      ('10000000-0000-0000-0000-000000000003', 'SFG-BC-PRINT-1', 'Printed Rolls', 'ORD-2026-290', 'Peas 400gm', 'PET', 12, 610, '2026-11-20T04:00:00Z'),
+      ('10000000-0000-0000-0000-000000000209', 'SFG-LAM-209-BLANK', 'Lamination (Pass 1)', 'ORD-2026-209', 'Job 209', 'PET', 12, 955, '2026-12-03T10:00:00Z');
 
     -- Include explicit real 'barcode' column value + reused -BAL roll owned by ORD-2026-255
     INSERT INTO public.inventory_rolls (
@@ -127,7 +140,7 @@ test('real schema (baseline + all migrations incl. 20261208120000): backfill han
     );
   `);
 
-  // Insert PR-ORD-2026-232 referencing reused -BAL roll (with ledger trigger disabled during seed)
+  // Insert test records with ledger trigger disabled ONLY during seed setup of historical PR-ORD-2026-232 row
   await db.exec(`
     ALTER TABLE public.production_records DISABLE TRIGGER production_record_roll_ledger;
     INSERT INTO public.production_records (id, order_id, job_name, status, print_film_type, print_micron, print_width_mm, input_rolls_list, process_logs) VALUES
@@ -144,6 +157,38 @@ test('real schema (baseline + all migrations incl. 20261208120000): backfill han
         "sfgConsumptions": [{"id":"cons-232","barcodeId":"RM-BC-SIL/GRN/26-27/166-L2-R1-BAL"}],
         "outputRolls": [
           {"rollNo":"Roll #1","barcodeId":"SFG-BC-PRINT-1","netWeightKg":40,"stage":"Printing","status":"In Stock"}
+        ]
+      }'::jsonb
+    ),
+    (
+      'REC-209',
+      'ORD-2026-209',
+      'Job 209 (PET 12 / METPET 12 / NGP 30)',
+      'Filled by Plant Manager',
+      'PET',
+      12,
+      955,
+      '[]'::jsonb,
+      '{
+        "outputRolls": [
+          {"rollNo":"Roll #1","barcodeId":"SFG-LAM-209-1","stage":"Lamination (Pass 1)","netWeightKg":30},
+          {"rollNo":"Roll #2","barcodeId":"FG-SLT-209-1","rollType":"FG","stage":"Slitting & Rewinding","netWeightKg":28},
+          {"rollNo":"Roll #3","barcodeId":"SFG-LAM-209-BLANK","netWeightKg":25}
+        ]
+      }'::jsonb
+    ),
+    (
+      'REC-216',
+      'ORD-2026-216',
+      'Job 216 (PET 12 / NGP 55)',
+      'Filled by Plant Manager',
+      'PET',
+      12,
+      750,
+      '[]'::jsonb,
+      '{
+        "outputRolls": [
+          {"rollNo":"Roll #1","barcodeId":"FG-SLT-216-1","rollType":"FG","stage":"Slitting & Rewinding","netWeightKg":22,"widthMm":375}
         ]
       }'::jsonb
     ),
@@ -178,14 +223,6 @@ test('real schema (baseline + all migrations incl. 20261208120000): backfill han
             "netWeightKg": 40,
             "stage": "Printing",
             "status": "In Stock"
-          },
-          {
-            "rollNo": "Roll #4",
-            "barcodeId": "SFG-BC-ZERO",
-            "micron": 0,
-            "widthMm": 0,
-            "filmType": "BOPP",
-            "netWeightKg": 5
           }
         ],
         "rollsBreakdown": [
@@ -214,35 +251,29 @@ test('real schema (baseline + all migrations incl. 20261208120000): backfill han
       '{
         "notes": "keep this note",
         "outputRolls": [
-          {"barcodeId": "SFG-BC-NO-STOCK", "rollNo": "Roll #2", "netWeightKg": 7}
+          {"barcodeId": "SFG-PRN-PRINT-ONLY", "rollNo": "Roll #1", "netWeightKg": 9},
+          {"barcodeId": "SFG-BC-NO-STOCK", "rollNo": "Roll #2", "netWeightKg": 7},
+          {"barcodeId": "SFG-STAGE-UPPER", "rollNo": "Roll #3", "stage": "PRINTING ", "netWeightKg": 8},
+          {"barcodeId": "SFG-STAGE-RUN", "rollNo": "Roll #4", "stage": "Print Run", "netWeightKg": 8}
         ]
       }'::jsonb
     );
     ALTER TABLE public.production_records ENABLE TRIGGER production_record_roll_ledger;
   `);
 
-  // Self-contained dry run must work BEFORE migration and leave no helper functions or updates behind
+  // Dry run's LAST result must be the preview rows (no trailing ROLLBACK swallowing results)
   const dryResults = await db.exec(dryRunSql);
-  const selectRes = dryResults.find((res) => res?.fields?.some((f) => f.name === 'roll_no_after'));
-  assert.ok(selectRes && selectRes.rows.length >= 4);
-  const dryHelperAfter = await db.query(`SELECT to_regprocedure('private.fill_output_roll_specs(jsonb,text,numeric,numeric)') AS fn`);
-  assert.equal(dryHelperAfter.rows[0].fn, null);
+  const lastRes = dryResults[dryResults.length - 1];
+  assert.ok(lastRes?.fields?.some((f) => f.name === 'roll_no_after'));
+  assert.ok(lastRes.rows.length >= 6);
 
   const rollsBefore = await db.query(`SELECT barcode_id, order_id, status, available_weight_kg, film_type FROM public.inventory_rolls ORDER BY barcode_id`);
   const ledgerBefore = await db.query(`SELECT id, qty_kg, barcode, order_id, stage FROM public.inventory_ledger_entries ORDER BY id`);
   const excBefore = await db.query(`SELECT id, status FROM public.roll_consumption_exceptions ORDER BY id`);
 
-  // Apply backfill + narrowed ledger trigger migration
+  // Apply 20261209110000_backfill_output_roll_specs.sql with NO trigger disable
   await db.exec(backfillSql);
-  await db.exec(trgLedgerSql);
 
-  // Trigger must be enabled again after migration and helper functions must be dropped
-  const trgState = await db.query(`
-    SELECT tgenabled FROM pg_trigger
-    WHERE tgrelid = 'public.production_records'::regclass
-      AND tgname = 'production_record_roll_ledger'
-  `);
-  assert.equal(trgState.rows[0].tgenabled, 'O');
   const helperAfter = await db.query(`SELECT to_regprocedure('private.fill_output_roll_specs(jsonb,text,numeric,numeric)') AS fn`);
   assert.equal(helperAfter.rows[0].fn, null);
 
@@ -251,7 +282,22 @@ test('real schema (baseline + all migrations incl. 20261208120000): backfill han
   assert.deepEqual((await db.query(`SELECT id, qty_kg, barcode, order_id, stage FROM public.inventory_ledger_entries ORDER BY id`)).rows, ledgerBefore.rows);
   assert.deepEqual((await db.query(`SELECT id, status FROM public.roll_consumption_exceptions ORDER BY id`)).rows, excBefore.rows);
 
-  // Non-printing lamination SFG and laminated FG keep specs blank; only rollNo + UTC Z inwardDatetime filled
+  // ORD-2026-209-shaped non-printing laminated, slit, and blank-stage SFG-LAM rolls keep specs blank
+  const rec209 = (await db.query(`SELECT process_logs -> 'outputRolls' AS rolls FROM public.production_records WHERE id = 'REC-209'`)).rows[0].rolls;
+  for (const r of rec209) {
+    assert.equal(r.filmType, undefined);
+    assert.equal(r.micron, undefined);
+    assert.equal(r.widthMm, undefined);
+  }
+  assert.equal(rec209[2].inwardDatetime, '2026-12-03T10:00:00.000Z');
+
+  // ORD-2026-216-shaped slit roll preserves explicit roll widthMm 375 and leaves filmType/micron blank
+  const rec216 = (await db.query(`SELECT process_logs -> 'outputRolls' -> 0 AS r FROM public.production_records WHERE id = 'REC-216'`)).rows[0].r;
+  assert.equal(rec216.filmType, undefined);
+  assert.equal(rec216.micron, undefined);
+  assert.equal(Number(rec216.widthMm), 375);
+
+  // Non-printing lamination SFG and laminated FG in REC-290 keep specs blank; only rollNo + UTC Z inwardDatetime filled
   const rec290 = await db.query(`SELECT process_logs FROM public.production_records WHERE id = 'REC-290'`);
   const lamRoll = rec290.rows[0].process_logs.outputRolls[0];
   assert.equal(lamRoll.rollNo, 3);
@@ -268,7 +314,7 @@ test('real schema (baseline + all migrations incl. 20261208120000): backfill han
   assert.equal(fgRoll.widthMm, undefined);
   assert.equal(fgRoll.inwardDatetime, '2026-12-02T09:30:00.000Z');
 
-  // Printing rolls keep / fill filmType, micron, widthMm, and UTC Z inwardDatetime
+  // Printing rolls (REC-232 and blank-stage SFG-PRN-*) get filmType, micron, widthMm; unknown non-SFG-PRN stays blank
   const rec232Print = (await db.query(`SELECT process_logs -> 'outputRolls' -> 0 AS r FROM public.production_records WHERE id = 'PR-ORD-2026-232'`)).rows[0].r;
   assert.equal(rec232Print.rollNo, 1);
   assert.equal(rec232Print.filmType, 'PET');
@@ -276,21 +322,33 @@ test('real schema (baseline + all migrations incl. 20261208120000): backfill han
   assert.equal(Number(rec232Print.widthMm), 610);
   assert.equal(rec232Print.inwardDatetime, '2026-11-20T04:15:00.000Z');
 
-  const printOnly = (await db.query(`SELECT process_logs -> 'outputRolls' -> 0 AS r FROM public.production_records WHERE id = 'REC-PRINT-ONLY'`)).rows[0].r;
-  assert.equal(printOnly.filmType, 'NYLON');
-  assert.equal(Number(printOnly.micron), 15);
-  assert.equal(Number(printOnly.widthMm), 800);
-  assert.equal(printOnly.rollNo, 2);
+  const printOnly = (await db.query(`SELECT process_logs -> 'outputRolls' AS rolls FROM public.production_records WHERE id = 'REC-PRINT-ONLY'`)).rows[0].rolls;
+  assert.equal(printOnly[0].barcodeId, 'SFG-PRN-PRINT-ONLY');
+  assert.equal(printOnly[0].filmType, 'NYLON');
+  assert.equal(Number(printOnly[0].micron), 15);
+  assert.equal(Number(printOnly[0].widthMm), 800);
+  assert.equal(printOnly[0].rollNo, 1);
 
-  // Output-roll-only save on PR-ORD-2026-232 (leaving process_logs->'sfgConsumptions' unchanged) must NOT re-post ledger / fail 42501
+  assert.equal(printOnly[1].barcodeId, 'SFG-BC-NO-STOCK');
+  assert.equal(printOnly[1].filmType, undefined);
+  assert.equal(printOnly[1].micron, undefined);
+  assert.equal(printOnly[1].widthMm, undefined);
+  assert.equal(printOnly[1].rollNo, 2);
+
+  assert.equal(printOnly[2].barcodeId, 'SFG-STAGE-UPPER');
+  assert.equal(printOnly[2].filmType, 'NYLON');
+  assert.equal(printOnly[3].barcodeId, 'SFG-STAGE-RUN');
+  assert.equal(printOnly[3].filmType, 'NYLON');
+
+  // Output-roll-only save on PR-ORD-2026-232 leaves ledger untouched
   await db.exec(`
     UPDATE public.production_records
     SET process_logs = jsonb_set(process_logs, '{outputRolls,0,filmType}', '"BOPP"'::jsonb, true)
     WHERE id = 'PR-ORD-2026-232';
   `);
   const dryAfter = await db.exec(dryRunSql);
-  const remaining = dryAfter.find((res) => res?.fields?.some((f) => f.name === 'roll_no_after'));
-  assert.equal(remaining.rows.length, 0);
+  const lastAfter = dryAfter[dryAfter.length - 1];
+  assert.equal(lastAfter.rows.length, 0);
 
   await db.close();
 });

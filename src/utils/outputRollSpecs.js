@@ -14,7 +14,7 @@ const ROLL_PREFIX = /^roll\s*#\s*/i;
 const BLANK_TEXT = new Set(['', '-', 'not recorded', 'null', 'undefined']);
 
 export function isPrintingOutputStage(stage = '') {
-  return /(print|rotogravure)/i.test(text(stage));
+  return /^(printing|printed|print run|rotogravure)/i.test(text(stage));
 }
 
 function text(value) {
@@ -141,9 +141,54 @@ export function specsFromParentOrJob(parent, jobMaster, stage = '') {
   };
 }
 
+export function jobStructureSpec(jobMaster, _stage = '', roll = null) {
+  const widthMm = usefulMeasure(roll?.widthMm ?? roll?.width_mm);
+  const layers = Array.isArray(jobMaster?.layers) ? jobMaster.layers : [];
+  if (layers.length === 0) {
+    return { structure: null, totalMicron: null, widthMm };
+  }
+  const parts = [];
+  let sumMicron = 0;
+  for (const layer of layers) {
+    const filmType = usefulText(layer?.filmType || layer?.film_type);
+    const micron = usefulMeasure(layer?.micron);
+    if (!filmType || micron === null) {
+      return { structure: null, totalMicron: null, widthMm };
+    }
+    parts.push(`${filmType} ${micron}`);
+    sumMicron += micron;
+  }
+  return {
+    structure: parts.join(' / '),
+    totalMicron: Number(sumMicron.toFixed(4)),
+    widthMm
+  };
+}
+
+export function formatOutputRollSpecLabel(view) {
+  if (!view || typeof view !== 'object') return 'Not recorded';
+  if (view.specKind === 'structure') {
+    const hasStructure = Boolean(view.structure) && view.totalMicron !== null && view.totalMicron !== undefined;
+    const hasWidth = view.widthMm !== null && view.widthMm !== undefined;
+    if (!hasStructure && !hasWidth) return 'Not recorded';
+    const structurePart = hasStructure ? `${view.structure} — ${view.totalMicron}µ` : 'Not recorded';
+    const widthPart = hasWidth ? `(${view.widthMm} mm)` : '(Not recorded)';
+    return `${structurePart} ${widthPart}`;
+  }
+  const film = usefulText(view.filmType) || 'Not recorded';
+  const micron = view.micron === null || view.micron === undefined ? 'Not recorded' : `${view.micron}µ`;
+  const width = view.widthMm === null || view.widthMm === undefined ? 'Not recorded' : `${view.widthMm} mm`;
+  return `${film} ${micron} (${width})`;
+}
+
 function stockForBarcode(barcode, { inventoryRolls = [], sfgGoods = [] } = {}) {
-  const sfg = (sfgGoods || []).find((row) => sameBarcode(row, barcode)) || null;
-  const inventory = (inventoryRolls || []).find((row) => sameBarcode(row, barcode)) || null;
+  const key = codeKey(barcode);
+  const sfg = (sfgGoods || []).find((row) => codeKey(row?.sfgBatchCode || row?.sfg_batch_code) === key)
+    || (sfgGoods || []).find((row) => sameBarcode(row, barcode))
+    || null;
+  const inventory = (inventoryRolls || []).find((row) => codeKey(row?.barcodeId || row?.barcode_id || row?.barcode) === key)
+    || (inventoryRolls || []).find((row) => sameBarcode(row, barcode))
+    || null;
   return { sfg, inventory };
 }
 
@@ -158,13 +203,14 @@ export function isPrintingOutputRoll(roll, { sfg = null, inventory = null } = {}
   }
   const stockStage = usefulText(sfg?.sfgType || sfg?.sfg_type || inventory?.sfgType || inventory?.sfg_type);
   if (stockStage) return isPrintingOutputStage(stockStage);
-  return true;
+  return /^SFG-PRN-/i.test(barcode);
 }
 
 /**
- * Saved values win. Missing film or size comes from stock or the job for
- * Printing rolls only; non-printing rolls never fall back to print film.
- * Missing inward times come from matching stock rows for all stages.
+ * Printing rolls fall back through saved -> stock -> job -> record print film.
+ * Non-printing rolls (Lamination, Slitting, Pouching, FG) never use print film
+ * and compute display-time job structure + total micron + roll widthMm only.
+ * Status always prefers live stock (sfg_goods -> inventory_rolls), else saved.
  */
 export function resolveOutputRollView(roll, {
   inventoryRolls = [],
@@ -176,37 +222,7 @@ export function resolveOutputRollView(roll, {
   const source = roll && typeof roll === 'object' ? roll : {};
   const { sfg, inventory } = stockForBarcode(outputRollBarcode(source), { inventoryRolls, sfgGoods });
   const allowPrintSpecFallback = isPrintingOutputRoll(source, { sfg, inventory });
-  const job = allowPrintSpecFallback
-    ? jobMasterOutputSpec(jobMaster, usefulText(source.stage) || 'Printing')
-    : { filmType: '', micron: null, widthMm: null };
-  const printFilm = allowPrintSpecFallback && recordPrint && typeof recordPrint === 'object' ? recordPrint : {};
-  const filmType = allowPrintSpecFallback
-    ? firstText([
-      source.filmType,
-      sfg?.filmType,
-      inventory?.filmType,
-      job.filmType,
-      printFilm.filmType
-    ])
-    : firstText([source.filmType]);
-  const micron = allowPrintSpecFallback
-    ? firstMeasure([
-      source.micron,
-      sfg?.micron,
-      inventory?.micron,
-      job.micron,
-      printFilm.micron
-    ])
-    : firstMeasure([source.micron]);
-  const widthMm = allowPrintSpecFallback
-    ? firstMeasure([
-      source.widthMm,
-      sfg?.widthMm,
-      inventory?.widthMm,
-      job.widthMm,
-      printFilm.widthMm
-    ])
-    : firstMeasure([source.widthMm]);
+  const stage = usefulText(source.stage);
   const inwardDatetime = firstTime([
     source.inwardDatetime,
     source.inward_datetime,
@@ -219,15 +235,70 @@ export function resolveOutputRollView(roll, {
     sfg?.created_at
   ]);
   const savedStatus = usefulText(source.status);
-  const status = savedStatus || firstText([inventory?.status, sfg?.status]);
+  const hasLiveRow = Boolean(sfg || inventory);
+  const liveStatus = firstText([sfg?.status, inventory?.status]);
+  let statusSource = 'none';
+  let status = '';
+  if (hasLiveRow) {
+    statusSource = 'live';
+    status = liveStatus || 'Unknown (live)';
+  } else if (savedStatus) {
+    statusSource = 'saved';
+    status = /\(saved\)$/i.test(savedStatus) ? savedStatus : `${savedStatus} (saved)`;
+  }
+
+  if (!allowPrintSpecFallback) {
+    const structSpec = jobStructureSpec(jobMaster, stage, source);
+    return {
+      rollNoLabel: displayRollNumber(source, index),
+      specKind: 'structure',
+      filmType: null,
+      micron: null,
+      widthMm: structSpec.widthMm,
+      structure: structSpec.structure,
+      totalMicron: structSpec.totalMicron,
+      inwardDatetime,
+      status,
+      savedStatus,
+      statusSource
+    };
+  }
+
+  const job = jobMasterOutputSpec(jobMaster, stage || 'Printing');
+  const printFilm = recordPrint && typeof recordPrint === 'object' ? recordPrint : {};
+  const filmType = firstText([
+    source.filmType,
+    sfg?.filmType,
+    inventory?.filmType,
+    job.filmType,
+    printFilm.filmType
+  ]);
+  const micron = firstMeasure([
+    source.micron,
+    sfg?.micron,
+    inventory?.micron,
+    job.micron,
+    printFilm.micron
+  ]);
+  const widthMm = firstMeasure([
+    source.widthMm,
+    sfg?.widthMm,
+    inventory?.widthMm,
+    job.widthMm,
+    printFilm.widthMm
+  ]);
   return {
     rollNoLabel: displayRollNumber(source, index),
+    specKind: 'print',
     filmType,
     micron,
     widthMm,
+    structure: null,
+    totalMicron: null,
     inwardDatetime,
     status,
-    savedStatus
+    savedStatus,
+    statusSource
   };
 }
 
@@ -240,7 +311,6 @@ export function buildConsumeProductionOutputRoll({
   roll = {},
   index = 0,
   existingRolls = null,
-  existingCount = 0,
   stage = '',
   parentItem = null,
   jobMaster = null,
@@ -256,9 +326,7 @@ export function buildConsumeProductionOutputRoll({
 } = {}) {
   const spec = specsFromParentOrJob(parentItem, jobMaster, stage);
   const stamp = usefulText(createdAt) || new Date().toISOString();
-  const baseRollNo = Array.isArray(existingRolls)
-    ? maxNumericRollNo(existingRolls)
-    : (Number(existingCount) || 0);
+  const baseRollNo = maxNumericRollNo(existingRolls);
   const net = Number(netWeightKg) || 0;
   const entry = {
     rollNo: baseRollNo + (Number(index) || 0) + 1,

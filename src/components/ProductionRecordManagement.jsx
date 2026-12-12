@@ -73,7 +73,11 @@ import {
   resolveRollConsumptionException,
   saveProductionRecordToSupabase
 } from '../services/supabaseDataService';
-import { hydrateMissingRollsForRecord, mergeInventoryRollsByBarcode } from '../utils/inventoryRollStatuses';
+import {
+  hydrateMissingRollsForRecord,
+  isConsumedRollStatus,
+  mergeInventoryRollsByBarcode
+} from '../utils/inventoryRollStatuses';
 import ProductionRecordCorrectionModal from './ProductionRecordCorrectionModal';
 import { fetchProductionRecordCorrections } from '../services/productionCorrections';
 import { canAdminCorrectEntry, formatCorrectionValue, isEntryLocked } from '../utils/productionCorrections';
@@ -112,7 +116,7 @@ import { userHasAnyRole } from '../assignedRoles';
 import { canShowAdminClose, ORDER_CLOSE_DISPATCH_PCT, promptAdminCloseOrder } from '../utils/orderAutoClose';
 import { cleanOrderIdToken, findOrderByRecordStrict, recordBelongsToOrder } from '../utils/jobRouting';
 import { readablePlantDate } from '../utils/barcodeMaterialTrace';
-import { resolveOutputRollView } from '../utils/outputRollSpecs';
+import { formatOutputRollSpecLabel, resolveOutputRollView } from '../utils/outputRollSpecs';
 
 function measureInputValue(value, fallback) {
   const primary = finiteNumber(value);
@@ -3379,9 +3383,13 @@ export default function ProductionRecordManagement({
                                   <span className="badge" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', fontSize: '0.68rem', fontWeight: '800' }}>
                                     🚚 Dispatched
                                   </span>
-                                ) : (status === 'Ready for Dispatch' || isFG) ? (
+                                ) : status === 'Ready for Dispatch' ? (
                                   <span className="badge" style={{ background: '#f0fdf4', color: '#16a34a', border: '1px solid #bbf7d0', fontSize: '0.68rem', fontWeight: '700' }}>
                                     📦 Ready for Dispatch
+                                  </span>
+                                ) : isConsumedRollStatus(status) ? (
+                                  <span className="badge" style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', fontSize: '0.68rem', fontWeight: '700' }}>
+                                    {status}
                                   </span>
                                 ) : (
                                   <span className="badge" style={{ background: '#f8fafc', color: '#475569', border: '1px solid #cbd5e1', fontSize: '0.68rem' }}>
@@ -3395,7 +3403,9 @@ export default function ProductionRecordManagement({
                                 </code>
                               </td>
                               <td>
-                                {displayText(view.filmType)} {view.micron === null ? NOT_RECORDED : `${view.micron}µ`} ({view.widthMm === null ? NOT_RECORDED : `${view.widthMm} mm`})
+                                {view.specKind === 'structure'
+                                  ? formatOutputRollSpecLabel(view)
+                                  : `${displayText(view.filmType)} ${view.micron === null ? NOT_RECORDED : `${view.micron}µ`} (${view.widthMm === null ? NOT_RECORDED : `${view.widthMm} mm`})`}
                                 {r.stage ? <span style={{ color: '#64748b', fontSize: '0.72rem', display: 'block' }}>Process: {r.stage}</span> : null}
                               </td>
                               <td style={{ fontWeight: '800', color: '#059669' }}>{netW.toFixed(1)} kg</td>
@@ -3405,7 +3415,12 @@ export default function ProductionRecordManagement({
                                   {r.locationBay || r.storageBay || r.nextProcess || (isFG ? 'FG Warehouse' : 'SFG Store (Pre-Lamination)')}
                                 </span>
                               </td>
-                              <td style={{ fontSize: '0.74rem', color: '#64748b' }}>{readablePlantDate(view.inwardDatetime) || NOT_RECORDED}</td>
+                              <td style={{ fontSize: '0.74rem', color: '#64748b' }}>
+                                {(() => {
+                                  const dt = readablePlantDate(view.inwardDatetime);
+                                  return dt ? `${dt} IST` : NOT_RECORDED;
+                                })()}
+                              </td>
                             </tr>
                           );
                         })}

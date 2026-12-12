@@ -1,7 +1,21 @@
--- Self-contained preview only (BEGIN; create helpers; SELECT; ROLLBACK;).
--- Does not UPDATE any row and leaves no helper functions behind after ROLLBACK.
+-- Fill missing output-roll specs inside production_records.process_logs only.
+-- outputRolls and rollsBreakdown are the arrays the Production Record table reads.
+-- For Printing rolls (stage starts with Printing / Printed / Print run / Rotogravure,
+-- or blank stage on a non-FG SFG-PRN-* barcode or stock with printing sfg_type), a missing
+-- filmType, micron, or widthMm is copied from sfg_goods (sfg_batch_code), then
+-- inventory_rolls (barcode_id), then this record's print film fields. Non-printing stages
+-- (Lamination, Slitting, Pouching, Reprint, Inspection, FG, or unknown non-SFG-PRN- barcodes)
+-- keep rollNo / unitNo normalization and inwardDatetime only (skipping filmType/micron/widthMm).
+-- An existing value, including 0, is left as it is.
+-- A rollNo or unitNo saved as "Roll #3" (or "Roll #Roll #3") becomes the number.
+-- Requires 20261209090000_stop_bal_roll_rehome (so output-roll-only saves skip ledger triggers).
+-- The 5 temporary helper functions are dropped at the end. Running this again
+-- changes nothing.
+--
+-- Dry run: run supabase/manual/20261209110000_backfill_output_roll_specs_dry_run.sql
+-- (uses pg_temp.* helpers and ends with the preview SELECT).
 
-BEGIN;
+DO $g$ BEGIN IF pg_get_functiondef('private.trg_production_record_roll_ledger()'::regprocedure) NOT LIKE '%(OLD.process_logs -> ''sfgConsumptions'') IS NOT DISTINCT FROM (NEW.process_logs -> ''sfgConsumptions'')%' THEN RAISE EXCEPTION 'Apply 20261209090000_stop_bal_roll_rehome first'; END IF; END $g$;
 
 CREATE SCHEMA IF NOT EXISTS private;
 
@@ -151,13 +165,13 @@ BEGIN
   v_stock_stage := pg_catalog.btrim(coalesce(sfg_stage, inv_stage, ''));
 
   IF v_stage <> '' THEN
-    v_is_printing := (v_stage ~* '(print|rotogravure)');
+    v_is_printing := (v_stage ~* '^(printing|printed|print run|rotogravure)');
   ELSIF v_roll_type = 'fg' OR v_category LIKE 'finished%' OR v_barcode ~* '^fg-' THEN
     v_is_printing := false;
   ELSIF v_stock_stage <> '' THEN
-    v_is_printing := (v_stock_stage ~* '(print|rotogravure)');
+    v_is_printing := (v_stock_stage ~* '^(printing|printed|print run|rotogravure)');
   ELSE
-    v_is_printing := true;
+    v_is_printing := (v_barcode ~* '^SFG-PRN-');
   END IF;
 
   IF v_is_printing THEN
@@ -211,63 +225,92 @@ BEGIN
 END;
 $$;
 
-WITH spec_rows AS (
+CREATE OR REPLACE FUNCTION private.fill_output_roll_array(
+  rolls jsonb,
+  print_film text,
+  print_micron numeric,
+  print_width numeric
+)
+RETURNS jsonb
+LANGUAGE sql
+STABLE
+SET search_path = ''
+AS $$
+  SELECT CASE
+    WHEN pg_catalog.jsonb_typeof(rolls) IS DISTINCT FROM 'array' THEN rolls
+    ELSE coalesce((
+      SELECT pg_catalog.jsonb_agg(
+        private.fill_output_roll_specs(listed.value, print_film, print_micron, print_width)
+        ORDER BY listed.ordinality
+      )
+      FROM pg_catalog.jsonb_array_elements(rolls) WITH ORDINALITY AS listed(value, ordinality)
+    ), '[]'::jsonb)
+  END;
+$$;
+
+UPDATE public.production_records AS pr
+SET process_logs = patched.logs
+FROM (
   SELECT
     rec.id,
-    rec.order_id,
-    coalesce(
-      nullif(btrim(rec.print_film_type), ''),
-      nullif(btrim(rec.process_logs ->> 'printFilmType'), '')
-    ) AS print_film,
-    coalesce(
-      CASE WHEN rec.print_micron > 0 THEN rec.print_micron END,
-      CASE
-        WHEN btrim(coalesce(rec.process_logs ->> 'printMicron', '')) ~ '^[0-9]+(\.[0-9]+)?$'
-         AND (rec.process_logs ->> 'printMicron')::numeric > 0
-        THEN (rec.process_logs ->> 'printMicron')::numeric
-      END
-    ) AS print_micron,
-    coalesce(
-      CASE WHEN rec.print_width_mm > 0 THEN rec.print_width_mm END,
-      CASE
-        WHEN btrim(coalesce(rec.process_logs ->> 'printWidthMm', '')) ~ '^[0-9]+(\.[0-9]+)?$'
-         AND (rec.process_logs ->> 'printWidthMm')::numeric > 0
-        THEN (rec.process_logs ->> 'printWidthMm')::numeric
-      END
-    ) AS print_width,
     rec.process_logs
+      || CASE
+           WHEN pg_catalog.jsonb_typeof(rec.process_logs -> 'outputRolls') = 'array' THEN
+             pg_catalog.jsonb_build_object(
+               'outputRolls',
+               private.fill_output_roll_array(
+                 rec.process_logs -> 'outputRolls',
+                 spec.print_film,
+                 spec.print_micron,
+                 spec.print_width
+               )
+             )
+           ELSE '{}'::jsonb
+         END
+      || CASE
+           WHEN pg_catalog.jsonb_typeof(rec.process_logs -> 'rollsBreakdown') = 'array' THEN
+             pg_catalog.jsonb_build_object(
+               'rollsBreakdown',
+               private.fill_output_roll_array(
+                 rec.process_logs -> 'rollsBreakdown',
+                 spec.print_film,
+                 spec.print_micron,
+                 spec.print_width
+               )
+             )
+           ELSE '{}'::jsonb
+         END AS logs
   FROM public.production_records AS rec
-  WHERE jsonb_typeof(rec.process_logs) = 'object'
-)
-SELECT
-  spec_rows.id,
-  spec_rows.order_id,
-  listed.array_name,
-  listed.ordinality AS roll_index,
-  coalesce(listed.roll ->> 'barcodeId', listed.roll ->> 'barcode', listed.roll ->> 'rollId', listed.roll ->> 'id') AS barcode,
-  listed.roll ->> 'rollNo' AS roll_no_before,
-  listed.filled ->> 'rollNo' AS roll_no_after,
-  listed.roll ->> 'filmType' AS film_before,
-  listed.filled ->> 'filmType' AS film_after,
-  listed.roll ->> 'micron' AS micron_before,
-  listed.filled ->> 'micron' AS micron_after,
-  listed.roll ->> 'widthMm' AS width_before,
-  listed.filled ->> 'widthMm' AS width_after,
-  listed.roll ->> 'inwardDatetime' AS inward_before,
-  listed.filled ->> 'inwardDatetime' AS inward_after
-FROM spec_rows
-CROSS JOIN LATERAL (
-  SELECT 'outputRolls'::text AS array_name, elems.ordinality, elems.value AS roll,
-         private.fill_output_roll_specs(elems.value, spec_rows.print_film, spec_rows.print_micron, spec_rows.print_width) AS filled
-  FROM jsonb_array_elements(spec_rows.process_logs -> 'outputRolls') WITH ORDINALITY AS elems(value, ordinality)
-  WHERE jsonb_typeof(spec_rows.process_logs -> 'outputRolls') = 'array'
-  UNION ALL
-  SELECT 'rollsBreakdown'::text, elems.ordinality, elems.value,
-         private.fill_output_roll_specs(elems.value, spec_rows.print_film, spec_rows.print_micron, spec_rows.print_width)
-  FROM jsonb_array_elements(spec_rows.process_logs -> 'rollsBreakdown') WITH ORDINALITY AS elems(value, ordinality)
-  WHERE jsonb_typeof(spec_rows.process_logs -> 'rollsBreakdown') = 'array'
-) AS listed
-WHERE listed.roll IS DISTINCT FROM listed.filled
-ORDER BY spec_rows.id, listed.array_name, listed.ordinality;
+  CROSS JOIN LATERAL (
+    SELECT
+      coalesce(
+        nullif(pg_catalog.btrim(rec.print_film_type), ''),
+        nullif(pg_catalog.btrim(rec.process_logs ->> 'printFilmType'), '')
+      ) AS print_film,
+      coalesce(
+        CASE WHEN rec.print_micron > 0 THEN rec.print_micron END,
+        CASE
+          WHEN pg_catalog.btrim(coalesce(rec.process_logs ->> 'printMicron', '')) ~ '^[0-9]+(\.[0-9]+)?$'
+           AND (rec.process_logs ->> 'printMicron')::numeric > 0
+          THEN (rec.process_logs ->> 'printMicron')::numeric
+        END
+      ) AS print_micron,
+      coalesce(
+        CASE WHEN rec.print_width_mm > 0 THEN rec.print_width_mm END,
+        CASE
+          WHEN pg_catalog.btrim(coalesce(rec.process_logs ->> 'printWidthMm', '')) ~ '^[0-9]+(\.[0-9]+)?$'
+           AND (rec.process_logs ->> 'printWidthMm')::numeric > 0
+          THEN (rec.process_logs ->> 'printWidthMm')::numeric
+        END
+      ) AS print_width
+  ) AS spec
+  WHERE pg_catalog.jsonb_typeof(rec.process_logs) = 'object'
+) AS patched
+WHERE pr.id = patched.id
+  AND pr.process_logs IS DISTINCT FROM patched.logs;
 
-ROLLBACK;
+DROP FUNCTION IF EXISTS private.fill_output_roll_array(jsonb, text, numeric, numeric);
+DROP FUNCTION IF EXISTS private.fill_output_roll_specs(jsonb, text, numeric, numeric);
+DROP FUNCTION IF EXISTS private.normalize_output_roll_label(jsonb, text);
+DROP FUNCTION IF EXISTS private.output_roll_number_missing(jsonb, text);
+DROP FUNCTION IF EXISTS private.output_roll_text_missing(jsonb, text);

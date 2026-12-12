@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildSfgFgBatchPlan } from '../src/utils/sfgFgBatchEntry.js';
+import { collectRecordBarcodeRefs, isConsumedRollStatus } from '../src/utils/inventoryRollStatuses.js';
 import {
   buildConsumeProductionOutputRoll,
   displayRollNumber,
+  formatOutputRollSpecLabel,
+  isPrintingOutputRoll,
+  isPrintingOutputStage,
+  jobStructureSpec,
   resolveOutputRollView,
   specsFromParentOrJob,
   stripRollNumberLabel
@@ -82,12 +87,61 @@ test('consume output rolls skip print film specs for non-printing stages and kee
   assert.equal(specsFromParentOrJob({}, jobMaster, 'Printing').filmType, 'PET');
 });
 
-test('the table falls back only for Printing rolls, leaves non-printing specs blank, and keeps a saved status', () => {
+test('printing stage & unknown barcode rules reject Reprint/Inspection and unknown non-SFG-PRN barcodes', () => {
+  assert.equal(isPrintingOutputStage('Printing'), true);
+  assert.equal(isPrintingOutputStage('PRINTING '), true);
+  assert.equal(isPrintingOutputStage('Printed Rolls'), true);
+  assert.equal(isPrintingOutputStage('Print Run'), true);
+  assert.equal(isPrintingOutputStage('Rotogravure Reverse'), true);
+  assert.equal(isPrintingOutputStage('Reprint'), false);
+  assert.equal(isPrintingOutputStage('Inspection'), false);
+  assert.equal(isPrintingOutputStage('Lamination (Pass 1)'), false);
+  assert.equal(isPrintingOutputStage('Slitting & Rewinding'), false);
+  assert.equal(isPrintingOutputStage(''), false);
+
+  assert.equal(isPrintingOutputRoll({ barcodeId: 'SFG-PRN-100' }), true);
+  assert.equal(isPrintingOutputRoll({ barcodeId: 'SFG-X', stage: 'PRINTING ' }), true);
+  assert.equal(isPrintingOutputRoll({ barcodeId: 'SFG-X', stage: 'Print Run' }), true);
+  assert.equal(isPrintingOutputRoll({ barcodeId: 'SFG-LAM-100' }), false);
+  assert.equal(isPrintingOutputRoll({ barcodeId: 'SFG-BC-UNKNOWN' }), false);
+  assert.equal(isPrintingOutputRoll({ barcodeId: 'SFG-BC-UNKNOWN', stage: 'Reprint' }), false);
+  assert.equal(isPrintingOutputRoll({ barcodeId: 'SFG-BC-UNKNOWN', stage: 'Inspection' }), false);
+
+  assert.equal(isConsumedRollStatus('Consumed'), true);
+  assert.equal(isConsumedRollStatus('Fully Consumed'), true);
+  assert.equal(isConsumedRollStatus('Consumed in Production'), true);
+  assert.equal(isConsumedRollStatus('In Stock'), false);
+});
+
+test('Decision A & B: non-printing rolls show job structure + roll width only, printing keeps print film, and live stock status wins', () => {
+  const jm209 = {
+    id: 'JM-209',
+    skuCode: 'JOB-209',
+    printWidthMm: 955,
+    pouchWidthMm: 140,
+    layers: [
+      { filmType: 'PET', micron: 12, role: 'print' },
+      { filmType: 'METPET', micron: 12 },
+      { filmType: 'NGP', micron: 30 }
+    ]
+  };
+  const jm216 = {
+    id: 'JM-216',
+    skuCode: 'JOB-216',
+    printWidthMm: 750,
+    layers: [
+      { filmType: 'PET', micron: 12 },
+      { film_type: 'NGP', micron: 55 }
+    ]
+  };
+
+  // ORD-2026-209 laminated with roll widthMm 955 -> PET 12 / METPET 12 / NGP 30 — 54µ (955 mm)
   const laminated = resolveOutputRollView({
     rollNo: 'Roll #Roll #3',
     barcodeId: 'SFG-BC-ORD2026290-1111',
     status: 'In Stock (SFG)',
-    stage: 'Lamination (Pass 1)'
+    stage: 'Lamination (Pass 1)',
+    widthMm: 955
   }, {
     index: 2,
     sfgGoods: [{
@@ -104,41 +158,89 @@ test('the table falls back only for Printing rolls, leaves non-printing specs bl
       micron: 15,
       widthMm: 700,
       inwardDatetime: '2026-12-01T09:00:00.000Z',
-      status: 'Fully Consumed'
+      status: 'In Stock'
     }],
-    jobMaster,
+    jobMaster: jm209,
     recordPrint: { filmType: 'NYLON', micron: 15, widthMm: 800 }
   });
   assert.equal(laminated.rollNoLabel, '3');
-  assert.equal(laminated.filmType, '');
+  assert.equal(laminated.specKind, 'structure');
+  assert.equal(laminated.filmType, null);
   assert.equal(laminated.micron, null);
-  assert.equal(laminated.widthMm, null);
+  assert.equal(laminated.structure, 'PET 12 / METPET 12 / NGP 30');
+  assert.equal(laminated.totalMicron, 54);
+  assert.equal(laminated.widthMm, 955);
+  assert.equal(formatOutputRollSpecLabel(laminated), 'PET 12 / METPET 12 / NGP 30 — 54µ (955 mm)');
   assert.equal(laminated.inwardDatetime, '2026-12-01T09:00:00.000Z');
-  assert.equal(laminated.status, 'In Stock (SFG)');
+  // Decision B: saved "In Stock (SFG)" + live "Fully Consumed" (sfg_goods beats inventory_rolls) -> "Fully Consumed"
+  assert.equal(laminated.status, 'Fully Consumed');
+  assert.equal(laminated.savedStatus, 'In Stock (SFG)');
+  assert.equal(laminated.statusSource, 'live');
 
+  // Laminated roll with NO recorded roll width -> never falls back to printWidthMm/pouchWidthMm -> "Not recorded"
+  const laminatedNoWidth = resolveOutputRollView({
+    barcodeId: 'SFG-LAM-NOWIDTH',
+    stage: 'Lamination (Pass 1)'
+  }, { jobMaster: jm209 });
+  assert.equal(laminatedNoWidth.widthMm, null);
+  assert.equal(formatOutputRollSpecLabel(laminatedNoWidth), 'PET 12 / METPET 12 / NGP 30 — 54µ (Not recorded)');
+
+  // ORD-2026-216 slit roll widthMm 375 -> PET 12 / NGP 55 — 67µ (375 mm)
+  const slit216 = resolveOutputRollView({
+    barcodeId: 'FG-SLT-216',
+    stage: 'Slitting & Rewinding',
+    widthMm: 375
+  }, { jobMaster: jm216 });
+  assert.equal(slit216.specKind, 'structure');
+  assert.equal(formatOutputRollSpecLabel(slit216), 'PET 12 / NGP 55 — 67µ (375 mm)');
+
+  // Layer without micron -> structure/micron blank, width shown; missing both never prints "Not recorded (Not recorded)"
+  const incompleteLayers = jobStructureSpec({
+    layers: [{ filmType: 'PET', micron: 12 }, { filmType: 'PE', micron: 0 }]
+  }, 'Lamination', { widthMm: 375 });
+  assert.equal(incompleteLayers.structure, null);
+  assert.equal(incompleteLayers.totalMicron, null);
+  assert.equal(incompleteLayers.widthMm, 375);
+  assert.equal(
+    formatOutputRollSpecLabel({ specKind: 'structure', ...incompleteLayers }),
+    'Not recorded (375 mm)'
+  );
+  assert.equal(
+    formatOutputRollSpecLabel({ specKind: 'structure', structure: null, totalMicron: null, widthMm: null }),
+    'Not recorded'
+  );
+
+  // Printing roll unchanged (specKind = 'print'), and live inventory status wins over saved status
   const printed = resolveOutputRollView({
     rollNo: 1,
-    barcodeId: 'SFG-BC-PRINT-1',
+    barcodeId: 'SFG-PRN-1',
     filmType: 'PET',
     micron: 12,
     widthMm: 610,
     status: 'In Stock'
   }, {
     inventoryRolls: [{
-      barcodeId: 'SFG-BC-PRINT-1',
+      barcodeId: 'SFG-PRN-1',
       filmType: 'LDPE',
       inwardDatetime: '2026-11-20T04:15:00.000Z',
       status: 'Fully Consumed'
     }],
     jobMaster
   });
+  assert.equal(printed.specKind, 'print');
   assert.equal(printed.filmType, 'PET');
+  assert.equal(printed.structure, null);
+  assert.equal(printed.totalMicron, null);
   assert.equal(printed.inwardDatetime, '2026-11-20T04:15:00.000Z');
-  assert.equal(printed.status, 'In Stock');
+  assert.equal(printed.status, 'Fully Consumed');
+  assert.equal(printed.savedStatus, 'In Stock');
+  assert.equal(printed.statusSource, 'live');
 
+  // FG saved "Ready for Dispatch" + live "Dispatched" -> "Dispatched"
   const laminatedFg = resolveOutputRollView({
     barcodeId: 'FG-BC-1',
-    rollNo: 'Roll #9'
+    rollNo: 'Roll #9',
+    status: 'Ready for Dispatch'
   }, {
     inventoryRolls: [{
       barcodeId: 'FG-BC-1',
@@ -146,26 +248,73 @@ test('the table falls back only for Printing rolls, leaves non-printing specs bl
       micron: 25,
       widthMm: 400,
       inwardDatetime: '2026-10-02T01:00:00.000Z',
-      status: 'Ready for Dispatch'
+      status: 'Dispatched'
     }],
     jobMaster
   });
-  assert.equal(laminatedFg.filmType, '');
+  assert.equal(laminatedFg.specKind, 'structure');
+  assert.equal(laminatedFg.filmType, null);
   assert.equal(laminatedFg.micron, null);
   assert.equal(laminatedFg.widthMm, null);
   assert.equal(laminatedFg.inwardDatetime, '2026-10-02T01:00:00.000Z');
-  assert.equal(laminatedFg.status, 'Ready for Dispatch');
+  assert.equal(laminatedFg.status, 'Dispatched');
+  assert.equal(laminatedFg.savedStatus, 'Ready for Dispatch');
+  assert.equal(laminatedFg.statusSource, 'live');
 
-  const fromJob = resolveOutputRollView({ barcodeId: 'SFG-BC-UNKNOWN', rollNo: 2 }, {
+  // No live row -> "<saved> (saved)" with statusSource='saved'
+  const noLiveRow = resolveOutputRollView({
+    barcodeId: 'SFG-MISSING-LIVE',
+    stage: 'Lamination (Pass 1)',
+    status: 'In Stock (SFG)'
+  }, { jobMaster });
+  assert.equal(noLiveRow.status, 'In Stock (SFG) (saved)');
+  assert.equal(noLiveRow.savedStatus, 'In Stock (SFG)');
+  assert.equal(noLiveRow.statusSource, 'saved');
+
+  // Live row exists with status null -> shows "Unknown (live)", NEVER falls back to saved status
+  const liveNullSfg = resolveOutputRollView({
+    barcodeId: 'SFG-LIVE-NULL',
+    stage: 'Lamination (Pass 1)',
+    status: 'In Stock (SFG)'
+  }, {
+    sfgGoods: [{ sfgBatchCode: 'SFG-LIVE-NULL', status: null }],
+    jobMaster
+  });
+  assert.equal(liveNullSfg.status, 'Unknown (live)');
+  assert.equal(liveNullSfg.savedStatus, 'In Stock (SFG)');
+  assert.equal(liveNullSfg.statusSource, 'live');
+
+  const liveNullInv = resolveOutputRollView({
+    barcodeId: 'FG-LIVE-NULL',
+    rollType: 'FG',
+    status: 'Ready for Dispatch'
+  }, {
+    inventoryRolls: [{ barcodeId: 'FG-LIVE-NULL', status: null }],
+    jobMaster
+  });
+  assert.equal(liveNullInv.status, 'Unknown (live)');
+  assert.equal(liveNullInv.savedStatus, 'Ready for Dispatch');
+  assert.equal(liveNullInv.statusSource, 'live');
+
+  // collectRecordBarcodeRefs includes outputRolls and rollsBreakdown output barcodes for live hydration
+  const collected = collectRecordBarcodeRefs({
+    outputRolls: [{ barcodeId: 'SFG-OUT-1' }],
+    rollsBreakdown: [{ sfgBatchCode: 'FG-OUT-2' }]
+  });
+  assert.ok(collected.includes('SFG-OUT-1'));
+  assert.ok(collected.includes('FG-OUT-2'));
+
+  const fromJob = resolveOutputRollView({ barcodeId: 'SFG-PRN-UNKNOWN', rollNo: 2 }, {
     jobMaster,
     recordPrint: { filmType: 'NYLON', micron: 15, widthMm: 800 }
   });
+  assert.equal(fromJob.specKind, 'print');
   assert.equal(fromJob.filmType, 'PET');
   assert.equal(fromJob.micron, 12);
   assert.equal(fromJob.widthMm, 610);
   assert.equal(fromJob.inwardDatetime, '');
 
-  const fromRecord = resolveOutputRollView({ barcode: 'SFG-BC-NO-JOB' }, {
+  const fromRecord = resolveOutputRollView({ barcode: 'SFG-PRN-NO-JOB' }, {
     recordPrint: { filmType: 'NYLON', micron: 15, widthMm: 800 }
   });
   assert.equal(fromRecord.filmType, 'NYLON');
@@ -173,12 +322,12 @@ test('the table falls back only for Printing rolls, leaves non-printing specs bl
   assert.equal(fromRecord.widthMm, 800);
 
   const zeroIsMissing = resolveOutputRollView({
-    barcodeId: 'SFG-BC-ZERO',
+    barcodeId: 'SFG-PRN-ZERO',
     filmType: '',
     micron: 0,
     widthMm: 0
   }, {
-    inventoryRolls: [{ barcodeId: 'SFG-BC-ZERO', filmType: 'PET', micron: 12, widthMm: 610 }]
+    inventoryRolls: [{ barcodeId: 'SFG-PRN-ZERO', filmType: 'PET', micron: 12, widthMm: 610 }]
   });
   assert.equal(zeroIsMissing.filmType, 'PET');
   assert.equal(zeroIsMissing.micron, 12);

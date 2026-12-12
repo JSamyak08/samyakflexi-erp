@@ -11620,6 +11620,7 @@ export default function InventoryManagement({
         const postedRollLines = rollLedgerTransactions(rollLedgerEntries, inventoryRolls);
         const postedIssues = postedRollLines.filter((line) => line.category === 'usage');
         const postedReturns = postedRollLines.filter((line) => line.category === 'inward');
+        const postedTransfers = postedRollLines.filter((line) => line.category === 'transfer');
         (productionRecords || []).forEach(rec => {
           (rec.materialsList || []).forEach((mat, idx) => {
             if (materialCoveredByRollLedger(mat, rec, rollLedgerEntries)) return;
@@ -11881,7 +11882,7 @@ export default function InventoryManagement({
         };
 
         const ledgerTab = ledgerFilterTab === 'reservation' && orderResTxLines.length === 0 ? 'all' : ledgerFilterTab;
-        const allTxLines = [...openingStockLine, ...inwardTxLines, ...openingReceiptLines, ...jobUsageLines, ...storeIssueLines, ...adjLines, ...orderResTxLines]
+        const allTxLines = [...openingStockLine, ...inwardTxLines, ...openingReceiptLines, ...jobUsageLines, ...postedTransfers, ...storeIssueLines, ...adjLines, ...orderResTxLines]
           .filter((tx) => !findRetiredBarcode(deletedBarcodes, tx.barcode));
         allTxLines.sort((a, b) => parseTxDate(a.date) - parseTxDate(b.date));
 
