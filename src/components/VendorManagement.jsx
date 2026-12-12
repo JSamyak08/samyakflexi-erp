@@ -176,7 +176,7 @@ export default function VendorManagement({ urlParams = {}, vendors = [], orders 
           recordId: vendorPayload.id,
           details: [
             { label: 'Company Name', value: companyName },
-            { label: 'Category', value: (selectedMaterials || []).join(', ') || 'N/A' },
+            { label: 'Materials', value: (selectedMaterials || []).join(', ') || 'N/A' },
             { label: 'GSTIN', value: gstin || 'N/A' }
           ],
           primaryActionText: 'Done'
@@ -190,7 +190,7 @@ export default function VendorManagement({ urlParams = {}, vendors = [], orders 
           recordId: vendorPayload.id,
           details: [
             { label: 'Company Name', value: companyName },
-            { label: 'Category', value: (selectedMaterials || []).join(', ') || 'N/A' },
+            { label: 'Materials', value: (selectedMaterials || []).join(', ') || 'N/A' },
             { label: 'GSTIN', value: gstin || 'N/A' }
           ],
           primaryActionText: 'Done'
