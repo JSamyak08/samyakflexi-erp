@@ -54,8 +54,10 @@ test('display formatting is applied to ISO values and leaves stored display text
   assert.equal(formatPlantDateTime('2026-12-09'), '9 Dec 2026');
   assert.equal(normalizeShortTimezoneOffset('2026-12-09 10:15:00+05'), '2026-12-09 10:15:00+05:00');
   assert.equal(normalizeShortTimezoneOffset('2026-12-09T04:45:00-03'), '2026-12-09T04:45:00-03:00');
+  assert.equal(normalizeShortTimezoneOffset('2026-12-09T11:12:00+0530'), '2026-12-09T11:12:00+05:30');
   assert.equal(`${formatPlantDateTime('2026-12-09 10:15:00+05')} IST`, '9 Dec 2026, 10:45 am IST');
   assert.equal(`${formatPlantDateTime('2026-12-09T04:45:00-03')} IST`, '9 Dec 2026, 1:15 pm IST');
+  assert.equal(formatPlantDateTime('2026-12-09T11:12:00+0530'), '9 Dec 2026, 11:12 am');
 
   // Inward UTC timestamp must convert to Asia/Kolkata (+05:30), never UTC + "IST"
   assert.equal(

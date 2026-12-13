@@ -269,14 +269,14 @@ export function rollLedgerTransactions(entries, rolls = []) {
       const toOrder = String(payload.toOrderId || payload.to_order_id || link.orderId || '').trim();
       const transferKg = Number(entry.qtyKg ?? entry.qty_kg ?? payload.qtyKg ?? payload.qty_kg) || 0;
       const transferRoute = [
-        fromOrder ? `From ${fromOrder}` : '',
+        fromOrder ? `from ${fromOrder}` : '',
         toOrder ? `to ${toOrder}` : ''
       ].filter(Boolean).join(' ');
       return [{
         ...common,
         txId: entry.id,
         category: 'transfer',
-        type: 'Balance roll transfer',
+        type: '🔁 Balance roll transfer',
         inwardQtyKg: 0,
         outwardQtyKg: 0,
         status: 'Transferred',

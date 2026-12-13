@@ -28,10 +28,8 @@ AS $$
     WHEN pg_catalog.jsonb_typeof(roll -> key) = 'null' THEN true
     WHEN pg_catalog.jsonb_typeof(roll -> key) = 'number' THEN false
     WHEN pg_catalog.jsonb_typeof(roll -> key) = 'string'
-      AND pg_catalog.btrim(roll ->> key) ~ '^-?[0-9]+(\.[0-9]+)?$' THEN false
-    WHEN pg_catalog.jsonb_typeof(roll -> key) = 'string'
-      AND pg_catalog.btrim(roll ->> key) = '' THEN true
-    ELSE true
+      AND pg_catalog.lower(pg_catalog.btrim(roll ->> key)) IN ('', '-', 'not recorded', 'null') THEN true
+    ELSE false
   END;
 $$;
 

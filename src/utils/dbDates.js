@@ -142,11 +142,14 @@ function isIsoLike(value) {
   return /^\d{4}-\d{2}-\d{2}/.test(value);
 }
 
-/** Normalize a short numeric timezone offset (e.g. +05 -> +05:00) only when a time part is present. */
+/** Normalize short numeric timezone offsets (+05 -> +05:00, +0530 -> +05:30) only when a time part is present. */
 export function normalizeShortTimezoneOffset(value) {
   const text = String(value ?? '').trim();
   const hasTimePart = (text.includes('T') || text.includes(' ')) && text.includes(':');
-  return hasTimePart ? text.replace(/([+-]\d{2})$/, '$1:00') : text;
+  if (!hasTimePart) return text;
+  return text
+    .replace(/([+-]\d{2})(\d{2})$/, '$1:$2')
+    .replace(/([+-]\d{2})$/, '$1:00');
 }
 
 /** Locale text for the screen. Strings that are already display text are left as stored. */

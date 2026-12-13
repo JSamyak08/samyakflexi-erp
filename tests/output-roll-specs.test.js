@@ -9,6 +9,7 @@ import {
   isPrintingOutputRoll,
   isPrintingOutputStage,
   jobStructureSpec,
+  outputRollStatusBadge,
   resolveOutputRollView,
   specsFromParentOrJob,
   stripRollNumberLabel
@@ -197,7 +198,7 @@ test('Decision A & B: non-printing rolls show job structure + roll width only, p
   // Layer without micron -> structure/micron blank, width shown; missing both never prints "Not recorded (Not recorded)"
   const incompleteLayers = jobStructureSpec({
     layers: [{ filmType: 'PET', micron: 12 }, { filmType: 'PE', micron: 0 }]
-  }, 'Lamination', { widthMm: 375 });
+  }, { widthMm: 375 });
   assert.equal(incompleteLayers.structure, null);
   assert.equal(incompleteLayers.totalMicron, null);
   assert.equal(incompleteLayers.widthMm, 375);
@@ -295,6 +296,33 @@ test('Decision A & B: non-printing rolls show job structure + roll width only, p
   assert.equal(liveNullInv.status, 'Unknown (live)');
   assert.equal(liveNullInv.savedStatus, 'Ready for Dispatch');
   assert.equal(liveNullInv.statusSource, 'live');
+
+  // (saved) suffix keeps Dispatched / Ready for Dispatch / Consumed badges; blank falls back to "Not recorded"
+  assert.deepEqual(outputRollStatusBadge('Dispatched (saved)'), {
+    variant: 'dispatched',
+    label: '🚚 Dispatched (saved)',
+    baseStatus: 'Dispatched'
+  });
+  assert.deepEqual(outputRollStatusBadge('Ready for Dispatch (saved)'), {
+    variant: 'ready',
+    label: '📦 Ready for Dispatch (saved)',
+    baseStatus: 'Ready for Dispatch'
+  });
+  assert.deepEqual(outputRollStatusBadge('Consumed (saved)'), {
+    variant: 'consumed',
+    label: 'Consumed (saved)',
+    baseStatus: 'Consumed'
+  });
+  assert.deepEqual(outputRollStatusBadge('Fully Consumed (saved)'), {
+    variant: 'consumed',
+    label: 'Fully Consumed (saved)',
+    baseStatus: 'Fully Consumed'
+  });
+  assert.deepEqual(outputRollStatusBadge(''), {
+    variant: 'default',
+    label: 'Not recorded',
+    baseStatus: ''
+  });
 
   // collectRecordBarcodeRefs includes outputRolls and rollsBreakdown output barcodes for live hydration
   const collected = collectRecordBarcodeRefs({
@@ -469,4 +497,71 @@ test('an SFG or FG batch output roll stores ISO inward time from now(), preserve
       ['SFG-LAM-A-R2', 3, undefined, undefined, undefined]
     ]
   );
+
+  // Incoming outputRolls[].rollNo on new batches is intentionally stripped by outputRollsOf and assigned sequentially (max + 1)
+  const incomingExplicitRollNo = buildSfgFgBatchPlan({
+    mode: 'SFG',
+    stageType: 'Laminated Rolls (First Pass) for Roll Form',
+    batchCode: 'SFG-LAM-C',
+    orderId: 'ORD-2026-153',
+    jobName: 'Darshan Milk',
+    jobCode: 'CYL-2026-232',
+    clientName: 'Nyra',
+    filmType: 'PET',
+    micron: 10,
+    widthMm: 910,
+    machineName: 'Lam 1',
+    operatorName: 'Ravi',
+    shift: 'Day Shift (8 AM - 8 PM)',
+    storageBay: 'SFG Bay 2',
+    productionDate: '2026-11-18',
+    now: 1794833999000,
+    parentBarcode: 'SFG-LOT-ORD-2026-153',
+    parentConsumedKg: 40,
+    stageMeters: 3000,
+    laminationWasteMeters: 50,
+    laminationPlainWastageKg: 0,
+    laminateWastageKg: 0,
+    adhesiveKg: 2,
+    adhesiveGsm: 2,
+    adhesiveItemId: 'ITEM-ADH',
+    substrateRolls: [{ barcode: 'RM-BOPP-2', consumedKg: 20, initialKg: 100, balanceLeftKg: 80, balanceMeters: 4000 }],
+    outputRolls: [
+      { rollNo: 99, barcodeId: 'SFG-LAM-C-R1', grossWeightKg: 25, tareWeightKg: 0, netWeightKg: 25, lengthMeters: 1200 }
+    ],
+    inventory: [
+      { id: 'ITEM-ADH', itemCode: 'ADH-1', itemName: 'PU Adhesive', category: 'Adhesives', availableQtyKg: 50 }
+    ],
+    inventoryRolls: [{
+      barcodeId: 'RM-BOPP-2',
+      itemId: 'ITEM-BOPP',
+      filmType: 'BOPP',
+      micron: 20,
+      widthMm: 910,
+      availableWeightKg: 100,
+      netWeightKg: 100,
+      lengthMeters: 5000
+    }],
+    sfgGoods: [{
+      sfgBatchCode: 'SFG-LOT-ORD-2026-153',
+      orderId: 'ORD-2026-153',
+      availableKg: 100,
+      totalNetKg: 100
+    }],
+    existingRecord: {
+      id: 'PR-ORD-2026-153',
+      orderId: 'ORD-2026-153',
+      sfgFgBatches: [
+        { batchCode: 'SFG-LAM-A', process: 'lamination-1', netKg: 30, meters: 1500 },
+        { batchCode: 'SFG-LAM-B', process: 'lamination-1', netKg: 25, meters: 1200 }
+      ],
+      outputRolls: [
+        { batchCode: 'SFG-LAM-A', rollNo: 1, barcodeId: 'SFG-LAM-A-R1', netWeightKg: 30 },
+        { batchCode: 'SFG-LAM-B', rollNo: 2, barcodeId: 'SFG-LAM-B-R1', netWeightKg: 25 }
+      ]
+    }
+  });
+  assert.equal(incomingExplicitRollNo.ok, true, (incomingExplicitRollNo.errors || []).join('\n'));
+  const newCRoll = incomingExplicitRollNo.productionRecord.outputRolls.find((r) => r.barcodeId === 'SFG-LAM-C-R1');
+  assert.equal(newCRoll.rollNo, 3);
 });

@@ -75,7 +75,6 @@ import {
 } from '../services/supabaseDataService';
 import {
   hydrateMissingRollsForRecord,
-  isConsumedRollStatus,
   mergeInventoryRollsByBarcode
 } from '../utils/inventoryRollStatuses';
 import ProductionRecordCorrectionModal from './ProductionRecordCorrectionModal';
@@ -116,7 +115,7 @@ import { userHasAnyRole } from '../assignedRoles';
 import { canShowAdminClose, ORDER_CLOSE_DISPATCH_PCT, promptAdminCloseOrder } from '../utils/orderAutoClose';
 import { cleanOrderIdToken, findOrderByRecordStrict, recordBelongsToOrder } from '../utils/jobRouting';
 import { readablePlantDate } from '../utils/barcodeMaterialTrace';
-import { formatOutputRollSpecLabel, resolveOutputRollView } from '../utils/outputRollSpecs';
+import { formatOutputRollSpecLabel, outputRollStatusBadge, resolveOutputRollView } from '../utils/outputRollSpecs';
 
 function measureInputValue(value, fallback) {
   const primary = finiteNumber(value);
@@ -3363,7 +3362,7 @@ export default function ProductionRecordManagement({
                             },
                             index: idx
                           });
-                          const status = view.status;
+                          const badge = outputRollStatusBadge(view.status, NOT_RECORDED);
                           return (
                             <tr key={idx}>
                               <td style={{ fontWeight: '700' }}>Roll #{view.rollNoLabel}</td>
@@ -3379,21 +3378,21 @@ export default function ProductionRecordManagement({
                                 )}
                               </td>
                               <td>
-                                {status === 'Dispatched' ? (
+                                {badge.variant === 'dispatched' ? (
                                   <span className="badge" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', fontSize: '0.68rem', fontWeight: '800' }}>
-                                    🚚 Dispatched
+                                    {badge.label}
                                   </span>
-                                ) : status === 'Ready for Dispatch' ? (
+                                ) : badge.variant === 'ready' ? (
                                   <span className="badge" style={{ background: '#f0fdf4', color: '#16a34a', border: '1px solid #bbf7d0', fontSize: '0.68rem', fontWeight: '700' }}>
-                                    📦 Ready for Dispatch
+                                    {badge.label}
                                   </span>
-                                ) : isConsumedRollStatus(status) ? (
+                                ) : badge.variant === 'consumed' ? (
                                   <span className="badge" style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', fontSize: '0.68rem', fontWeight: '700' }}>
-                                    {status}
+                                    {badge.label}
                                   </span>
                                 ) : (
                                   <span className="badge" style={{ background: '#f8fafc', color: '#475569', border: '1px solid #cbd5e1', fontSize: '0.68rem' }}>
-                                    {status || 'In Stock'}
+                                    {badge.label}
                                   </span>
                                 )}
                               </td>

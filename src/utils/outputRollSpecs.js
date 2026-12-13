@@ -1,14 +1,16 @@
 /**
- * Specs and labels for production output rolls.
+ * Specs, labels, and status badges for production output rolls.
  *
- * Consume and batch saves write filmType, micron, and widthMm onto each new
- * roll. Older rows omit them. The production record table fills those gaps
- * from stock already loaded in the client, then from the job, before it
- * shows "Not recorded". A stored roll number is a number. Older saves stored
- * the words "Roll #3", which the table then prefixed again.
+ * Consume and batch saves record filmType, micron, and widthMm only for
+ * Printing rolls; non-printing stages (Lamination, Slitting, Pouching, FG)
+ * show job structure (layers) + total micron + recorded roll width at display
+ * time without falling back to print film. Live stock status prefers
+ * sfg_goods then inventory_rolls, else "<saved> (saved)". Legacy "Roll #"
+ * prefixes on stored roll numbers are stripped before rendering.
  */
 
 import { finiteNumber, printLayerSpec } from './jobMasterGuardrails.js';
+import { isConsumedRollStatus } from './inventoryRollStatuses.js';
 
 const ROLL_PREFIX = /^roll\s*#\s*/i;
 const BLANK_TEXT = new Set(['', '-', 'not recorded', 'null', 'undefined']);
@@ -141,7 +143,7 @@ export function specsFromParentOrJob(parent, jobMaster, stage = '') {
   };
 }
 
-export function jobStructureSpec(jobMaster, _stage = '', roll = null) {
+export function jobStructureSpec(jobMaster, roll = null) {
   const widthMm = usefulMeasure(roll?.widthMm ?? roll?.width_mm);
   const layers = Array.isArray(jobMaster?.layers) ? jobMaster.layers : [];
   if (layers.length === 0) {
@@ -163,6 +165,25 @@ export function jobStructureSpec(jobMaster, _stage = '', roll = null) {
     totalMicron: Number(sumMicron.toFixed(4)),
     widthMm
   };
+}
+
+export function stripSavedStatusSuffix(status = '') {
+  return text(status).replace(/\s*\(saved\)$/i, '').trim();
+}
+
+export function outputRollStatusBadge(status = '', fallback = 'Not recorded') {
+  const full = text(status);
+  const base = stripSavedStatusSuffix(full);
+  if (base === 'Dispatched') {
+    return { variant: 'dispatched', label: `🚚 ${full}`, baseStatus: base };
+  }
+  if (base === 'Ready for Dispatch') {
+    return { variant: 'ready', label: `📦 ${full}`, baseStatus: base };
+  }
+  if (isConsumedRollStatus(base)) {
+    return { variant: 'consumed', label: full, baseStatus: base };
+  }
+  return { variant: 'default', label: full || fallback, baseStatus: base };
 }
 
 export function formatOutputRollSpecLabel(view) {
@@ -248,7 +269,7 @@ export function resolveOutputRollView(roll, {
   }
 
   if (!allowPrintSpecFallback) {
-    const structSpec = jobStructureSpec(jobMaster, stage, source);
+    const structSpec = jobStructureSpec(jobMaster, source);
     return {
       rollNoLabel: displayRollNumber(source, index),
       specKind: 'structure',

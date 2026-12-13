@@ -254,7 +254,8 @@ test('real schema through 20261209100000: backfill runs without trigger disable,
           {"barcodeId": "SFG-PRN-PRINT-ONLY", "rollNo": "Roll #1", "netWeightKg": 9},
           {"barcodeId": "SFG-BC-NO-STOCK", "rollNo": "Roll #2", "netWeightKg": 7},
           {"barcodeId": "SFG-STAGE-UPPER", "rollNo": "Roll #3", "stage": "PRINTING ", "netWeightKg": 8},
-          {"barcodeId": "SFG-STAGE-RUN", "rollNo": "Roll #4", "stage": "Print Run", "netWeightKg": 8}
+          {"barcodeId": "SFG-STAGE-RUN", "rollNo": "Roll #4", "stage": "Print Run", "netWeightKg": 8},
+          {"barcodeId": "SFG-PRN-TEXT-WIDTH", "rollNo": "Roll #5", "widthMm": "800 mm", "micron": 0, "netWeightKg": 6}
         ]
       }'::jsonb
     );
@@ -339,6 +340,10 @@ test('real schema through 20261209100000: backfill runs without trigger disable,
   assert.equal(printOnly[2].filmType, 'NYLON');
   assert.equal(printOnly[3].barcodeId, 'SFG-STAGE-RUN');
   assert.equal(printOnly[3].filmType, 'NYLON');
+  assert.equal(printOnly[4].barcodeId, 'SFG-PRN-TEXT-WIDTH');
+  assert.equal(printOnly[4].widthMm, '800 mm');
+  assert.equal(printOnly[4].micron, 0);
+  assert.equal(printOnly[4].filmType, 'NYLON');
 
   // Output-roll-only save on PR-ORD-2026-232 leaves ledger untouched
   await db.exec(`

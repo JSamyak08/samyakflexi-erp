@@ -14,7 +14,7 @@
     "start": "node server.js",
     "lint": "eslint .",
     "check:prod-schema": "node scripts/check-prod-schema.mjs",
-    "test": "node --test --test-force-exit 'tests/*.test.js'",
+    "test": "node --test \"tests/*.test.js\"",
     "preview": "vite preview"
   },
   "dependencies": {

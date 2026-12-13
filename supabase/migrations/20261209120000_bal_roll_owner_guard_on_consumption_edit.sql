@@ -127,7 +127,7 @@ BEGIN
   next_bal_code := CASE WHEN next_balance > 0 THEN parent_barcode || '-BAL' ELSE NULL END;
 
   IF next_balance > 0
-     AND entry.consumed_kg IS NOT NULL
+     AND COALESCE(entry.consumed_kg, 0) > 0
      AND (
        chosen_consumed IS DISTINCT FROM entry.consumed_kg
        OR chosen_initial IS DISTINCT FROM COALESCE(entry.initial_kg, chosen_initial)
@@ -140,10 +140,13 @@ BEGIN
       AND (
         (
           NULLIF(btrim(COALESCE(r.order_id, '')), '') IS NOT NULL
-          AND NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NOT NULL
-          AND lower(btrim(r.order_id)) IS DISTINCT FROM lower(btrim(entry.order_id))
+          AND (
+            NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NULL
+            OR lower(btrim(r.order_id)) IS DISTINCT FROM lower(btrim(entry.order_id))
+          )
         )
         OR private.roll_status_blocked(r.status)
+        OR lower(btrim(COALESCE(r.status, ''))) = 'issued'
         OR COALESCE(r.status, '') ILIKE 'issued to%'
       )
     LIMIT 1;
@@ -153,10 +156,25 @@ BEGIN
         INTO bal_used_by_order
       FROM public.inventory_ledger_entries AS onward
       WHERE lower(btrim(onward.barcode)) = lower(btrim(next_bal_code))
-        AND onward.entry_kind IN ('issue', 'roll_transfer')
+        AND (
+          onward.entry_kind = 'issue'
+          OR (
+            onward.entry_kind = 'roll_transfer'
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.inventory_rolls AS cur
+              WHERE lower(btrim(cur.barcode_id)) = lower(btrim(next_bal_code))
+                AND NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NOT NULL
+                AND lower(btrim(COALESCE(cur.order_id, ''))) = lower(btrim(entry.order_id))
+                AND lower(btrim(COALESCE(cur.status, ''))) = 'in stock (rm)'
+            )
+          )
+        )
         AND NULLIF(btrim(COALESCE(onward.order_id, '')), '') IS NOT NULL
-        AND NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NOT NULL
-        AND lower(btrim(onward.order_id)) IS DISTINCT FROM lower(btrim(entry.order_id))
+        AND (
+          NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NULL
+          OR lower(btrim(onward.order_id)) IS DISTINCT FROM lower(btrim(entry.order_id))
+        )
       ORDER BY onward.occurred_at DESC NULLS LAST, onward.id DESC
       LIMIT 1;
     END IF;
@@ -167,6 +185,7 @@ BEGIN
          WHERE lower(btrim(r.barcode_id)) = lower(btrim(next_bal_code))
            AND (
              private.roll_status_blocked(r.status)
+             OR lower(btrim(COALESCE(r.status, ''))) = 'issued'
              OR COALESCE(r.status, '') ILIKE 'issued to%'
            )
        )
@@ -174,9 +193,11 @@ BEGIN
          SELECT 1 FROM public.inventory_ledger_entries AS onward
          WHERE lower(btrim(onward.barcode)) = lower(btrim(next_bal_code))
            AND onward.entry_kind = 'issue'
+           AND onward.id IS DISTINCT FROM entry.id
            AND (
              NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NULL
-             OR lower(btrim(COALESCE(onward.order_id, ''))) IS DISTINCT FROM lower(btrim(entry.order_id))
+             OR NULLIF(btrim(COALESCE(onward.order_id, '')), '') IS NULL
+             OR lower(btrim(onward.order_id)) IS DISTINCT FROM lower(btrim(entry.order_id))
            )
        )
     THEN
@@ -321,10 +342,13 @@ BEGIN
         -- A balance roll that another job has already taken stays where it is:
         -- it is not moved back to this order or put back in stock.
         AND (
-          NULLIF(btrim(COALESCE(EXCLUDED.order_id, '')), '') IS NULL
-          OR NULLIF(btrim(COALESCE(public.inventory_rolls.order_id, '')), '') IS NULL
-          OR lower(btrim(public.inventory_rolls.order_id)) = lower(btrim(EXCLUDED.order_id))
+          NULLIF(btrim(COALESCE(public.inventory_rolls.order_id, '')), '') IS NULL
+          OR (
+            NULLIF(btrim(COALESCE(EXCLUDED.order_id, '')), '') IS NOT NULL
+            AND lower(btrim(public.inventory_rolls.order_id)) = lower(btrim(EXCLUDED.order_id))
+          )
         )
+        AND lower(btrim(COALESCE(public.inventory_rolls.status, ''))) <> 'issued'
         AND COALESCE(public.inventory_rolls.status, '') NOT ILIKE 'issued to%'
         AND NOT EXISTS (
           SELECT 1
@@ -339,10 +363,14 @@ BEGIN
           status = 'Consumed'
       WHERE lower(btrim(barcode_id)) = lower(btrim(COALESCE(entry.balance_barcode, parent_barcode || '-BAL')))
         AND NOT private.roll_status_blocked(status)
+        AND lower(btrim(COALESCE(status, ''))) <> 'issued'
+        AND COALESCE(status, '') NOT ILIKE 'issued to%'
         AND (
-          NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NULL
-          OR NULLIF(btrim(COALESCE(order_id, '')), '') IS NULL
-          OR lower(btrim(order_id)) = lower(btrim(entry.order_id))
+          NULLIF(btrim(COALESCE(order_id, '')), '') IS NULL
+          OR (
+            NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NOT NULL
+            AND lower(btrim(order_id)) = lower(btrim(entry.order_id))
+          )
         );
     END IF;
   END IF;
@@ -1444,9 +1472,11 @@ BEGIN
         SET length_meters = round(v_new_bal_m)
         WHERE lower(btrim(barcode_id)) = lower(v_code || '-BAL')
           AND (
-            NULLIF(btrim(COALESCE(v_rec.order_id, '')), '') IS NULL
-            OR NULLIF(btrim(COALESCE(order_id, '')), '') IS NULL
-            OR lower(btrim(order_id)) = lower(btrim(v_rec.order_id))
+            NULLIF(btrim(COALESCE(order_id, '')), '') IS NULL
+            OR (
+              NULLIF(btrim(COALESCE(v_rec.order_id, '')), '') IS NOT NULL
+              AND lower(btrim(order_id)) = lower(btrim(v_rec.order_id))
+            )
           );
       END IF;
     END LOOP;

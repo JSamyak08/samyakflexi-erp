@@ -301,13 +301,14 @@ test('roll_transfer entries render as Balance roll transfer with 0 inward/outwar
   assert.equal(lines.length, 1);
   const transfer = lines[0];
   assert.equal(transfer.category, 'transfer');
-  assert.equal(transfer.type, 'Balance roll transfer');
+  assert.equal(transfer.type, '🔁 Balance roll transfer');
   assert.equal(transfer.inwardQtyKg, 0);
   assert.equal(transfer.outwardQtyKg, 0);
   assert.equal(transfer.adjQtyKg, 0);
   assert.equal(transfer.totalValue, 0);
   assert.match(transfer.subParty, /ORD-2026-232/);
   assert.match(transfer.subParty, /ORD-2026-255/);
+  assert.match(transfer.notes, /\(from ORD-2026-232 to ORD-2026-255\)/);
   assert.match(transfer.notes, /54\.23 kg/);
   assert.match(transfer.notes, /ORD-2026-232/);
   assert.match(transfer.notes, /ORD-2026-255/);
