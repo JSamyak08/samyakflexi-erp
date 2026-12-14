@@ -76,6 +76,8 @@ test('backfill SQL has no transaction/trigger disable wrappers, requires 2026120
   assert.match(backfillSql, /\^\(printing\|printed\|print run\|rotogravure\)/);
   assert.match(backfillSql, /\^SFG-PRN-/);
   assert.match(backfillSql, /DROP FUNCTION IF EXISTS private\.fill_output_roll_specs/);
+  assert.doesNotMatch(backfillSql, /print_width_mm/);
+  assert.doesNotMatch(dryRunSql, /print_width_mm/);
   assert.match(backfillSql, /ORDER BY s\.created_at DESC NULLS LAST/);
   assert.match(backfillSql, /ORDER BY i\.inward_datetime DESC NULLS LAST/);
   assert.match(backfillSql, /to_char\(v_inward AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS\.MS"Z"'\)/);
@@ -125,7 +127,8 @@ test('real schema through 20261209100000: backfill runs without trigger disable,
       ('RM-BC-SIL/GRN/26-27/166-L2-R1-BAL', 'RM-BC-SIL/GRN/26-27/166-L2-R1-BAL', 'RAW_MATERIAL', 'Film - Remaining Balance Roll', 'Raw Material (RM)', 'ORD-2026-255', 'Later Job 255', 'PET', 12, 800, 0, 0, 0, '2026-11-18T10:00:00Z', 'Issued to Printing', NULL),
       ('SFG-BC-ORD2026290-1111', 'SFG-BC-ORD2026290-1111', 'SEMI_FINISHED_GOODS', 'Lam SFG', 'Semi-Finished Goods (SFG)', 'ORD-2026-290', 'Peas 400gm', 'BOPP', 15, 700, 20, 0, 20, '2026-12-01T08:30:00Z', 'Fully Consumed', 'Lamination - First Pass'),
       ('SFG-BC-PRINT-1', 'SFG-BC-PRINT-1', 'SEMI_FINISHED_GOODS', 'Printed SFG', 'Semi-Finished Goods (SFG)', 'ORD-2026-290', 'Peas 400gm', 'LDPE', 20, 800, 40, 0, 40, '2026-11-20T04:15:00Z', 'Fully Consumed', 'Printed Rolls'),
-      ('FG-BC-ORD2026290-2222', 'FG-BC-ORD2026290-2222', 'FG', 'Laminated FG', 'Finished Goods (FG)', 'ORD-2026-290', 'Peas 400gm', 'CPP', 30, 400, 10, 10, 10, '2026-12-02T09:30:00Z', 'Ready for Dispatch', 'Laminated Rolls (Second Pass)');
+      ('FG-BC-ORD2026290-2222', 'FG-BC-ORD2026290-2222', 'FG', 'Laminated FG', 'Finished Goods (FG)', 'ORD-2026-290', 'Peas 400gm', 'CPP', 30, 400, 10, 10, 10, '2026-12-02T09:30:00Z', 'Ready for Dispatch', 'Laminated Rolls (Second Pass)'),
+      ('FG-SLT-STOCK-WIDTH', 'FG-SLT-STOCK-WIDTH', 'FG', 'Slit FG', 'Finished Goods (FG)', 'ORD-2026-216', 'Job 216 (PET 12 / NGP 55)', 'NGP', 55, 375, 18, 18, 18, '2026-12-04T09:00:00Z', 'Ready for Dispatch', 'Slitting & Rewinding');
 
     INSERT INTO public.inventory_ledger_entries (
       id, entry_kind, scope_key, stage, barcode, order_id, production_record_id, qty_kg
@@ -188,7 +191,8 @@ test('real schema through 20261209100000: backfill runs without trigger disable,
       '[]'::jsonb,
       '{
         "outputRolls": [
-          {"rollNo":"Roll #1","barcodeId":"FG-SLT-216-1","rollType":"FG","stage":"Slitting & Rewinding","netWeightKg":22,"widthMm":375}
+          {"rollNo":"Roll #1","barcodeId":"FG-SLT-216-1","rollType":"FG","stage":"Slitting & Rewinding","netWeightKg":22,"widthMm":375},
+          {"rollNo":"Roll #2","barcodeId":"FG-SLT-STOCK-WIDTH","rollType":"FG","stage":"Slitting & Rewinding","netWeightKg":18}
         ]
       }'::jsonb
     ),
@@ -275,7 +279,7 @@ test('real schema through 20261209100000: backfill runs without trigger disable,
   // Apply 20261209110000_backfill_output_roll_specs.sql with NO trigger disable
   await db.exec(backfillSql);
 
-  const helperAfter = await db.query(`SELECT to_regprocedure('private.fill_output_roll_specs(jsonb,text,numeric,numeric)') AS fn`);
+  const helperAfter = await db.query(`SELECT to_regprocedure('private.fill_output_roll_specs(jsonb,text,numeric)') AS fn`);
   assert.equal(helperAfter.rows[0].fn, null);
 
   // inventory_rolls, inventory_ledger_entries, roll_consumption_exceptions must be untouched
@@ -292,19 +296,22 @@ test('real schema through 20261209100000: backfill runs without trigger disable,
   }
   assert.equal(rec209[2].inwardDatetime, '2026-12-03T10:00:00.000Z');
 
-  // ORD-2026-216-shaped slit roll preserves explicit roll widthMm 375 and leaves filmType/micron blank
-  const rec216 = (await db.query(`SELECT process_logs -> 'outputRolls' -> 0 AS r FROM public.production_records WHERE id = 'REC-216'`)).rows[0].r;
-  assert.equal(rec216.filmType, undefined);
-  assert.equal(rec216.micron, undefined);
-  assert.equal(Number(rec216.widthMm), 375);
+  // ORD-2026-216-shaped slit rolls: saved width 375 stays, blank width fills from inventory_rolls (375), filmType/micron blank
+  const rec216All = (await db.query(`SELECT process_logs -> 'outputRolls' AS rolls FROM public.production_records WHERE id = 'REC-216'`)).rows[0].rolls;
+  assert.equal(rec216All[0].filmType, undefined);
+  assert.equal(rec216All[0].micron, undefined);
+  assert.equal(Number(rec216All[0].widthMm), 375);
+  assert.equal(rec216All[1].filmType, undefined);
+  assert.equal(rec216All[1].micron, undefined);
+  assert.equal(Number(rec216All[1].widthMm), 375);
 
-  // Non-printing lamination SFG and laminated FG in REC-290 keep specs blank; only rollNo + UTC Z inwardDatetime filled
+  // Non-printing lamination SFG and laminated FG in REC-290 keep filmType/micron unchanged; widthMm fills from inventory_rolls only
   const rec290 = await db.query(`SELECT process_logs FROM public.production_records WHERE id = 'REC-290'`);
   const lamRoll = rec290.rows[0].process_logs.outputRolls[0];
   assert.equal(lamRoll.rollNo, 3);
   assert.equal(lamRoll.filmType, undefined);
   assert.equal(lamRoll.micron, undefined);
-  assert.equal(lamRoll.widthMm, undefined);
+  assert.equal(Number(lamRoll.widthMm), 700);
   assert.equal(lamRoll.inwardDatetime, '2026-12-01T08:30:00.000Z');
 
   const fgRoll = rec290.rows[0].process_logs.rollsBreakdown[0];
@@ -312,22 +319,22 @@ test('real schema through 20261209100000: backfill runs without trigger disable,
   assert.equal(fgRoll.unitNo, 8);
   assert.equal(fgRoll.filmType, 'Not recorded');
   assert.equal(fgRoll.micron, null);
-  assert.equal(fgRoll.widthMm, undefined);
+  assert.equal(Number(fgRoll.widthMm), 400);
   assert.equal(fgRoll.inwardDatetime, '2026-12-02T09:30:00.000Z');
 
-  // Printing rolls (REC-232 and blank-stage SFG-PRN-*) get filmType, micron, widthMm; unknown non-SFG-PRN stays blank
+  // AC: Printing rolls fill filmType & micron only; missing widthMm is NEVER filled from record/stock (shows Not recorded)
   const rec232Print = (await db.query(`SELECT process_logs -> 'outputRolls' -> 0 AS r FROM public.production_records WHERE id = 'PR-ORD-2026-232'`)).rows[0].r;
   assert.equal(rec232Print.rollNo, 1);
   assert.equal(rec232Print.filmType, 'PET');
   assert.equal(Number(rec232Print.micron), 12);
-  assert.equal(Number(rec232Print.widthMm), 610);
+  assert.equal(rec232Print.widthMm, undefined);
   assert.equal(rec232Print.inwardDatetime, '2026-11-20T04:15:00.000Z');
 
   const printOnly = (await db.query(`SELECT process_logs -> 'outputRolls' AS rolls FROM public.production_records WHERE id = 'REC-PRINT-ONLY'`)).rows[0].rolls;
   assert.equal(printOnly[0].barcodeId, 'SFG-PRN-PRINT-ONLY');
   assert.equal(printOnly[0].filmType, 'NYLON');
   assert.equal(Number(printOnly[0].micron), 15);
-  assert.equal(Number(printOnly[0].widthMm), 800);
+  assert.equal(printOnly[0].widthMm, undefined);
   assert.equal(printOnly[0].rollNo, 1);
 
   assert.equal(printOnly[1].barcodeId, 'SFG-BC-NO-STOCK');

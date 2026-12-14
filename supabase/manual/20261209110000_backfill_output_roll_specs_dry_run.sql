@@ -64,8 +64,7 @@ $$;
 CREATE OR REPLACE FUNCTION pg_temp.fill_output_roll_specs(
   roll jsonb,
   print_film text,
-  print_micron numeric,
-  print_width numeric
+  print_micron numeric
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -92,7 +91,6 @@ DECLARE
   v_is_printing boolean;
   v_film text;
   v_micron numeric;
-  v_width_mm numeric;
   v_inward timestamptz;
 BEGIN
   IF roll IS NULL OR pg_catalog.jsonb_typeof(roll) IS DISTINCT FROM 'object' THEN
@@ -176,16 +174,9 @@ BEGIN
         next_roll := pg_catalog.jsonb_set(next_roll, '{micron}', pg_catalog.to_jsonb(v_micron), true);
       END IF;
     END IF;
-
-    IF pg_temp.output_roll_number_missing(next_roll, 'widthMm') THEN
-      v_width_mm := coalesce(
-        sfg_width,
-        inv_width,
-        CASE WHEN print_width > 0 THEN print_width ELSE NULL END
-      );
-      IF v_width_mm IS NOT NULL THEN
-        next_roll := pg_catalog.jsonb_set(next_roll, '{widthMm}', pg_catalog.to_jsonb(v_width_mm), true);
-      END IF;
+  ELSE
+    IF pg_temp.output_roll_number_missing(next_roll, 'widthMm') AND inv_width IS NOT NULL THEN
+      next_roll := pg_catalog.jsonb_set(next_roll, '{widthMm}', pg_catalog.to_jsonb(inv_width), true);
     END IF;
   END IF;
 
@@ -221,14 +212,6 @@ WITH spec_rows AS (
         THEN (rec.process_logs ->> 'printMicron')::numeric
       END
     ) AS print_micron,
-    coalesce(
-      CASE WHEN rec.print_width_mm > 0 THEN rec.print_width_mm END,
-      CASE
-        WHEN btrim(coalesce(rec.process_logs ->> 'printWidthMm', '')) ~ '^[0-9]+(\.[0-9]+)?$'
-         AND (rec.process_logs ->> 'printWidthMm')::numeric > 0
-        THEN (rec.process_logs ->> 'printWidthMm')::numeric
-      END
-    ) AS print_width,
     rec.process_logs
   FROM public.production_records AS rec
   WHERE jsonb_typeof(rec.process_logs) = 'object'
@@ -252,12 +235,12 @@ SELECT
 FROM spec_rows
 CROSS JOIN LATERAL (
   SELECT 'outputRolls'::text AS array_name, elems.ordinality, elems.value AS roll,
-         pg_temp.fill_output_roll_specs(elems.value, spec_rows.print_film, spec_rows.print_micron, spec_rows.print_width) AS filled
+         pg_temp.fill_output_roll_specs(elems.value, spec_rows.print_film, spec_rows.print_micron) AS filled
   FROM jsonb_array_elements(spec_rows.process_logs -> 'outputRolls') WITH ORDINALITY AS elems(value, ordinality)
   WHERE jsonb_typeof(spec_rows.process_logs -> 'outputRolls') = 'array'
   UNION ALL
   SELECT 'rollsBreakdown'::text, elems.ordinality, elems.value,
-         pg_temp.fill_output_roll_specs(elems.value, spec_rows.print_film, spec_rows.print_micron, spec_rows.print_width)
+         pg_temp.fill_output_roll_specs(elems.value, spec_rows.print_film, spec_rows.print_micron)
   FROM jsonb_array_elements(spec_rows.process_logs -> 'rollsBreakdown') WITH ORDINALITY AS elems(value, ordinality)
   WHERE jsonb_typeof(spec_rows.process_logs -> 'rollsBreakdown') = 'array'
 ) AS listed

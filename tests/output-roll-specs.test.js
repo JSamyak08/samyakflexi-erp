@@ -186,7 +186,19 @@ test('Decision A & B: non-printing rolls show job structure + roll width only, p
   assert.equal(laminatedNoWidth.widthMm, null);
   assert.equal(formatOutputRollSpecLabel(laminatedNoWidth), 'PET 12 / METPET 12 / NGP 30 — 54µ (Not recorded)');
 
-  // ORD-2026-216 slit roll widthMm 375 -> PET 12 / NGP 55 — 67µ (375 mm)
+  // AD: Slit roll with no saved width falls back to its inventory_rolls stock width (375 mm), never printWidthMm
+  const slitFromStock = resolveOutputRollView({
+    barcodeId: 'FG-SLT-STOCK-WIDTH',
+    stage: 'Slitting & Rewinding'
+  }, {
+    inventoryRolls: [{ barcodeId: 'FG-SLT-STOCK-WIDTH', widthMm: 375, status: 'Ready for Dispatch' }],
+    jobMaster: jm216
+  });
+  assert.equal(slitFromStock.specKind, 'structure');
+  assert.equal(slitFromStock.widthMm, 375);
+  assert.equal(formatOutputRollSpecLabel(slitFromStock), 'PET 12 / NGP 55 — 67µ (375 mm)');
+
+  // AD: ORD-2026-216 slit roll with saved widthMm 375 -> PET 12 / NGP 55 — 67µ (375 mm)
   const slit216 = resolveOutputRollView({
     barcodeId: 'FG-SLT-216',
     stage: 'Slitting & Rewinding',
@@ -237,7 +249,7 @@ test('Decision A & B: non-printing rolls show job structure + roll width only, p
   assert.equal(printed.savedStatus, 'In Stock');
   assert.equal(printed.statusSource, 'live');
 
-  // FG saved "Ready for Dispatch" + live "Dispatched" -> "Dispatched"
+  // FG saved "Ready for Dispatch" + live "Dispatched" -> "Dispatched", non-printing stock width 400 used
   const laminatedFg = resolveOutputRollView({
     barcodeId: 'FG-BC-1',
     rollNo: 'Roll #9',
@@ -256,7 +268,7 @@ test('Decision A & B: non-printing rolls show job structure + roll width only, p
   assert.equal(laminatedFg.specKind, 'structure');
   assert.equal(laminatedFg.filmType, null);
   assert.equal(laminatedFg.micron, null);
-  assert.equal(laminatedFg.widthMm, null);
+  assert.equal(laminatedFg.widthMm, 400);
   assert.equal(laminatedFg.inwardDatetime, '2026-10-02T01:00:00.000Z');
   assert.equal(laminatedFg.status, 'Dispatched');
   assert.equal(laminatedFg.savedStatus, 'Ready for Dispatch');
@@ -332,6 +344,7 @@ test('Decision A & B: non-printing rolls show job structure + roll width only, p
   assert.ok(collected.includes('SFG-OUT-1'));
   assert.ok(collected.includes('FG-OUT-2'));
 
+  // AC: Printing roll with no saved width shows Not recorded (never falls back to job/record/stock width)
   const fromJob = resolveOutputRollView({ barcodeId: 'SFG-PRN-UNKNOWN', rollNo: 2 }, {
     jobMaster,
     recordPrint: { filmType: 'NYLON', micron: 15, widthMm: 800 }
@@ -339,7 +352,8 @@ test('Decision A & B: non-printing rolls show job structure + roll width only, p
   assert.equal(fromJob.specKind, 'print');
   assert.equal(fromJob.filmType, 'PET');
   assert.equal(fromJob.micron, 12);
-  assert.equal(fromJob.widthMm, 610);
+  assert.equal(fromJob.widthMm, null);
+  assert.equal(formatOutputRollSpecLabel(fromJob), 'PET 12µ (Not recorded)');
   assert.equal(fromJob.inwardDatetime, '');
 
   const fromRecord = resolveOutputRollView({ barcode: 'SFG-PRN-NO-JOB' }, {
@@ -347,7 +361,8 @@ test('Decision A & B: non-printing rolls show job structure + roll width only, p
   });
   assert.equal(fromRecord.filmType, 'NYLON');
   assert.equal(fromRecord.micron, 15);
-  assert.equal(fromRecord.widthMm, 800);
+  assert.equal(fromRecord.widthMm, null);
+  assert.equal(formatOutputRollSpecLabel(fromRecord), 'NYLON 15µ (Not recorded)');
 
   const zeroIsMissing = resolveOutputRollView({
     barcodeId: 'SFG-PRN-ZERO',
@@ -359,7 +374,7 @@ test('Decision A & B: non-printing rolls show job structure + roll width only, p
   });
   assert.equal(zeroIsMissing.filmType, 'PET');
   assert.equal(zeroIsMissing.micron, 12);
-  assert.equal(zeroIsMissing.widthMm, 610);
+  assert.equal(zeroIsMissing.widthMm, null);
 });
 
 test('an SFG or FG batch output roll stores ISO inward time from now(), preserves re-saved batch rollNos, and skips print specs for non-printing', () => {

@@ -2,10 +2,12 @@
 -- outputRolls and rollsBreakdown are the arrays the Production Record table reads.
 -- For Printing rolls (stage starts with Printing / Printed / Print run / Rotogravure,
 -- or blank stage on a non-FG SFG-PRN-* barcode or stock with printing sfg_type), a missing
--- filmType, micron, or widthMm is copied from sfg_goods (sfg_batch_code), then
--- inventory_rolls (barcode_id), then this record's print film fields. Non-printing stages
--- (Lamination, Slitting, Pouching, Reprint, Inspection, FG, or unknown non-SFG-PRN- barcodes)
--- keep rollNo / unitNo normalization and inwardDatetime only (skipping filmType/micron/widthMm).
+-- filmType or micron is copied from sfg_goods (sfg_batch_code), then
+-- inventory_rolls (barcode_id), then this record's print film fields; widthMm uses only the
+-- value saved on the output roll itself. Non-printing stages (Lamination, Slitting, Pouching,
+-- Reprint, Inspection, FG, or unknown non-SFG-PRN- barcodes) skip filmType and micron, keep
+-- rollNo / unitNo normalization and inwardDatetime, and fill missing widthMm only from
+-- inventory_rolls (barcode_id).
 -- An existing value, including 0, is left as it is.
 -- A rollNo or unitNo saved as "Roll #3" (or "Roll #Roll #3") becomes the number.
 -- Requires 20261209090000_stop_bal_roll_rehome (so output-roll-only saves skip ledger triggers).
@@ -82,8 +84,7 @@ $$;
 CREATE OR REPLACE FUNCTION private.fill_output_roll_specs(
   roll jsonb,
   print_film text,
-  print_micron numeric,
-  print_width numeric
+  print_micron numeric
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -110,7 +111,6 @@ DECLARE
   v_is_printing boolean;
   v_film text;
   v_micron numeric;
-  v_width_mm numeric;
   v_inward timestamptz;
 BEGIN
   IF roll IS NULL OR pg_catalog.jsonb_typeof(roll) IS DISTINCT FROM 'object' THEN
@@ -194,16 +194,9 @@ BEGIN
         next_roll := pg_catalog.jsonb_set(next_roll, '{micron}', pg_catalog.to_jsonb(v_micron), true);
       END IF;
     END IF;
-
-    IF private.output_roll_number_missing(next_roll, 'widthMm') THEN
-      v_width_mm := coalesce(
-        sfg_width,
-        inv_width,
-        CASE WHEN print_width > 0 THEN print_width ELSE NULL END
-      );
-      IF v_width_mm IS NOT NULL THEN
-        next_roll := pg_catalog.jsonb_set(next_roll, '{widthMm}', pg_catalog.to_jsonb(v_width_mm), true);
-      END IF;
+  ELSE
+    IF private.output_roll_number_missing(next_roll, 'widthMm') AND inv_width IS NOT NULL THEN
+      next_roll := pg_catalog.jsonb_set(next_roll, '{widthMm}', pg_catalog.to_jsonb(inv_width), true);
     END IF;
   END IF;
 
@@ -226,8 +219,7 @@ $$;
 CREATE OR REPLACE FUNCTION private.fill_output_roll_array(
   rolls jsonb,
   print_film text,
-  print_micron numeric,
-  print_width numeric
+  print_micron numeric
 )
 RETURNS jsonb
 LANGUAGE sql
@@ -238,7 +230,7 @@ AS $$
     WHEN pg_catalog.jsonb_typeof(rolls) IS DISTINCT FROM 'array' THEN rolls
     ELSE coalesce((
       SELECT pg_catalog.jsonb_agg(
-        private.fill_output_roll_specs(listed.value, print_film, print_micron, print_width)
+        private.fill_output_roll_specs(listed.value, print_film, print_micron)
         ORDER BY listed.ordinality
       )
       FROM pg_catalog.jsonb_array_elements(rolls) WITH ORDINALITY AS listed(value, ordinality)
@@ -259,8 +251,7 @@ FROM (
                private.fill_output_roll_array(
                  rec.process_logs -> 'outputRolls',
                  spec.print_film,
-                 spec.print_micron,
-                 spec.print_width
+                 spec.print_micron
                )
              )
            ELSE '{}'::jsonb
@@ -272,8 +263,7 @@ FROM (
                private.fill_output_roll_array(
                  rec.process_logs -> 'rollsBreakdown',
                  spec.print_film,
-                 spec.print_micron,
-                 spec.print_width
+                 spec.print_micron
                )
              )
            ELSE '{}'::jsonb
@@ -292,23 +282,15 @@ FROM (
            AND (rec.process_logs ->> 'printMicron')::numeric > 0
           THEN (rec.process_logs ->> 'printMicron')::numeric
         END
-      ) AS print_micron,
-      coalesce(
-        CASE WHEN rec.print_width_mm > 0 THEN rec.print_width_mm END,
-        CASE
-          WHEN pg_catalog.btrim(coalesce(rec.process_logs ->> 'printWidthMm', '')) ~ '^[0-9]+(\.[0-9]+)?$'
-           AND (rec.process_logs ->> 'printWidthMm')::numeric > 0
-          THEN (rec.process_logs ->> 'printWidthMm')::numeric
-        END
-      ) AS print_width
+      ) AS print_micron
   ) AS spec
   WHERE pg_catalog.jsonb_typeof(rec.process_logs) = 'object'
 ) AS patched
 WHERE pr.id = patched.id
   AND pr.process_logs IS DISTINCT FROM patched.logs;
 
-DROP FUNCTION IF EXISTS private.fill_output_roll_array(jsonb, text, numeric, numeric);
-DROP FUNCTION IF EXISTS private.fill_output_roll_specs(jsonb, text, numeric, numeric);
+DROP FUNCTION IF EXISTS private.fill_output_roll_array(jsonb, text, numeric);
+DROP FUNCTION IF EXISTS private.fill_output_roll_specs(jsonb, text, numeric);
 DROP FUNCTION IF EXISTS private.normalize_output_roll_label(jsonb, text);
 DROP FUNCTION IF EXISTS private.output_roll_number_missing(jsonb, text);
 DROP FUNCTION IF EXISTS private.output_roll_text_missing(jsonb, text);

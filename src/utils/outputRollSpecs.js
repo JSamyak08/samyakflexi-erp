@@ -2,11 +2,12 @@
  * Specs, labels, and status badges for production output rolls.
  *
  * Consume and batch saves record filmType, micron, and widthMm only for
- * Printing rolls; non-printing stages (Lamination, Slitting, Pouching, FG)
- * show job structure (layers) + total micron + recorded roll width at display
- * time without falling back to print film. Live stock status prefers
- * sfg_goods then inventory_rolls, else "<saved> (saved)". Legacy "Roll #"
- * prefixes on stored roll numbers are stripped before rendering.
+ * Printing rolls; on screen, printing width comes only from the output roll
+ * itself before "Not recorded". Non-printing stages (Lamination, Slitting,
+ * Pouching, FG) show job structure (layers) + total micron + recorded roll
+ * width (falling back to the inventory_rolls stock width, else "Not recorded").
+ * Live stock status prefers sfg_goods then inventory_rolls, else "<saved> (saved)".
+ * Legacy "Roll #" prefixes on stored roll numbers are stripped before rendering.
  */
 
 import { finiteNumber, printLayerSpec } from './jobMasterGuardrails.js';
@@ -143,8 +144,13 @@ export function specsFromParentOrJob(parent, jobMaster, stage = '') {
   };
 }
 
-export function jobStructureSpec(jobMaster, roll = null) {
-  const widthMm = usefulMeasure(roll?.widthMm ?? roll?.width_mm);
+export function jobStructureSpec(jobMaster, roll = null, inventory = null) {
+  const widthMm = firstMeasure([
+    roll?.widthMm,
+    roll?.width_mm,
+    inventory?.widthMm,
+    inventory?.width_mm
+  ]);
   const layers = Array.isArray(jobMaster?.layers) ? jobMaster.layers : [];
   if (layers.length === 0) {
     return { structure: null, totalMicron: null, widthMm };
@@ -269,7 +275,7 @@ export function resolveOutputRollView(roll, {
   }
 
   if (!allowPrintSpecFallback) {
-    const structSpec = jobStructureSpec(jobMaster, source);
+    const structSpec = jobStructureSpec(jobMaster, source, inventory);
     return {
       rollNoLabel: displayRollNumber(source, index),
       specKind: 'structure',
@@ -301,13 +307,7 @@ export function resolveOutputRollView(roll, {
     job.micron,
     printFilm.micron
   ]);
-  const widthMm = firstMeasure([
-    source.widthMm,
-    sfg?.widthMm,
-    inventory?.widthMm,
-    job.widthMm,
-    printFilm.widthMm
-  ]);
+  const widthMm = usefulMeasure(source.widthMm ?? source.width_mm);
   return {
     rollNoLabel: displayRollNumber(source, index),
     specKind: 'print',

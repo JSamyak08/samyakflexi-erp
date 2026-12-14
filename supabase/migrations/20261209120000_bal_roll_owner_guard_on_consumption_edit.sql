@@ -1,21 +1,42 @@
--- Guard balance rolls when a creator order edits consumption after cross-order reuse,
--- and permit Admin Correct Entry to adjust creator consumption cleanly.
+-- Guard balance rolls when a creator order edits consumption after reuse,
+-- support stock-hold on non-admin partial->full / remove / zero edits,
+-- require PR4 caller proof, and align admin correction audit & receipt rules.
 --
 -- 11a. Full-consumption ELSIF branch in private.realize_roll_issue: require
---      (order_id IS NULL OR btrim(order_id) = '' OR order_id = entry.order_id) so another
---      order's -BAL roll stays untouched when the creator switches partial -> full consumption.
--- 11b. Partial-consumption edit guard in private.realize_roll_issue (before any write):
---      raise unless samyakflexi.admin_correction = 'on' AND private.pr4_is_admin(). When
---      Admin Correct Entry skips the raise for a reused -BAL, skip updating the -BAL roll
---      and do not book a balance_receipt row.
--- PR4. private.pr4_correct_production_record sets set_config('samyakflexi.admin_correction',
---      'on', true) across the production_records UPDATE (resets to 'off' after) and adds the
---      same owner guard to its -BAL length_meters UPDATE.
+--      (order_id IS NULL OR matching non-blank order_id) and not Issued so
+--      another order's (or same-order later-stage) -BAL roll stays untouched.
+-- 11b. Partial-consumption edit guard (before any write):
+--      * Skip first posts (COALESCE(entry.consumed_kg, 0) > 0).
+--      * Allow when B returned -BAL to 'In Stock (RM)' with no live issue
+--        (unless creator order_id is blank -> raised under rule O).
+--      * Raise distinct message when A's own later stage holds -BAL (AB), or
+--        Print run vs Production record kg disagree on re-sync (AF).
+--      * Admin Correct Entry skip requires GUC='on' + pr4_is_admin() + row in
+--        private.pr4_active_corrections (txid_current(), record_id) (AJ).
+-- AG.  Non-admin partial->full or remove/set-0 when another order B owns or used
+--      -BAL: save A's record without moving item stock, touching B's -BAL /
+--      -BAL-BAL, restoring parent, or modifying balance_receipt; write 1 AG
+--      audit_logs row.
+-- AH/AI/AE. When Admin Correct Entry sets bal_reused = true:
+--      * Skip updating/inserting -BAL and never mark -BAL Consumed (ELSIF NOT
+--        bal_reused).
+--      * Keep entry's existing balance_kg / balance_barcode and leave the
+--        existing balance_receipt row untouched (no INSERT/UPDATE/DELETE).
+--      * Write BOTH 1 production_record_corrections row and 1 audit_logs row
+--        naming record, parent roll, -BAL, order that used it, old/new kg, and
+--        'BAL roll already used by <B>; balance receipt skipped'.
 --
 -- Prerequisite migrations (must already be in supabase_migrations.schema_migrations):
 --   20261204100000_pr4_entry_locking_and_cascade_corrections
 --   20261209090000_stop_bal_roll_rehome
 --   20261209100000_allow_bal_cross_order_reuse
+
+CREATE TABLE IF NOT EXISTS private.pr4_active_corrections (
+  txid bigint NOT NULL,
+  record_id text NOT NULL,
+  PRIMARY KEY (txid, record_id)
+);
+REVOKE ALL ON TABLE private.pr4_active_corrections FROM PUBLIC, anon, authenticated;
 
 DO $guard$
 BEGIN
@@ -63,8 +84,27 @@ DECLARE
   blocked boolean;
   issue_status text;
   receipt_id text;
-  bal_used_by_order text;
+  bal_code text;
+  bal_roll public.inventory_rolls%ROWTYPE;
+  bal_roll_found boolean := false;
+  bal_other_issue_order text;
+  bal_same_order_issue boolean := false;
+  bal_blank_order_issue boolean := false;
+  bal_other_roll_owner text;
+  bal_other_transfer_order text;
+  bal_other_order text;
+  bal_roll_in_stock_rm boolean := false;
+  bal_roll_status_held boolean := false;
+  bal_used_by_same_order boolean := false;
+  bal_held_by_other boolean := false;
+  bal_any_protected boolean := false;
+  bal_partial_blocked boolean := false;
   bal_reused boolean := false;
+  is_admin_correction boolean := false;
+  ag_actor uuid;
+  ag_actor_name text;
+  ag_actor_role text;
+  ag_stamp timestamptz;
 BEGIN
   SELECT * INTO entry FROM public.inventory_ledger_entries WHERE id = p_id FOR UPDATE;
   IF NOT FOUND OR entry.entry_kind IS DISTINCT FROM 'issue' THEN
@@ -94,8 +134,186 @@ BEGIN
   old_applied := COALESCE(entry.applied_stock_kg, 0);
   parent_barcode := entry.barcode;
   receipt_id := 'roll-return:' || entry.scope_key || ':' || lower(btrim(parent_barcode));
+  bal_code := COALESCE(NULLIF(btrim(COALESCE(entry.balance_barcode, '')), ''), parent_barcode || '-BAL');
+
+  is_admin_correction := (
+    pg_catalog.current_setting('samyakflexi.admin_correction', true) = 'on'
+    AND private.pr4_is_admin()
+    AND entry.production_record_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1
+      FROM private.pr4_active_corrections AS ac
+      WHERE ac.txid = pg_catalog.txid_current()
+        AND ac.record_id = entry.production_record_id
+    )
+  );
+
+  IF COALESCE(entry.consumed_kg, 0) > 0 THEN
+    SELECT * INTO bal_roll
+    FROM public.inventory_rolls AS r
+    WHERE lower(btrim(r.barcode_id)) = lower(btrim(bal_code))
+    LIMIT 1;
+    bal_roll_found := FOUND;
+
+    IF bal_roll_found THEN
+      bal_roll_in_stock_rm := (lower(btrim(COALESCE(bal_roll.status, ''))) = 'in stock (rm)');
+      bal_roll_status_held := (
+        private.roll_status_blocked(bal_roll.status)
+        OR lower(btrim(COALESCE(bal_roll.status, ''))) = 'issued'
+        OR COALESCE(bal_roll.status, '') ILIKE 'issued to%'
+      );
+      IF NULLIF(btrim(COALESCE(bal_roll.order_id, '')), '') IS NOT NULL
+         AND (
+           NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NULL
+           OR lower(btrim(bal_roll.order_id)) IS DISTINCT FROM lower(btrim(entry.order_id))
+         )
+      THEN
+        bal_other_roll_owner := btrim(bal_roll.order_id);
+      END IF;
+    END IF;
+
+    SELECT NULLIF(btrim(COALESCE(onward.order_id, '')), '')
+      INTO bal_other_issue_order
+    FROM public.inventory_ledger_entries AS onward
+    WHERE lower(btrim(onward.barcode)) = lower(btrim(bal_code))
+      AND onward.entry_kind = 'issue'
+      AND onward.id IS DISTINCT FROM entry.id
+      AND NULLIF(btrim(COALESCE(onward.order_id, '')), '') IS NOT NULL
+      AND (
+        NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NULL
+        OR lower(btrim(onward.order_id)) IS DISTINCT FROM lower(btrim(entry.order_id))
+      )
+    ORDER BY onward.occurred_at DESC NULLS LAST, onward.id DESC
+    LIMIT 1;
+
+    bal_same_order_issue := (
+      NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NOT NULL
+      AND EXISTS (
+        SELECT 1
+        FROM public.inventory_ledger_entries AS onward
+        WHERE lower(btrim(onward.barcode)) = lower(btrim(bal_code))
+          AND onward.entry_kind = 'issue'
+          AND onward.id IS DISTINCT FROM entry.id
+          AND NULLIF(btrim(COALESCE(onward.order_id, '')), '') IS NOT NULL
+          AND lower(btrim(onward.order_id)) = lower(btrim(entry.order_id))
+      )
+    );
+
+    bal_blank_order_issue := EXISTS (
+      SELECT 1
+      FROM public.inventory_ledger_entries AS onward
+      WHERE lower(btrim(onward.barcode)) = lower(btrim(bal_code))
+        AND onward.entry_kind = 'issue'
+        AND onward.id IS DISTINCT FROM entry.id
+        AND NULLIF(btrim(COALESCE(onward.order_id, '')), '') IS NULL
+    );
+
+    SELECT NULLIF(btrim(COALESCE(onward.order_id, '')), '')
+      INTO bal_other_transfer_order
+    FROM public.inventory_ledger_entries AS onward
+    WHERE lower(btrim(onward.barcode)) = lower(btrim(bal_code))
+      AND onward.entry_kind = 'roll_transfer'
+      AND NULLIF(btrim(COALESCE(onward.order_id, '')), '') IS NOT NULL
+      AND (
+        NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NULL
+        OR lower(btrim(onward.order_id)) IS DISTINCT FROM lower(btrim(entry.order_id))
+      )
+      AND NOT (
+        bal_roll_found
+        AND bal_roll_in_stock_rm
+        AND NOT bal_same_order_issue
+        AND NOT bal_blank_order_issue
+        AND bal_other_issue_order IS NULL
+        AND NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NOT NULL
+        AND lower(btrim(COALESCE(bal_roll.order_id, ''))) = lower(btrim(entry.order_id))
+      )
+    ORDER BY onward.occurred_at DESC NULLS LAST, onward.id DESC
+    LIMIT 1;
+
+    bal_other_order := COALESCE(bal_other_issue_order, bal_other_roll_owner, bal_other_transfer_order);
+    bal_held_by_other := (
+      bal_other_issue_order IS NOT NULL
+      OR bal_other_roll_owner IS NOT NULL
+      OR (bal_other_transfer_order IS NOT NULL AND NOT (
+        bal_roll_found
+        AND bal_roll_in_stock_rm
+        AND bal_other_roll_owner IS NULL
+        AND NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NOT NULL
+      ))
+    );
+    bal_used_by_same_order := (
+      bal_same_order_issue
+      OR (
+        NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NOT NULL
+        AND bal_other_roll_owner IS NULL
+        AND bal_roll_status_held
+      )
+    );
+    bal_any_protected := (
+      bal_held_by_other
+      OR bal_used_by_same_order
+      OR bal_roll_status_held
+      OR bal_blank_order_issue
+    );
+  END IF;
+
+  -- AF: Print run vs production record kg mismatch keeps raising on re-sync
+  IF NOT is_admin_correction
+     AND bal_any_protected
+     AND entry.qty_source = 'print_run'
+     AND entry.print_consumed IS NOT NULL
+     AND entry.record_consumed IS NOT NULL
+     AND private.round_kg(entry.print_consumed) IS DISTINCT FROM private.round_kg(entry.record_consumed)
+  THEN
+    RAISE EXCEPTION 'Print run (% kg) and production record (% kg) disagree on roll %; align both before saving or use Admin Correct Entry.',
+      private.round_kg(entry.print_consumed), private.round_kg(entry.record_consumed), parent_barcode
+      USING ERRCODE = '42501';
+  END IF;
 
   IF entry.print_consumed IS NULL AND entry.record_consumed IS NULL OR COALESCE(chosen_consumed, 0) <= 0 THEN
+    -- AG: Non-admin remove/zero when another order owns or used -BAL keeps stock, parent, B roll, and balance_receipt untouched
+    IF NOT is_admin_correction AND COALESCE(entry.consumed_kg, 0) > 0 AND bal_held_by_other THEN
+      UPDATE public.inventory_ledger_entries
+      SET consumed_kg = 0,
+          applied_stock_kg = old_applied,
+          updated_at = pg_catalog.now()
+      WHERE id = entry.id;
+
+      ag_stamp := pg_catalog.clock_timestamp();
+      ag_actor := auth.uid();
+      IF ag_actor IS NOT NULL THEN
+        SELECT d.username, d.user_role INTO ag_actor_name, ag_actor_role
+        FROM private.directory_for_uid(ag_actor) AS d;
+      END IF;
+      INSERT INTO public.audit_logs (
+        id, username, user_role, action_type, module, details, target_id, created_at, actor_id
+      ) VALUES (
+        'LOG-' || to_char(ag_stamp AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISS') || '-'
+          || substr(pg_catalog.md5(parent_barcode || ag_stamp::text || pg_catalog.random()::text), 1, 8),
+        left(COALESCE(ag_actor_name, 'System'), 200),
+        left(COALESCE(ag_actor_role, ''), 80),
+        'UPDATE',
+        'Inventory',
+        left(pg_catalog.format(
+          'Stock held on production record %s for parent roll %s (balance roll %s, %s -> %s kg) because %s already used the balance.',
+          COALESCE(entry.production_record_id, entry.order_id, entry.id),
+          parent_barcode,
+          bal_code,
+          old_consumed,
+          COALESCE(private.round_kg(chosen_consumed), 0),
+          COALESCE(bal_other_order, 'another order')
+        ), 4000),
+        left(COALESCE(entry.production_record_id, parent_barcode), 200),
+        ag_stamp,
+        ag_actor
+      );
+      RETURN;
+    END IF;
+
+    IF is_admin_correction AND bal_any_protected THEN
+      bal_reused := true;
+    END IF;
+
     IF old_applied <> 0 AND entry.stock_item_id IS NOT NULL THEN
       PERFORM private.add_item_stock(entry.stock_item_id, old_applied);
     END IF;
@@ -105,15 +323,28 @@ BEGIN
           status = entry.parent_status_before
       WHERE lower(btrim(barcode_id)) = lower(btrim(parent_barcode));
     END IF;
-    IF entry.balance_barcode IS NOT NULL THEN
+    IF entry.balance_barcode IS NOT NULL AND NOT bal_reused THEN
       UPDATE public.inventory_rolls
       SET available_weight_kg = 0,
           net_weight_kg = 0,
           status = 'Reversed'
       WHERE lower(btrim(barcode_id)) = lower(btrim(entry.balance_barcode))
-        AND NOT private.roll_status_blocked(status);
+        AND NOT private.roll_status_blocked(status)
+        AND lower(btrim(COALESCE(status, ''))) <> 'issued'
+        AND COALESCE(status, '') NOT ILIKE 'issued to%'
+        AND (
+          NULLIF(btrim(COALESCE(order_id, '')), '') IS NULL
+          OR (
+            NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NOT NULL
+            AND lower(btrim(order_id)) = lower(btrim(entry.order_id))
+          )
+        );
     END IF;
-    DELETE FROM public.inventory_ledger_entries WHERE id IN (entry.id, receipt_id);
+    IF NOT bal_reused THEN
+      DELETE FROM public.inventory_ledger_entries WHERE id IN (entry.id, receipt_id);
+    ELSE
+      DELETE FROM public.inventory_ledger_entries WHERE id = entry.id;
+    END IF;
     RETURN;
   END IF;
 
@@ -126,89 +357,91 @@ BEGIN
   outward_kg := CASE WHEN next_balance > 0 THEN chosen_initial ELSE chosen_consumed END;
   next_bal_code := CASE WHEN next_balance > 0 THEN parent_barcode || '-BAL' ELSE NULL END;
 
-  IF next_balance > 0
-     AND COALESCE(entry.consumed_kg, 0) > 0
+  IF COALESCE(entry.consumed_kg, 0) > 0
      AND (
        chosen_consumed IS DISTINCT FROM entry.consumed_kg
        OR chosen_initial IS DISTINCT FROM COALESCE(entry.initial_kg, chosen_initial)
      )
   THEN
-    SELECT NULLIF(btrim(COALESCE(r.order_id, '')), '')
-      INTO bal_used_by_order
-    FROM public.inventory_rolls AS r
-    WHERE lower(btrim(r.barcode_id)) = lower(btrim(next_bal_code))
-      AND (
-        (
-          NULLIF(btrim(COALESCE(r.order_id, '')), '') IS NOT NULL
+    IF next_balance <= 0 THEN
+      -- AG: Non-admin partial->full when another order owns or used -BAL saves kg without moving item stock or touching B roll/receipt
+      IF NOT is_admin_correction AND bal_held_by_other THEN
+        UPDATE public.inventory_ledger_entries
+        SET consumed_kg = chosen_consumed,
+            initial_kg = chosen_initial,
+            applied_stock_kg = old_applied,
+            updated_at = pg_catalog.now()
+        WHERE id = entry.id;
+
+        ag_stamp := pg_catalog.clock_timestamp();
+        ag_actor := auth.uid();
+        IF ag_actor IS NOT NULL THEN
+          SELECT d.username, d.user_role INTO ag_actor_name, ag_actor_role
+          FROM private.directory_for_uid(ag_actor) AS d;
+        END IF;
+        INSERT INTO public.audit_logs (
+          id, username, user_role, action_type, module, details, target_id, created_at, actor_id
+        ) VALUES (
+          'LOG-' || to_char(ag_stamp AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISS') || '-'
+            || substr(pg_catalog.md5(parent_barcode || ag_stamp::text || pg_catalog.random()::text), 1, 8),
+          left(COALESCE(ag_actor_name, 'System'), 200),
+          left(COALESCE(ag_actor_role, ''), 80),
+          'UPDATE',
+          'Inventory',
+          left(pg_catalog.format(
+            'Stock held on production record %s for parent roll %s (balance roll %s, %s -> %s kg) because %s already used the balance.',
+            COALESCE(entry.production_record_id, entry.order_id, entry.id),
+            parent_barcode,
+            bal_code,
+            old_consumed,
+            chosen_consumed,
+            COALESCE(bal_other_order, 'another order')
+          ), 4000),
+          left(COALESCE(entry.production_record_id, parent_barcode), 200),
+          ag_stamp,
+          ag_actor
+        );
+        RETURN;
+      ELSIF is_admin_correction AND bal_any_protected THEN
+        bal_reused := true;
+      END IF;
+    ELSE
+      -- Partial->partial edit (next_balance > 0)
+      -- Q addendum: non-blank order A allowed once B returned -BAL to 'In Stock (RM)' with no live issue
+      bal_partial_blocked := (
+        bal_used_by_same_order
+        OR bal_other_issue_order IS NOT NULL
+        OR bal_roll_status_held
+        OR bal_blank_order_issue
+        OR (
+          bal_other_roll_owner IS NOT NULL
           AND (
             NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NULL
-            OR lower(btrim(r.order_id)) IS DISTINCT FROM lower(btrim(entry.order_id))
+            OR NOT bal_roll_in_stock_rm
           )
         )
-        OR private.roll_status_blocked(r.status)
-        OR lower(btrim(COALESCE(r.status, ''))) = 'issued'
-        OR COALESCE(r.status, '') ILIKE 'issued to%'
-      )
-    LIMIT 1;
-
-    IF bal_used_by_order IS NULL THEN
-      SELECT NULLIF(btrim(COALESCE(onward.order_id, '')), '')
-        INTO bal_used_by_order
-      FROM public.inventory_ledger_entries AS onward
-      WHERE lower(btrim(onward.barcode)) = lower(btrim(next_bal_code))
-        AND (
-          onward.entry_kind = 'issue'
-          OR (
-            onward.entry_kind = 'roll_transfer'
-            AND NOT EXISTS (
-              SELECT 1
-              FROM public.inventory_rolls AS cur
-              WHERE lower(btrim(cur.barcode_id)) = lower(btrim(next_bal_code))
-                AND NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NOT NULL
-                AND lower(btrim(COALESCE(cur.order_id, ''))) = lower(btrim(entry.order_id))
-                AND lower(btrim(COALESCE(cur.status, ''))) = 'in stock (rm)'
-            )
+        OR (
+          bal_other_transfer_order IS NOT NULL
+          AND NOT (
+            bal_roll_found
+            AND bal_roll_in_stock_rm
+            AND NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NOT NULL
           )
         )
-        AND NULLIF(btrim(COALESCE(onward.order_id, '')), '') IS NOT NULL
-        AND (
-          NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NULL
-          OR lower(btrim(onward.order_id)) IS DISTINCT FROM lower(btrim(entry.order_id))
-        )
-      ORDER BY onward.occurred_at DESC NULLS LAST, onward.id DESC
-      LIMIT 1;
-    END IF;
+      );
 
-    IF bal_used_by_order IS NOT NULL
-       OR EXISTS (
-         SELECT 1 FROM public.inventory_rolls AS r
-         WHERE lower(btrim(r.barcode_id)) = lower(btrim(next_bal_code))
-           AND (
-             private.roll_status_blocked(r.status)
-             OR lower(btrim(COALESCE(r.status, ''))) = 'issued'
-             OR COALESCE(r.status, '') ILIKE 'issued to%'
-           )
-       )
-       OR EXISTS (
-         SELECT 1 FROM public.inventory_ledger_entries AS onward
-         WHERE lower(btrim(onward.barcode)) = lower(btrim(next_bal_code))
-           AND onward.entry_kind = 'issue'
-           AND onward.id IS DISTINCT FROM entry.id
-           AND (
-             NULLIF(btrim(COALESCE(entry.order_id, '')), '') IS NULL
-             OR NULLIF(btrim(COALESCE(onward.order_id, '')), '') IS NULL
-             OR lower(btrim(onward.order_id)) IS DISTINCT FROM lower(btrim(entry.order_id))
-           )
-       )
-    THEN
-      IF pg_catalog.current_setting('samyakflexi.admin_correction', true) = 'on'
-         AND private.pr4_is_admin()
-      THEN
-        bal_reused := true;
-      ELSE
-        RAISE EXCEPTION 'Balance roll % was already used by order %; use Admin Correct Entry to change this consumption.',
-          next_bal_code, COALESCE(bal_used_by_order, 'another order')
-          USING ERRCODE = '42501';
+      IF bal_partial_blocked THEN
+        IF is_admin_correction THEN
+          bal_reused := true;
+        ELSIF bal_used_by_same_order THEN
+          RAISE EXCEPTION 'Balance roll % was already used by a later stage of this order; use Admin Correct Entry to change this consumption.',
+            next_bal_code
+            USING ERRCODE = '42501';
+        ELSE
+          RAISE EXCEPTION 'Balance roll % was already used by order %; use Admin Correct Entry to change this consumption.',
+            next_bal_code, COALESCE(bal_other_order, 'another order')
+            USING ERRCODE = '42501';
+        END IF;
       END IF;
     END IF;
   END IF;
@@ -356,7 +589,7 @@ BEGIN
           WHERE onward.entry_kind = 'issue'
             AND lower(btrim(onward.barcode)) = lower(btrim(public.inventory_rolls.barcode_id))
         );
-    ELSIF entry.balance_barcode IS NOT NULL OR parent_barcode || '-BAL' IS NOT NULL THEN
+    ELSIF NOT bal_reused AND (entry.balance_barcode IS NOT NULL OR parent_barcode || '-BAL' IS NOT NULL) THEN
       UPDATE public.inventory_rolls
       SET available_weight_kg = 0,
           net_weight_kg = 0,
@@ -377,11 +610,11 @@ BEGIN
 
   UPDATE public.inventory_ledger_entries
   SET stock_item_id = item_id,
-      qty_kg = outward_kg,
+      qty_kg = CASE WHEN bal_reused THEN qty_kg ELSE outward_kg END,
       consumed_kg = chosen_consumed,
       initial_kg = chosen_initial,
-      balance_kg = next_balance,
-      balance_barcode = next_bal_code,
+      balance_kg = CASE WHEN bal_reused THEN balance_kg ELSE next_balance END,
+      balance_barcode = CASE WHEN bal_reused THEN balance_barcode ELSE next_bal_code END,
       applied_stock_kg = old_applied,
       film_type = film,
       micron = micron,
@@ -393,40 +626,42 @@ BEGIN
       updated_at = pg_catalog.now()
   WHERE id = entry.id;
 
-  IF next_balance > 0 AND NOT bal_reused THEN
-    INSERT INTO public.inventory_ledger_entries (
-      id, entry_kind, scope_key, stage, barcode, parent_barcode, balance_barcode,
-      stock_item_id, order_id, production_record_id, job_name, job_code,
-      qty_kg, consumed_kg, balance_kg, applied_stock_kg,
-      film_type, micron, width_mm, item_name, occurred_at, updated_at
-    )
-    VALUES (
-      receipt_id, 'balance_receipt', entry.scope_key, COALESCE(NULLIF(chosen_payload ->> 'stage', ''), entry.stage),
-      next_bal_code, entry.barcode, next_bal_code,
-      item_id, entry.order_id, entry.production_record_id, entry.job_name, entry.job_code,
-      next_balance, 0, next_balance, 0,
-      film, micron, width_mm,
-      COALESCE(item_label, film, 'Film') || ' - Remaining Balance Roll',
-      COALESCE(entry.occurred_at, pg_catalog.now()) + interval '1 second',
-      pg_catalog.now()
-    )
-    ON CONFLICT (id) DO UPDATE
-    SET qty_kg = EXCLUDED.qty_kg,
-        balance_kg = EXCLUDED.balance_kg,
-        barcode = EXCLUDED.barcode,
-        stock_item_id = EXCLUDED.stock_item_id,
-        order_id = EXCLUDED.order_id,
-        production_record_id = EXCLUDED.production_record_id,
-        job_name = EXCLUDED.job_name,
-        job_code = EXCLUDED.job_code,
-        stage = EXCLUDED.stage,
-        film_type = EXCLUDED.film_type,
-        micron = EXCLUDED.micron,
-        width_mm = EXCLUDED.width_mm,
-        item_name = EXCLUDED.item_name,
-        updated_at = pg_catalog.now();
-  ELSE
-    DELETE FROM public.inventory_ledger_entries WHERE id = receipt_id;
+  IF NOT bal_reused THEN
+    IF next_balance > 0 THEN
+      INSERT INTO public.inventory_ledger_entries (
+        id, entry_kind, scope_key, stage, barcode, parent_barcode, balance_barcode,
+        stock_item_id, order_id, production_record_id, job_name, job_code,
+        qty_kg, consumed_kg, balance_kg, applied_stock_kg,
+        film_type, micron, width_mm, item_name, occurred_at, updated_at
+      )
+      VALUES (
+        receipt_id, 'balance_receipt', entry.scope_key, COALESCE(NULLIF(chosen_payload ->> 'stage', ''), entry.stage),
+        next_bal_code, entry.barcode, next_bal_code,
+        item_id, entry.order_id, entry.production_record_id, entry.job_name, entry.job_code,
+        next_balance, 0, next_balance, 0,
+        film, micron, width_mm,
+        COALESCE(item_label, film, 'Film') || ' - Remaining Balance Roll',
+        COALESCE(entry.occurred_at, pg_catalog.now()) + interval '1 second',
+        pg_catalog.now()
+      )
+      ON CONFLICT (id) DO UPDATE
+      SET qty_kg = EXCLUDED.qty_kg,
+          balance_kg = EXCLUDED.balance_kg,
+          barcode = EXCLUDED.barcode,
+          stock_item_id = EXCLUDED.stock_item_id,
+          order_id = EXCLUDED.order_id,
+          production_record_id = EXCLUDED.production_record_id,
+          job_name = EXCLUDED.job_name,
+          job_code = EXCLUDED.job_code,
+          stage = EXCLUDED.stage,
+          film_type = EXCLUDED.film_type,
+          micron = EXCLUDED.micron,
+          width_mm = EXCLUDED.width_mm,
+          item_name = EXCLUDED.item_name,
+          updated_at = pg_catalog.now();
+    ELSE
+      DELETE FROM public.inventory_ledger_entries WHERE id = receipt_id;
+    END IF;
   END IF;
 END;
 $function$;
@@ -573,6 +808,8 @@ DECLARE
 
   v_corr_id text;
   v_audit_details text;
+  v_bal_notes text[] := ARRAY[]::text[];
+  v_bal_used_by text;
   v_change_texts text[] := ARRAY[]::text[];
   v_flags_row record;
   v_at timestamptz := pg_catalog.now();
@@ -895,14 +1132,104 @@ BEGIN
         END IF;
 
         IF v_old_cons_kg IS DISTINCT FROM v_new_cons_kg THEN
+          v_bal_used_by := NULL;
+          v_bal_code := v_code || '-BAL';
+          SELECT NULLIF(btrim(COALESCE(onward.order_id, '')), '')
+            INTO v_bal_used_by
+          FROM public.inventory_ledger_entries AS onward
+          WHERE lower(btrim(onward.barcode)) = lower(btrim(v_bal_code))
+            AND onward.entry_kind = 'issue'
+            AND onward.production_record_id IS DISTINCT FROM v_rec.id
+          ORDER BY onward.occurred_at DESC NULLS LAST, onward.id DESC
+          LIMIT 1;
+          IF v_bal_used_by IS NOT NULL
+             AND NULLIF(btrim(COALESCE(v_rec.order_id, '')), '') IS NOT NULL
+             AND lower(btrim(v_bal_used_by)) = lower(btrim(v_rec.order_id))
+          THEN
+            v_bal_used_by := 'a later stage of ' || btrim(v_rec.order_id);
+          END IF;
+          IF v_bal_used_by IS NULL THEN
+            SELECT * INTO v_bal_roll
+            FROM public.inventory_rolls
+            WHERE lower(btrim(barcode_id)) = lower(btrim(v_bal_code))
+            LIMIT 1;
+            IF FOUND THEN
+              IF NULLIF(btrim(COALESCE(v_bal_roll.order_id, '')), '') IS NOT NULL
+                 AND (
+                   NULLIF(btrim(COALESCE(v_rec.order_id, '')), '') IS NULL
+                   OR lower(btrim(v_bal_roll.order_id)) IS DISTINCT FROM lower(btrim(v_rec.order_id))
+                 )
+                 AND (
+                   NULLIF(btrim(COALESCE(v_rec.order_id, '')), '') IS NULL
+                   OR lower(btrim(COALESCE(v_bal_roll.status, ''))) <> 'in stock (rm)'
+                 )
+              THEN
+                v_bal_used_by := btrim(v_bal_roll.order_id);
+              ELSIF private.roll_status_blocked(v_bal_roll.status)
+                    OR lower(btrim(COALESCE(v_bal_roll.status, ''))) = 'issued'
+                    OR COALESCE(v_bal_roll.status, '') ILIKE 'issued to%'
+              THEN
+                IF NULLIF(btrim(COALESCE(v_rec.order_id, '')), '') IS NOT NULL
+                   AND lower(btrim(COALESCE(v_bal_roll.order_id, ''))) = lower(btrim(v_rec.order_id))
+                THEN
+                  v_bal_used_by := 'a later stage of ' || btrim(v_rec.order_id);
+                ELSE
+                  v_bal_used_by := COALESCE(NULLIF(btrim(COALESCE(v_bal_roll.order_id, '')), ''), 'another order');
+                END IF;
+              END IF;
+            END IF;
+          END IF;
+          IF v_bal_used_by IS NULL THEN
+            SELECT NULLIF(btrim(COALESCE(onward.order_id, '')), '')
+              INTO v_bal_used_by
+            FROM public.inventory_ledger_entries AS onward
+            WHERE lower(btrim(onward.barcode)) = lower(btrim(v_bal_code))
+              AND onward.entry_kind = 'roll_transfer'
+              AND NOT EXISTS (
+                SELECT 1 FROM public.inventory_rolls AS cur
+                WHERE lower(btrim(cur.barcode_id)) = lower(btrim(v_bal_code))
+                  AND lower(btrim(COALESCE(cur.status, ''))) = 'in stock (rm)'
+              )
+              AND (
+                NULLIF(btrim(COALESCE(v_rec.order_id, '')), '') IS NULL
+                OR lower(btrim(COALESCE(onward.order_id, ''))) IS DISTINCT FROM lower(btrim(v_rec.order_id))
+              )
+            ORDER BY onward.occurred_at DESC NULLS LAST, onward.id DESC
+            LIMIT 1;
+          END IF;
+
           v_roll_changes := v_roll_changes || jsonb_build_array(jsonb_build_object(
             'kind', 'input_roll',
             'barcodeId', v_code,
             'field', 'consumedWeightKg',
             'label', 'Input Roll ' || v_code || ' Consumed (kg)',
             'oldValue', v_old_cons_kg,
-            'newValue', private.pr4_round3(v_new_cons_kg)
+            'newValue', private.pr4_round3(v_new_cons_kg),
+            'balanceRoll', CASE WHEN v_bal_used_by IS NOT NULL THEN v_bal_code ELSE NULL END,
+            'balanceRollNote', CASE
+              WHEN v_bal_used_by IS NOT NULL THEN pg_catalog.format(
+                'BAL roll already used by %s; balance receipt skipped (record %s, parent %s, %s -> %s kg)',
+                v_bal_used_by, v_rec.id, v_code, v_old_cons_kg, private.pr4_round3(v_new_cons_kg)
+              )
+              ELSE NULL
+            END
           ));
+          IF v_bal_used_by IS NOT NULL THEN
+            v_bal_notes := array_append(
+              v_bal_notes,
+              pg_catalog.format(
+                'Record %s, parent %s (%s -> %s kg), BAL roll %s: BAL roll already used by %s; balance receipt skipped',
+                v_rec.id, v_code, v_old_cons_kg, private.pr4_round3(v_new_cons_kg), v_bal_code, v_bal_used_by
+              )
+            );
+            v_downstream := v_downstream || jsonb_build_array(jsonb_build_object(
+              'table', 'inventory_rolls',
+              'id', v_bal_code,
+              'label', pg_catalog.format('Balance Roll %s (parent %s, record %s)', v_bal_code, v_code, v_rec.id),
+              'summary', pg_catalog.format('BAL roll already used by %s; balance receipt skipped (%s -> %s kg)',
+                v_bal_used_by, v_old_cons_kg, private.pr4_round3(v_new_cons_kg))
+            ));
+          END IF;
         END IF;
         IF v_old_m_run IS DISTINCT FROM v_new_m_run THEN
           v_roll_changes := v_roll_changes || jsonb_build_array(jsonb_build_object(
@@ -1411,54 +1738,68 @@ BEGIN
 
   -- Update production_records (fires production_record_roll_ledger & production_record_server_checks)
   PERFORM pg_catalog.set_config('samyakflexi.admin_correction', 'on', true);
-  UPDATE public.production_records
-  SET qty_printing = v_qty_print,
-      qty_first_pass_l1 = v_qty_print,
-      qty_lamination_l1 = v_qty_l1,
-      qty_second_pass_l2 = v_qty_l2,
-      qty_slitting = v_qty_slit,
-      qty_pouching = v_qty_pouch,
-      qty_pouching_pcs = v_qty_pouch_pcs,
-      qty_dispatch = v_qty_dispatch,
-      actual_meters_printed = v_m_print,
-      lamination_meters_l1 = v_m_l1,
-      lamination_meters_l2 = v_m_l2,
-      slitting_meters = v_m_slit,
-      pouching_meters = v_m_pouch,
-      printing_waste_meters = v_wm_print,
-      lamination_waste_meters_l1 = v_wm_l1,
-      lamination_waste_meters_l2 = v_wm_l2,
-      slitting_waste_meters = v_wm_slit,
-      pouching_waste_meters = v_wm_pouch,
-      printing_plain_setting_wastage_kg = v_w_print_plain,
-      printing_wastage_kg = v_w_print,
-      lamination_plain_substrate_wastage_kg = v_w_lam_plain_l1,
-      lamination_plain_substrate_wastage_l2_kg = v_w_lam_plain_l2,
-      printed_wastage_kg = v_w_printed,
-      laminate_wastage_kg = v_w_laminate,
-      trim_wastage_kg = v_w_trim,
-      pouching_scrap_kg = v_w_pouch,
-      adhesive_consumed_l1_kg = v_adh_l1,
-      adhesive_consumed_l2_kg = v_adh_l2,
-      paper_core_consumed_kg = v_core_kg,
-      zipper_consumed_kg = v_zip_kg,
-      zipper_consumed_m = v_zip_m,
-      actual_ink_gsm = v_ink_gsm,
-      actual_adhesive_gsm = v_adh_gsm_l1,
-      actual_adhesive_gsm_l2 = v_adh_gsm_l2,
-      total_wastage_kg = v_new_total_waste,
-      net_usable_kg = v_new_net,
-      gross_production_kg = v_new_gross,
-      wastage_percentage = v_new_waste_pct,
-      overall_scrap_pct_of_output = v_new_waste_pct,
-      overall_scrap_pct_of_dispatch = v_new_dispatch_waste_pct,
-      materials_list = v_materials,
-      input_rolls_list = v_input_rolls,
-      output_rolls = v_output_rolls,
-      rolls_breakdown = v_output_rolls,
-      notes = v_notes,
-      process_logs = v_process
-  WHERE id = v_rec.id;
+  INSERT INTO private.pr4_active_corrections (txid, record_id)
+  VALUES (pg_catalog.txid_current(), v_rec.id)
+  ON CONFLICT (txid, record_id) DO NOTHING;
+  BEGIN
+    UPDATE public.production_records
+    SET qty_printing = v_qty_print,
+        qty_first_pass_l1 = v_qty_print,
+        qty_lamination_l1 = v_qty_l1,
+        qty_second_pass_l2 = v_qty_l2,
+        qty_slitting = v_qty_slit,
+        qty_pouching = v_qty_pouch,
+        qty_pouching_pcs = v_qty_pouch_pcs,
+        qty_dispatch = v_qty_dispatch,
+        actual_meters_printed = v_m_print,
+        lamination_meters_l1 = v_m_l1,
+        lamination_meters_l2 = v_m_l2,
+        slitting_meters = v_m_slit,
+        pouching_meters = v_m_pouch,
+        printing_waste_meters = v_wm_print,
+        lamination_waste_meters_l1 = v_wm_l1,
+        lamination_waste_meters_l2 = v_wm_l2,
+        slitting_waste_meters = v_wm_slit,
+        pouching_waste_meters = v_wm_pouch,
+        printing_plain_setting_wastage_kg = v_w_print_plain,
+        printing_wastage_kg = v_w_print,
+        lamination_plain_substrate_wastage_kg = v_w_lam_plain_l1,
+        lamination_plain_substrate_wastage_l2_kg = v_w_lam_plain_l2,
+        printed_wastage_kg = v_w_printed,
+        laminate_wastage_kg = v_w_laminate,
+        trim_wastage_kg = v_w_trim,
+        pouching_scrap_kg = v_w_pouch,
+        adhesive_consumed_l1_kg = v_adh_l1,
+        adhesive_consumed_l2_kg = v_adh_l2,
+        paper_core_consumed_kg = v_core_kg,
+        zipper_consumed_kg = v_zip_kg,
+        zipper_consumed_m = v_zip_m,
+        actual_ink_gsm = v_ink_gsm,
+        actual_adhesive_gsm = v_adh_gsm_l1,
+        actual_adhesive_gsm_l2 = v_adh_gsm_l2,
+        total_wastage_kg = v_new_total_waste,
+        net_usable_kg = v_new_net,
+        gross_production_kg = v_new_gross,
+        wastage_percentage = v_new_waste_pct,
+        overall_scrap_pct_of_output = v_new_waste_pct,
+        overall_scrap_pct_of_dispatch = v_new_dispatch_waste_pct,
+        materials_list = v_materials,
+        input_rolls_list = v_input_rolls,
+        output_rolls = v_output_rolls,
+        rolls_breakdown = v_output_rolls,
+        notes = v_notes,
+        process_logs = v_process
+    WHERE id = v_rec.id;
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM pg_catalog.set_config('samyakflexi.admin_correction', 'off', true);
+    DELETE FROM private.pr4_active_corrections
+    WHERE txid = pg_catalog.txid_current()
+      AND record_id = v_rec.id;
+    RAISE;
+  END;
+  DELETE FROM private.pr4_active_corrections
+  WHERE txid = pg_catalog.txid_current()
+    AND record_id = v_rec.id;
   PERFORM pg_catalog.set_config('samyakflexi.admin_correction', 'off', true);
 
   -- Update balance roll length_meters on inventory_rolls after roll ledger trigger runs
@@ -1471,6 +1812,14 @@ BEGIN
         UPDATE public.inventory_rolls
         SET length_meters = round(v_new_bal_m)
         WHERE lower(btrim(barcode_id)) = lower(v_code || '-BAL')
+          AND NOT private.roll_status_blocked(status)
+          AND lower(btrim(COALESCE(status, ''))) <> 'issued'
+          AND COALESCE(status, '') NOT ILIKE 'issued to%'
+          AND NOT EXISTS (
+            SELECT 1 FROM public.inventory_ledger_entries AS onward
+            WHERE lower(btrim(onward.barcode)) = lower(btrim(v_code || '-BAL'))
+              AND onward.entry_kind = 'issue'
+          )
           AND (
             NULLIF(btrim(COALESCE(order_id, '')), '') IS NULL
             OR (
@@ -1499,10 +1848,11 @@ BEGIN
   FROM jsonb_array_elements(v_field_changes || v_roll_changes) AS c;
 
   v_audit_details := left(pg_catalog.format(
-    'Admin corrected production record %s (%s): %s | Reason: %s',
+    'Admin corrected production record %s (%s): %s%s | Reason: %s',
     v_rec.id,
     v_rec.job_name,
     COALESCE(array_to_string(v_change_texts, '; '), 'No scalar changes'),
+    CASE WHEN cardinality(v_bal_notes) > 0 THEN ' | ' || array_to_string(v_bal_notes, '; ') ELSE '' END,
     v_reason
   ), 4000);
 
