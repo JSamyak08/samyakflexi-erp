@@ -599,6 +599,14 @@ test('the opening-balance toggle hides the process record on the Add Batch form'
     assert.equal(marked.openingBalanceEnteredBy, 'Samyak');
     assert.equal(marked.openingBalanceEnteredAt, '2026-11-18T08:30:00.000Z');
   } finally {
+    try {
+      const clientMod = await server.ssrLoadModule('/src/services/supabaseClient.js');
+      const sbClient = clientMod?.getSupabaseClient?.();
+      sbClient?.auth?.stopAutoRefresh?.();
+      sbClient?.auth?.broadcastChannel?.close?.();
+    } catch {
+      // ignore cleanup errors if client module was never loaded
+    }
     await server.close();
     await win.close();
     openHandlesToClose.delete(win);
