@@ -249,6 +249,17 @@ test('Decision A & B: non-printing rolls show job structure + roll width only, p
   assert.equal(printed.savedStatus, 'In Stock');
   assert.equal(printed.statusSource, 'live');
 
+  // BH: printing roll with saved text width '800 mm' (kept by T in backfill) shows 800 mm, never 'Not recorded'
+  const printedTextWidth = resolveOutputRollView({
+    rollNo: 2,
+    barcodeId: 'SFG-PRN-TEXTWIDTH',
+    filmType: 'PET',
+    micron: 12,
+    widthMm: '800 mm'
+  }, { jobMaster });
+  assert.equal(printedTextWidth.widthMm, 800);
+  assert.equal(formatOutputRollSpecLabel(printedTextWidth), 'PET 12µ (800 mm)');
+
   // FG saved "Ready for Dispatch" + live "Dispatched" -> "Dispatched", non-printing stock width 400 used
   const laminatedFg = resolveOutputRollView({
     barcodeId: 'FG-BC-1',

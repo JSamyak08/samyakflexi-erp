@@ -36,6 +36,20 @@ function usefulMeasure(value) {
   return number !== null && number > 0 ? number : null;
 }
 
+function resolvePrintingWidthMm(value) {
+  if (finiteNumber(value) !== null) {
+    return usefulMeasure(value);
+  }
+  const raw = usefulText(value);
+  if (!raw) return null;
+  const match = raw.match(/^([+-]?\d+(?:\.\d+)?)\s*(?:mm|millimet(?:er|re)s?)?$/i);
+  if (match) {
+    const parsed = finiteNumber(match[1]);
+    return parsed !== null && parsed > 0 ? parsed : null;
+  }
+  return raw;
+}
+
 function firstText(values) {
   for (const value of values) {
     const next = usefulText(value);
@@ -204,7 +218,9 @@ export function formatOutputRollSpecLabel(view) {
   }
   const film = usefulText(view.filmType) || 'Not recorded';
   const micron = view.micron === null || view.micron === undefined ? 'Not recorded' : `${view.micron}µ`;
-  const width = view.widthMm === null || view.widthMm === undefined ? 'Not recorded' : `${view.widthMm} mm`;
+  const width = typeof view.widthMm === 'number'
+    ? `${view.widthMm} mm`
+    : (usefulText(view.widthMm) || 'Not recorded');
   return `${film} ${micron} (${width})`;
 }
 
@@ -307,7 +323,7 @@ export function resolveOutputRollView(roll, {
     job.micron,
     printFilm.micron
   ]);
-  const widthMm = usefulMeasure(source.widthMm ?? source.width_mm);
+  const widthMm = resolvePrintingWidthMm(source.widthMm ?? source.width_mm);
   return {
     rollNoLabel: displayRollNumber(source, index),
     specKind: 'print',

@@ -1559,6 +1559,7 @@ async function resolveExistingChildRollBarcodes(
 
   let fetcher = resolveExistingRollBarcodes;
   if (typeof fetcher !== 'function' && typeof import.meta !== 'undefined' && import.meta.env) {
+    // Keep dynamic import: supabaseDataService.js uses extensionless imports that fail under native Node ESM tests.
     const mod = await import('../services/supabaseDataService.js');
     if (typeof mod?.fetchInventoryRollsByBarcodes === 'function') {
       fetcher = (codes) => mod.fetchInventoryRollsByBarcodes(codes);

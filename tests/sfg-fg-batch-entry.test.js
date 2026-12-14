@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import React from 'react';
 import { createServer } from 'vite';
-import { renderToStaticMarkup } from 'react-dom/server';
 import { PGlite } from '@electric-sql/pglite';
 import { roleCanEditSfgStore } from '../src/bootAccess.js';
 import { sfgStoreUi } from '../src/sfgStoreAccess.js';
@@ -601,15 +600,18 @@ test('the opening-balance toggle hides the process record on the Add Batch form'
   } finally {
     try {
       const clientMod = await server.ssrLoadModule('/src/services/supabaseClient.js');
-      const sbClient = clientMod?.getSupabaseClient?.();
-      sbClient?.auth?.stopAutoRefresh?.();
-      sbClient?.auth?.broadcastChannel?.close?.();
+      if (clientMod?.hasSupabaseClient?.()) {
+        const sbClient = clientMod.getSupabaseClient();
+        sbClient?.auth?.stopAutoRefresh?.();
+        sbClient?.auth?.broadcastChannel?.close?.();
+      }
     } catch {
       // ignore cleanup errors if client module was never loaded
     }
     await server.close();
-    await win.close();
-    openHandlesToClose.delete(win);
+    if (openHandlesToClose.delete(win)) {
+      await win.close();
+    }
     globalThis.window = previous.window;
     globalThis.document = previous.document;
     globalThis.HTMLElement = previous.HTMLElement;

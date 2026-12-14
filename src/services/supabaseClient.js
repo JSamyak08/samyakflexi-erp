@@ -83,6 +83,8 @@ export const isSupabaseConfigured = () => {
 let currentClientInstance = null;
 let currentClientKey = '';
 
+export const hasSupabaseClient = () => Boolean(currentClientInstance);
+
 /**
  * Returns the live active Supabase client, re-instantiating automatically
  * if credentials have changed or were newly provided.

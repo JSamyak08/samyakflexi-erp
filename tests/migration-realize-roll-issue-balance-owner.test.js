@@ -160,12 +160,22 @@ test('20261209090000: PR-ORD-2026-232 re-save preserves RM-BC-SIL/GRN/26-27/166-
       '[{"barcodeId":"RM-BC-SIL/GRN/26-27/166-L2-R1-BAL","itemId":"ITEM-166","consumedWeightKg":60,"initialWeightKg":60}]'::jsonb,
       '{"outputRolls":[]}'::jsonb
     );
-    UPDATE public.production_records SET machine_name = 'Press 2' WHERE id = 'PR-ORD-2026-232';
+    -- AS: Fire sync trigger via materials_list / process_logs sfgConsumptions / input_rolls_list re-save (not just machine_name)
+    UPDATE public.production_records
+    SET machine_name = 'Press 2',
+        materials_list = '[{"itemId":"INK-232","itemName":"Black Ink","category":"Inks","netConsumedQtyKg":2}]'::jsonb,
+        process_logs = '{"sfgConsumptions":[],"outputRolls":[]}'::jsonb
+    WHERE id = 'PR-ORD-2026-232';
   `);
   const bal = await db.query(`SELECT order_id, status, available_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-BC-SIL/GRN/26-27/166-L2-R1-BAL'`);
   assert.equal(bal.rows[0].order_id, 'ORD-2026-255');
   assert.equal(bal.rows[0].status, 'Issued to Printing');
   assert.equal(Number(bal.rows[0].available_weight_kg), 0);
+  // AT: creator ledger row remains intact after re-save
+  const issue232 = await db.query(`SELECT consumed_kg, applied_stock_kg, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-2026-232' AND entry_kind = 'issue'`);
+  assert.equal(Number(issue232.rows[0].consumed_kg), 40);
+  assert.equal(Number(issue232.rows[0].applied_stock_kg), 40);
+  assert.equal(issue232.rows[0].balance_barcode, 'RM-BC-SIL/GRN/26-27/166-L2-R1-BAL');
   await db.close();
 });
 
@@ -340,7 +350,13 @@ test('20261209120000: partial-to-full edit while B owns -BAL in In Stock (RM) ho
 test('20261209120000: full-consumption edit after B already consumed -BAL saves kg, holds stock, keeps B roll & receipt unchanged, and logs audit', async () => {
   const db = await createDbWith20261209();
   await seedReusedConsumedPair(db, 'FCON');
-  const bRollBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-FCON-R1-BAL'`);
+  const bRollBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-FCON-R1-BAL'`);
+  // AT: explicit precondition checks on B roll before A edits
+  assert.equal(bRollBefore.rows[0].order_id, 'ORD-FCON-B');
+  assert.equal(bRollBefore.rows[0].status, 'Issued to Printing');
+  assert.equal(Number(bRollBefore.rows[0].available_weight_kg), 0);
+  assert.equal(Number(bRollBefore.rows[0].net_weight_kg), 60);
+  assert.equal(Number(bRollBefore.rows[0].length_meters), 600);
   const receiptBefore = await db.query(`SELECT id, qty_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-FCON-A' AND entry_kind = 'balance_receipt'`);
   const stockBefore = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-FCON'`)).rows[0].stock_qty_kg);
   await db.exec(`
@@ -348,7 +364,7 @@ test('20261209120000: full-consumption edit after B already consumed -BAL saves 
     SET input_rolls_list = '[{"barcodeId":"RM-FCON-R1","itemId":"ITEM-FCON","consumedWeightKg":100,"initialWeightKg":100}]'::jsonb
     WHERE id = 'PR-ORD-FCON-A';
   `);
-  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-FCON-R1-BAL'`)).rows, bRollBefore.rows);
+  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-FCON-R1-BAL'`)).rows, bRollBefore.rows);
   assert.deepEqual((await db.query(`SELECT id, qty_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-FCON-A' AND entry_kind = 'balance_receipt'`)).rows, receiptBefore.rows);
   assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-FCON'`)).rows[0].stock_qty_kg), stockBefore);
   const issueA = await db.query(`SELECT consumed_kg, balance_kg, applied_stock_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-FCON-A' AND entry_kind = 'issue'`);
@@ -579,7 +595,7 @@ test('20261209120000: non-Admin calling apply_production_record_correction raise
   await db.close();
 });
 
-test('20261209120000 O: order-less record A editing partial consumption after B took and returned P-BAL raises 42501 and keeps B roll at 60 kg', async () => {
+test('20261209120000 O & AY: order-less record A editing partial consumption saves once B returned P-BAL (leaving B roll + length untouched), and raises while B still holds live issue', async () => {
   const db = await createDbWith20261209();
   await db.exec(`
     INSERT INTO public.inventory (id, item_code, item_name, category, stock_qty_kg) VALUES
@@ -588,41 +604,62 @@ test('20261209120000 O: order-less record A editing partial consumption after B 
       ('ORD-O-B', 'Reuser B', 'Client O', 500, 'In Production');
     INSERT INTO public.inventory_rolls (
       barcode_id, barcode, roll_type, item_id, item_name, category,
-      film_type, micron, width_mm, net_weight_kg, available_weight_kg, gross_weight_kg, status
+      film_type, micron, width_mm, net_weight_kg, available_weight_kg, gross_weight_kg, length_meters, status
     ) VALUES
-      ('RM-O-P', 'RM-O-P', 'RAW_MATERIAL', 'ITEM-O', 'PET 12 800', 'Raw Material (RM)', 'PET', 12, 800, 100, 100, 100, 'In Stock (RM)');
+      ('RM-O-P', 'RM-O-P', 'RAW_MATERIAL', 'ITEM-O', 'PET 12 800', 'Raw Material (RM)', 'PET', 12, 800, 100, 100, 100, 1000, 'In Stock (RM)'),
+      ('RM-O2-P', 'RM-O2-P', 'RAW_MATERIAL', 'ITEM-O', 'PET 12 800', 'Raw Material (RM)', 'PET', 12, 800, 100, 100, 100, 1000, 'In Stock (RM)');
     INSERT INTO public.production_records (
       id, order_id, job_name, status, input_rolls_list, process_logs
     ) VALUES (
       'PR-ORD-LESS-A', NULL, 'Orderless A', 'Filled by Plant Manager',
-      '[{"barcodeId":"RM-O-P","itemId":"ITEM-O","consumedWeightKg":40,"initialWeightKg":100}]'::jsonb,
+      '[{"barcodeId":"RM-O-P","itemId":"ITEM-O","consumedWeightKg":40,"initialWeightKg":100,"lengthMetersBefore":1000,"metersRun":400,"balanceLengthMeters":600}]'::jsonb,
+      '{"outputRolls":[]}'::jsonb
+    ), (
+      'PR-ORD-LESS-A2', NULL, 'Orderless A Live', 'Filled by Plant Manager',
+      '[{"barcodeId":"RM-O2-P","itemId":"ITEM-O","consumedWeightKg":40,"initialWeightKg":100}]'::jsonb,
       '{"outputRolls":[]}'::jsonb
     );
     INSERT INTO public.production_records (
       id, order_id, job_name, status, input_rolls_list, process_logs
     ) VALUES (
       'PR-ORD-O-B', 'ORD-O-B', 'Reuser B', 'Filled by Plant Manager',
-      '[{"barcodeId":"RM-O-P-BAL","itemId":"ITEM-O","consumedWeightKg":60,"initialWeightKg":60}]'::jsonb,
+      '[
+        {"barcodeId":"RM-O-P-BAL","itemId":"ITEM-O","consumedWeightKg":60,"initialWeightKg":60},
+        {"barcodeId":"RM-O2-P-BAL","itemId":"ITEM-O","consumedWeightKg":60,"initialWeightKg":60}
+      ]'::jsonb,
       '{"outputRolls":[]}'::jsonb
     );
-    -- B returns P-BAL (now order_id='ORD-O-B', status='In Stock (RM)', 60 kg)
-    UPDATE public.production_records SET input_rolls_list = '[]'::jsonb WHERE id = 'PR-ORD-O-B';
+    -- B returns P-BAL (keeps RM-O2-P-BAL as live issue)
+    UPDATE public.production_records
+    SET input_rolls_list = '[{"barcodeId":"RM-O2-P-BAL","itemId":"ITEM-O","consumedWeightKg":60,"initialWeightKg":60}]'::jsonb
+    WHERE id = 'PR-ORD-O-B';
   `);
 
-  const bBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-O-P-BAL'`);
+  const bBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-O-P-BAL'`);
   assert.equal(bBefore.rows[0].order_id, 'ORD-O-B');
   assert.equal(bBefore.rows[0].status, 'In Stock (RM)');
   assert.equal(Number(bBefore.rows[0].available_weight_kg), 60);
+  assert.equal(Number(bBefore.rows[0].length_meters), 600);
 
+  // AY: once B returned P-BAL, order-less A saves and leaves B roll (owner, status, kg, length) unchanged
+  await db.exec(`
+    UPDATE public.production_records
+    SET input_rolls_list = '[{"barcodeId":"RM-O-P","itemId":"ITEM-O","consumedWeightKg":45,"initialWeightKg":100,"lengthMetersBefore":1000,"metersRun":450,"balanceLengthMeters":550}]'::jsonb
+    WHERE id = 'PR-ORD-LESS-A';
+  `);
+  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-O-P-BAL'`)).rows, bBefore.rows);
+
+  // AY: when B STILL holds RM-O2-P-BAL as a live issue, order-less A edit still raises 42501
+  const b2Before = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-O2-P-BAL'`);
   await assert.rejects(
     () => db.query(`
       UPDATE public.production_records
-      SET input_rolls_list = '[{"barcodeId":"RM-O-P","itemId":"ITEM-O","consumedWeightKg":45,"initialWeightKg":100}]'::jsonb
-      WHERE id = 'PR-ORD-LESS-A'
+      SET input_rolls_list = '[{"barcodeId":"RM-O2-P","itemId":"ITEM-O","consumedWeightKg":45,"initialWeightKg":100}]'::jsonb
+      WHERE id = 'PR-ORD-LESS-A2'
     `),
     (err) => err?.code === '42501' && /used by order ORD-O-B/.test(String(err?.message))
   );
-  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-O-P-BAL'`)).rows, bBefore.rows);
+  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-O2-P-BAL'`)).rows, b2Before.rows);
   await db.close();
 });
 
@@ -725,7 +762,7 @@ test('20261209120000 Q: old roll_transfer history does not block A once -BAL ret
   await db.close();
 });
 
-test('20261209120000 R: first post (consumed_kg = 0 from sync) of parent whose -BAL belongs to another order skips 11b raise and preserves B roll', async () => {
+test('20261209120000 R & BC/AP: first post of parent whose -BAL belongs to another order skips 11b raise, skips fake balance_receipt, keeps balance_barcode on -BAL, and deducts parent kg', async () => {
   const db = await createDbWith20261209();
   await db.exec(`
     INSERT INTO public.inventory (id, item_code, item_name, category, stock_qty_kg) VALUES
@@ -751,48 +788,79 @@ test('20261209120000 R: first post (consumed_kg = 0 from sync) of parent whose -
   assert.equal(bal.rows[0].order_id, 'ORD-R-B');
   assert.equal(bal.rows[0].status, 'In Stock (RM)');
   assert.equal(Number(bal.rows[0].available_weight_kg), 60);
+  // BC (AP): A's issue keeps balance_barcode='RM-R-R1-BAL', no balance_receipt is created, and ITEM-R stock drops only 40 kg (500 -> 460)
+  const receipts = await db.query(`SELECT count(*)::int AS n FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-R-A' AND entry_kind = 'balance_receipt'`);
+  assert.equal(receipts.rows[0].n, 0);
+  const issueA = await db.query(`SELECT consumed_kg, applied_stock_kg, balance_kg, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-R-A' AND entry_kind = 'issue'`);
+  assert.equal(issueA.rows.length, 1);
+  assert.equal(Number(issueA.rows[0].consumed_kg), 40);
+  assert.equal(Number(issueA.rows[0].applied_stock_kg), 40);
+  assert.equal(Number(issueA.rows[0].balance_kg), 60);
+  assert.equal(issueA.rows[0].balance_barcode, 'RM-R-R1-BAL');
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-R'`)).rows[0].stock_qty_kg), 460);
   await db.close();
 });
 
-test('20261209120000 S1: A editing unrelated fields (notes, machine_name) after B used -BAL does not raise and keeps B roll unchanged', async () => {
+test('20261209120000 S1 & S1b: A re-saving outputRolls vs process_logs->sfgConsumptions after B used -BAL preserves B roll, A ledger & stock', async () => {
   const db = await createDbWith20261209();
   await seedReusedConsumedPair(db, 'S1');
-  const bBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-S1-R1-BAL'`);
+  const bBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-S1-R1-BAL'`);
+  const issueBefore = await db.query(`SELECT id, consumed_kg, applied_stock_kg, balance_kg, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-S1-A' ORDER BY id`);
+  const stockBefore = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-S1'`)).rows[0].stock_qty_kg);
+  // S1: machine_name/notes + outputRolls only
   await db.exec(`UPDATE public.production_records SET notes = 'Updated note', machine_name = 'Press 3' WHERE id = 'PR-ORD-S1-A';`);
-  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-S1-R1-BAL'`)).rows, bBefore.rows);
+  // S1b: update process_logs->'sfgConsumptions' so production_record_roll_ledger ACTUALLY invokes sync_job_roll_issues -> realize_roll_issue
+  await db.exec(`
+    UPDATE public.production_records
+    SET process_logs = '{"sfgConsumptions":[{"id":"noop-s1b"}],"outputRolls":[]}'::jsonb
+    WHERE id = 'PR-ORD-S1-A';
+  `);
+  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-S1-R1-BAL'`)).rows, bBefore.rows);
+  assert.deepEqual((await db.query(`SELECT id, consumed_kg, applied_stock_kg, balance_kg, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-S1-A' ORDER BY id`)).rows, issueBefore.rows);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-S1'`)).rows[0].stock_qty_kg), stockBefore);
   await db.close();
 });
 
-test('20261209120000 S2: A editing a materials_list ink line after B used -BAL does not raise and keeps B roll unchanged', async () => {
+test('20261209120000 S2: A editing a materials_list ink line after B used -BAL does not raise and keeps B roll, A ledger & stock unchanged', async () => {
   const db = await createDbWith20261209();
   await seedReusedConsumedPair(db, 'S2');
   const bBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-S2-R1-BAL'`);
+  const issueBefore = await db.query(`SELECT id, consumed_kg, applied_stock_kg, balance_kg, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-S2-A' ORDER BY id`);
+  const stockBefore = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-S2'`)).rows[0].stock_qty_kg);
   await db.exec(`
     UPDATE public.production_records
     SET materials_list = '[{"itemId":"INK-S2","itemName":"Blue Ink","category":"Inks","netConsumedQtyKg":5}]'::jsonb
     WHERE id = 'PR-ORD-S2-A';
   `);
   assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-S2-R1-BAL'`)).rows, bBefore.rows);
+  assert.deepEqual((await db.query(`SELECT id, consumed_kg, applied_stock_kg, balance_kg, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-S2-A' ORDER BY id`)).rows, issueBefore.rows);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-S2'`)).rows[0].stock_qty_kg), stockBefore);
   await db.close();
 });
 
-test('20261209120000 S3: A keeping same kg while changing metersRun after B used -BAL does not raise and keeps B roll unchanged', async () => {
+test('20261209120000 S3: A keeping same kg while changing metersRun after B used -BAL does not raise and keeps B roll, A ledger & stock unchanged', async () => {
   const db = await createDbWith20261209();
   await seedReusedConsumedPair(db, 'S3');
   const bBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-S3-R1-BAL'`);
+  const issueBefore = await db.query(`SELECT id, consumed_kg, applied_stock_kg, balance_kg, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-S3-A' ORDER BY id`);
+  const stockBefore = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-S3'`)).rows[0].stock_qty_kg);
   await db.exec(`
     UPDATE public.production_records
     SET input_rolls_list = '[{"barcodeId":"RM-S3-R1","itemId":"ITEM-S3","consumedWeightKg":40,"initialWeightKg":100,"lengthMetersBefore":1000,"metersRun":420,"balanceLengthMeters":580}]'::jsonb
     WHERE id = 'PR-ORD-S3-A';
   `);
   assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-S3-R1-BAL'`)).rows, bBefore.rows);
+  assert.deepEqual((await db.query(`SELECT id, consumed_kg, applied_stock_kg, balance_kg, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-S3-A' ORDER BY id`)).rows, issueBefore.rows);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-S3'`)).rows[0].stock_qty_kg), stockBefore);
   await db.close();
 });
 
-test('20261209120000 S4: A adding a second input roll after B used -BAL does not raise and keeps B roll unchanged', async () => {
+test('20261209120000 S4: A adding a second input roll after B used -BAL does not raise and keeps B roll & RM-R1 ledger unchanged', async () => {
   const db = await createDbWith20261209();
   await seedReusedConsumedPair(db, 'S4');
   const bBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-S4-R1-BAL'`);
+  const r1Before = await db.query(`SELECT id, consumed_kg, applied_stock_kg, balance_kg, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-S4-A' AND barcode = 'RM-S4-R1' ORDER BY id`);
+  const stockBefore = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-S4'`)).rows[0].stock_qty_kg);
   await db.exec(`
     UPDATE public.production_records
     SET input_rolls_list = '[
@@ -802,19 +870,25 @@ test('20261209120000 S4: A adding a second input roll after B used -BAL does not
     WHERE id = 'PR-ORD-S4-A';
   `);
   assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-S4-R1-BAL'`)).rows, bBefore.rows);
+  assert.deepEqual((await db.query(`SELECT id, consumed_kg, applied_stock_kg, balance_kg, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-S4-A' AND barcode = 'RM-S4-R1' ORDER BY id`)).rows, r1Before.rows);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-S4'`)).rows[0].stock_qty_kg), stockBefore - 30);
   await db.close();
 });
 
-test('20261209120000 S5: A changing job_name on the production record after B used -BAL does not raise and keeps B roll unchanged', async () => {
+test('20261209120000 S5: A changing job_name on the production record after B used -BAL does not raise and keeps B roll, A ledger & stock unchanged', async () => {
   const db = await createDbWith20261209();
   await seedReusedConsumedPair(db, 'S5');
   const bBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-S5-R1-BAL'`);
+  const issueBefore = await db.query(`SELECT id, consumed_kg, applied_stock_kg, balance_kg, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-S5-A' ORDER BY id`);
+  const stockBefore = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-S5'`)).rows[0].stock_qty_kg);
   await db.exec(`UPDATE public.production_records SET job_name = 'Renamed Creator S5' WHERE id = 'PR-ORD-S5-A';`);
   assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-S5-R1-BAL'`)).rows, bBefore.rows);
+  assert.deepEqual((await db.query(`SELECT id, consumed_kg, applied_stock_kg, balance_kg, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-S5-A' ORDER BY id`)).rows, issueBefore.rows);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-S5'`)).rows[0].stock_qty_kg), stockBefore);
   await db.close();
 });
 
-test('20261209120000 Q addendum: B takes and returns -BAL while still owning it in In Stock (RM) -> A edits parent kg cleanly leaving B roll unchanged', async () => {
+test('20261209120000 Q addendum & BA: B takes and returns -BAL while still owning it in In Stock (RM) -> A edits parent kg cleanly leaving B roll & length_meters unchanged', async () => {
   const db = await createDbWith20261209();
   await db.exec(`
     INSERT INTO public.inventory (id, item_code, item_name, category, stock_qty_kg) VALUES
@@ -824,14 +898,14 @@ test('20261209120000 Q addendum: B takes and returns -BAL while still owning it 
       ('ORD-QA-B', 'Returner QB', 'Client QB', 500, 'In Production');
     INSERT INTO public.inventory_rolls (
       barcode_id, barcode, roll_type, item_id, item_name, category,
-      film_type, micron, width_mm, net_weight_kg, available_weight_kg, gross_weight_kg, status
+      film_type, micron, width_mm, net_weight_kg, available_weight_kg, gross_weight_kg, length_meters, status
     ) VALUES
-      ('RM-QA-R1', 'RM-QA-R1', 'RAW_MATERIAL', 'ITEM-QA', 'PET 12 800', 'Raw Material (RM)', 'PET', 12, 800, 100, 100, 100, 'In Stock (RM)');
+      ('RM-QA-R1', 'RM-QA-R1', 'RAW_MATERIAL', 'ITEM-QA', 'PET 12 800', 'Raw Material (RM)', 'PET', 12, 800, 100, 100, 100, 1000, 'In Stock (RM)');
     INSERT INTO public.production_records (
       id, order_id, job_name, status, input_rolls_list, process_logs
     ) VALUES (
       'PR-ORD-QA-A', 'ORD-QA-A', 'Creator QA', 'Filled by Plant Manager',
-      '[{"barcodeId":"RM-QA-R1","itemId":"ITEM-QA","consumedWeightKg":40,"initialWeightKg":100}]'::jsonb,
+      '[{"barcodeId":"RM-QA-R1","itemId":"ITEM-QA","consumedWeightKg":40,"initialWeightKg":100,"lengthMetersBefore":1000,"metersRun":400,"balanceLengthMeters":600}]'::jsonb,
       '{"outputRolls":[]}'::jsonb
     );
     INSERT INTO public.production_records (
@@ -843,17 +917,18 @@ test('20261209120000 Q addendum: B takes and returns -BAL while still owning it 
     );
     UPDATE public.production_records SET input_rolls_list = '[]'::jsonb WHERE id = 'PR-ORD-QA-B';
   `);
-  const bBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-QA-R1-BAL'`);
+  const bBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-QA-R1-BAL'`);
   assert.equal(bBefore.rows[0].order_id, 'ORD-QA-B');
   assert.equal(bBefore.rows[0].status, 'In Stock (RM)');
   assert.equal(Number(bBefore.rows[0].available_weight_kg), 60);
+  assert.equal(Number(bBefore.rows[0].length_meters), 600);
 
   await db.exec(`
     UPDATE public.production_records
-    SET input_rolls_list = '[{"barcodeId":"RM-QA-R1","itemId":"ITEM-QA","consumedWeightKg":45,"initialWeightKg":100}]'::jsonb
+    SET input_rolls_list = '[{"barcodeId":"RM-QA-R1","itemId":"ITEM-QA","consumedWeightKg":45,"initialWeightKg":100,"lengthMetersBefore":1000,"metersRun":450,"balanceLengthMeters":550}]'::jsonb
     WHERE id = 'PR-ORD-QA-A';
   `);
-  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-QA-R1-BAL'`)).rows, bBefore.rows);
+  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-QA-R1-BAL'`)).rows, bBefore.rows);
   await db.close();
 });
 
@@ -934,9 +1009,7 @@ test('20261209120000 AF: print run (40 kg) vs production record (50 kg) mismatch
   await assert.rejects(
     () => db.query(`SELECT private.sync_job_roll_issues('ORD-AF-A', NULL, 'print_run')`),
     (err) => err?.code === '42501'
-      && /RM-AF-R1/.test(String(err?.message))
-      && /40/.test(String(err?.message))
-      && /50/.test(String(err?.message))
+      && err?.message === 'Print run (40.00 kg) and production record (50.00 kg) disagree on roll RM-AF-R1; align both before saving or use Admin Correct Entry.'
   );
   await db.close();
 });
@@ -1152,15 +1225,204 @@ test('20261209120000 AJ & AK: manual GUC by Admin raises, pr4 nested failure cle
   await db.query('ROLLBACK');
   assert.equal((await db.query(`SELECT count(*)::int AS n FROM private.pr4_active_corrections`)).rows[0].n, 0);
 
-  // AK: Admin correction after B returned the roll keeps B's roll untouched
+  // AK & BA: Admin correction after B returned the roll keeps B's roll (including length_meters = 600) untouched
   await db.exec(`UPDATE public.production_records SET input_rolls_list = '[]'::jsonb WHERE id = 'PR-ORD-AJK-B';`);
-  const returnedBefore = await db.query(`SELECT order_id, status, available_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-AJK-R1-BAL'`);
+  const returnedBefore = await db.query(`SELECT order_id, status, available_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-AJK-R1-BAL'`);
+  assert.equal(Number(returnedBefore.rows[0].length_meters), 600);
   await db.query('BEGIN');
   await db.query(`SELECT set_config('request.jwt.claim.sub', '${ADMIN_UID}', true)`);
   await db.query(`SET LOCAL ROLE authenticated`);
-  const retRes = await db.query(`SELECT public.apply_production_record_correction('PR-ORD-AJK-A', '{"inputRollChanges":[{"barcodeId":"RM-AJK-R1","consumedWeightKg":45}]}'::jsonb, 'Admin edit after B returned roll') AS res`);
+  const retRes = await db.query(`SELECT public.apply_production_record_correction('PR-ORD-AJK-A', '{"inputRollChanges":[{"barcodeId":"RM-AJK-R1","consumedWeightKg":45,"metersRun":450}]}'::jsonb, 'Admin edit after B returned roll') AS res`);
   await db.query('COMMIT');
   assert.equal(retRes.rows[0].res.ok, true);
-  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-AJK-R1-BAL'`)).rows, returnedBefore.rows);
+  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-AJK-R1-BAL'`)).rows, returnedBefore.rows);
+  await db.close();
+});
+
+test('20261209120000 AZ: AG hold G3 (40->100->return->40), G5 (40->0->40), and unrelated re-save after hold end at exact 40-kg stock with zero extra audit rows', async () => {
+  const db = await createDbWith20261209();
+
+  // G3: A 40/100, B takes -BAL, A sets 100 (hold), unrelated re-save writes no second audit row, B returns -BAL, A sets 40 again
+  await seedReusedConsumedPair(db, 'G3');
+  const g3StockBefore = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G3'`)).rows[0].stock_qty_kg); // 400
+  await db.exec(`
+    UPDATE public.production_records
+    SET input_rolls_list = '[{"barcodeId":"RM-G3-R1","itemId":"ITEM-G3","consumedWeightKg":100,"initialWeightKg":100}]'::jsonb
+    WHERE id = 'PR-ORD-G3-A';
+  `);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-G3-A' AND module = 'Inventory'`)).rows[0].n, 1);
+
+  // Unrelated re-save after 100-hold writes no second audit row and keeps receipt + stock intact
+  await db.exec(`
+    UPDATE public.production_records
+    SET process_logs = '{"sfgConsumptions":[{"id":"resave-g3"}],"outputRolls":[]}'::jsonb
+    WHERE id = 'PR-ORD-G3-A';
+  `);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-G3-A' AND module = 'Inventory'`)).rows[0].n, 1);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G3'`)).rows[0].stock_qty_kg), g3StockBefore);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-G3-A' AND entry_kind = 'balance_receipt'`)).rows[0].n, 1);
+
+  // B returns -BAL -> A sets back to 40 -> stock becomes 460 (exact plain 40-kg post), applied_stock_kg = 40, B roll untouched
+  await db.exec(`UPDATE public.production_records SET input_rolls_list = '[]'::jsonb WHERE id = 'PR-ORD-G3-B';`);
+  const bG3Before = await db.query(`SELECT order_id, status, available_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-G3-R1-BAL'`);
+  await db.exec(`
+    UPDATE public.production_records
+    SET input_rolls_list = '[{"barcodeId":"RM-G3-R1","itemId":"ITEM-G3","consumedWeightKg":40,"initialWeightKg":100,"lengthMetersBefore":1000,"metersRun":400,"balanceLengthMeters":600}]'::jsonb
+    WHERE id = 'PR-ORD-G3-A';
+  `);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G3'`)).rows[0].stock_qty_kg), 460);
+  const g3Issue = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-G3-A' AND entry_kind = 'issue'`);
+  assert.equal(Number(g3Issue.rows[0].consumed_kg), 40);
+  assert.equal(Number(g3Issue.rows[0].applied_stock_kg), 40);
+  assert.equal(g3Issue.rows[0].stock_held, false);
+  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-G3-R1-BAL'`)).rows, bG3Before.rows);
+
+  // G5: A 40/100, B takes -BAL, A sets 0 (hold), unrelated re-save writes no second audit row, A sets 40 again while B still holds -BAL
+  await seedReusedConsumedPair(db, 'G5');
+  const g5StockBefore = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G5'`)).rows[0].stock_qty_kg); // 400
+  const bG5Before = await db.query(`SELECT order_id, status, available_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-G5-R1-BAL'`);
+  await db.exec(`
+    UPDATE public.production_records
+    SET input_rolls_list = '[{"barcodeId":"RM-G5-R1","itemId":"ITEM-G5","consumedWeightKg":0,"initialWeightKg":100}]'::jsonb
+    WHERE id = 'PR-ORD-G5-A';
+  `);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-G5-A' AND module = 'Inventory'`)).rows[0].n, 1);
+
+  // Unrelated re-save after 0-hold writes no second audit row and keeps stock/parent/receipt
+  await db.exec(`
+    UPDATE public.production_records
+    SET process_logs = '{"sfgConsumptions":[{"id":"resave-g5"}],"outputRolls":[]}'::jsonb
+    WHERE id = 'PR-ORD-G5-A';
+  `);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-G5-A' AND module = 'Inventory'`)).rows[0].n, 1);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G5'`)).rows[0].stock_qty_kg), g5StockBefore);
+
+  // A sets 40 again while B still holds -BAL -> applied_stock_kg stays 40, stock stays 400 (no extra -40), B roll untouched
+  await db.exec(`
+    UPDATE public.production_records
+    SET input_rolls_list = '[{"barcodeId":"RM-G5-R1","itemId":"ITEM-G5","consumedWeightKg":40,"initialWeightKg":100}]'::jsonb
+    WHERE id = 'PR-ORD-G5-A';
+  `);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G5'`)).rows[0].stock_qty_kg), g5StockBefore);
+  const g5Issue = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-G5-A' AND entry_kind = 'issue'`);
+  assert.equal(Number(g5Issue.rows[0].consumed_kg), 40);
+  assert.equal(Number(g5Issue.rows[0].applied_stock_kg), 40);
+  assert.equal(g5Issue.rows[0].stock_held, false);
+  assert.equal(g5Issue.rows[0].balance_barcode, 'RM-G5-R1-BAL');
+  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-G5-R1-BAL'`)).rows, bG5Before.rows);
+  await db.close();
+});
+
+test('20261209120000 BB: same-order later stage blocks non-admin partial->full/remove/0, and Admin Correct Entry skips double-booked stock & preserves receipt and -BAL', async () => {
+  const db = await createDbWith20261209();
+  await db.exec(`
+    INSERT INTO public.inventory (id, item_code, item_name, category, stock_qty_kg) VALUES
+      ('ITEM-BB', 'PET-12-800', 'PET 12 800', 'Raw Material (RM)', 500);
+    INSERT INTO public.orders (id, job_name, client_name, order_qty_kg, status) VALUES
+      ('ORD-BB6', 'Same Later Full', 'Client BB', 500, 'In Production');
+    INSERT INTO public.inventory_rolls (
+      barcode_id, barcode, roll_type, item_id, item_name, category,
+      film_type, micron, width_mm, net_weight_kg, available_weight_kg, gross_weight_kg, length_meters, status
+    ) VALUES
+      ('RM-BB6-R1', 'RM-BB6-R1', 'RAW_MATERIAL', 'ITEM-BB', 'PET 12 800', 'Raw Material (RM)', 'PET', 12, 800, 100, 100, 100, 1000, 'In Stock (RM)');
+    INSERT INTO public.production_records (
+      id, order_id, job_name, status, input_rolls_list, process_logs
+    ) VALUES (
+      'PR-ORD-BB6-1', 'ORD-BB6', 'Same Later Full', 'Filled by Plant Manager',
+      '[{"barcodeId":"RM-BB6-R1","itemId":"ITEM-BB","consumedWeightKg":40,"initialWeightKg":100,"lengthMetersBefore":1000,"metersRun":400,"balanceLengthMeters":600}]'::jsonb,
+      '{"outputRolls":[]}'::jsonb
+    ), (
+      'PR-ORD-BB6-2', 'ORD-BB6', 'Same Later Full', 'Filled by Plant Manager',
+      '[{"barcodeId":"RM-BB6-R1-BAL","stage":"Lamination (Pass 1)","itemId":"ITEM-BB","consumedWeightKg":60,"initialWeightKg":60}]'::jsonb,
+      '{"outputRolls":[]}'::jsonb
+    );
+  `);
+  const stockBefore = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-BB'`)).rows[0].stock_qty_kg); // 400
+  const balBefore = await db.query(`SELECT status, net_weight_kg, available_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-BB6-R1-BAL'`);
+  const receiptBefore = await db.query(`SELECT id, qty_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-BB6-1' AND entry_kind = 'balance_receipt'`);
+
+  // Non-admin partial->full, remove, and set-0 must all raise 42501 with later-stage wording
+  for (const listJson of [
+    '[{"barcodeId":"RM-BB6-R1","itemId":"ITEM-BB","consumedWeightKg":100,"initialWeightKg":100}]',
+    '[{"barcodeId":"RM-BB6-R1","itemId":"ITEM-BB","consumedWeightKg":0,"initialWeightKg":100}]',
+    '[]'
+  ]) {
+    await assert.rejects(
+      () => db.query(`UPDATE public.production_records SET input_rolls_list = $1::jsonb WHERE id = 'PR-ORD-BB6-1'`, [listJson]),
+      (err) => err?.code === '42501'
+        && err?.message === 'Balance roll RM-BB6-R1-BAL was already used by a later stage of this order; use Admin Correct Entry to change this consumption.'
+    );
+  }
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-BB'`)).rows[0].stock_qty_kg), stockBefore);
+
+  // Admin Correct Entry 40 -> 100 preserves receipt, preserves -BAL status/net/length, and does NOT double-book 60 kg from stock
+  await db.query('BEGIN');
+  await db.query(`SELECT set_config('request.jwt.claim.sub', '${ADMIN_UID}', true)`);
+  await db.query(`SET LOCAL ROLE authenticated`);
+  const res = await db.query(`SELECT public.apply_production_record_correction('PR-ORD-BB6-1', '{"inputRollChanges":[{"barcodeId":"RM-BB6-R1","consumedWeightKg":100,"metersRun":1000}]}'::jsonb, 'Admin full edit when later stage used BAL') AS res`);
+  await db.query('COMMIT');
+  assert.equal(res.rows[0].res.ok, true);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-BB'`)).rows[0].stock_qty_kg), stockBefore);
+  assert.deepEqual((await db.query(`SELECT status, net_weight_kg, available_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-BB6-R1-BAL'`)).rows, balBefore.rows);
+  assert.deepEqual((await db.query(`SELECT id, qty_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-BB6-1' AND entry_kind = 'balance_receipt'`)).rows, receiptBefore.rows);
+  await db.close();
+});
+
+test('20261209120000 BE/AR & BG/AX: bare Issued status wording and took-and-returned AG partial->full variant', async () => {
+  const db = await createDbWith20261209();
+  // BE (AR): order-less A with bare 'Issued' -BAL without order raises status-only wording
+  await db.exec(`
+    INSERT INTO public.inventory (id, item_code, item_name, category, stock_qty_kg) VALUES
+      ('ITEM-AR', 'PET-12-800-AR', 'PET 12 800 AR', 'Raw Material (RM)', 500),
+      ('ITEM-AX', 'PET-12-800-AX', 'PET 12 800 AX', 'Raw Material (RM)', 500);
+    INSERT INTO public.orders (id, job_name, client_name, order_qty_kg, status) VALUES
+      ('ORD-AX-A', 'Creator AX A', 'Client AX', 500, 'In Production'),
+      ('ORD-AX-B', 'Returner AX B', 'Client AX', 500, 'In Production');
+    INSERT INTO public.inventory_rolls (
+      barcode_id, barcode, roll_type, item_id, item_name, category,
+      film_type, micron, width_mm, net_weight_kg, available_weight_kg, gross_weight_kg, length_meters, status
+    ) VALUES
+      ('W1', 'W1', 'RAW_MATERIAL', 'ITEM-AR', 'PET 12 800', 'Raw Material (RM)', 'PET', 12, 800, 100, 100, 100, 1000, 'In Stock (RM)'),
+      ('RM-AX-R1', 'RM-AX-R1', 'RAW_MATERIAL', 'ITEM-AX', 'PET 12 800', 'Raw Material (RM)', 'PET', 12, 800, 100, 100, 100, 1000, 'In Stock (RM)');
+    INSERT INTO public.production_records (
+      id, order_id, job_name, status, input_rolls_list, process_logs
+    ) VALUES (
+      'PR-W1', NULL, 'Orderless Status', 'Filled by Plant Manager',
+      '[{"barcodeId":"W1","itemId":"ITEM-AR","consumedWeightKg":40,"initialWeightKg":100}]'::jsonb,
+      '{"outputRolls":[]}'::jsonb
+    ), (
+      'PR-ORD-AX-A', 'ORD-AX-A', 'Creator AX A', 'Filled by Plant Manager',
+      '[{"barcodeId":"RM-AX-R1","itemId":"ITEM-AX","consumedWeightKg":40,"initialWeightKg":100,"lengthMetersBefore":1000,"metersRun":400,"balanceLengthMeters":600}]'::jsonb,
+      '{"outputRolls":[]}'::jsonb
+    ), (
+      'PR-ORD-AX-B', 'ORD-AX-B', 'Returner AX B', 'Filled by Plant Manager',
+      '[{"barcodeId":"RM-AX-R1-BAL","itemId":"ITEM-AX","consumedWeightKg":60,"initialWeightKg":60}]'::jsonb,
+      '{"outputRolls":[]}'::jsonb
+    );
+    UPDATE public.inventory_rolls SET order_id = NULL, status = 'Issued' WHERE barcode_id = 'W1-BAL';
+    UPDATE public.production_records SET input_rolls_list = '[]'::jsonb WHERE id = 'PR-ORD-AX-B';
+  `);
+
+  await assert.rejects(
+    () => db.query(`UPDATE public.production_records SET input_rolls_list = '[{"barcodeId":"W1","itemId":"ITEM-AR","consumedWeightKg":50,"initialWeightKg":100}]'::jsonb WHERE id = 'PR-W1'`),
+    (err) => err?.code === '42501'
+      && err?.message === 'Balance roll W1-BAL is marked Issued; use Admin Correct Entry to change this consumption.'
+  );
+
+  // BG (AX): B took & returned RM-AX-R1-BAL (still owned by B In Stock (RM) 60 kg, length 600), A goes partial->full -> stock held, receipt & B roll preserved, 1 audit row
+  const axStockBefore = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-AX'`)).rows[0].stock_qty_kg); // 460
+  const axBalBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-AX-R1-BAL'`);
+  const axRecBefore = await db.query(`SELECT id, qty_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-AX-A' AND entry_kind = 'balance_receipt'`);
+  await db.exec(`
+    UPDATE public.production_records
+    SET input_rolls_list = '[{"barcodeId":"RM-AX-R1","itemId":"ITEM-AX","consumedWeightKg":100,"initialWeightKg":100}]'::jsonb
+    WHERE id = 'PR-ORD-AX-A';
+  `);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-AX'`)).rows[0].stock_qty_kg), axStockBefore);
+  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-AX-R1-BAL'`)).rows, axBalBefore.rows);
+  assert.deepEqual((await db.query(`SELECT id, qty_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-AX-A' AND entry_kind = 'balance_receipt'`)).rows, axRecBefore.rows);
+  const axAudit = await db.query(`SELECT details FROM public.audit_logs WHERE target_id = 'PR-ORD-AX-A' AND module = 'Inventory'`);
+  assert.equal(axAudit.rows.length, 1);
+  assert.match(axAudit.rows[0].details, /ORD-AX-B/);
   await db.close();
 });
