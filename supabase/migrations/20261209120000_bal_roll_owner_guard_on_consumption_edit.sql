@@ -130,6 +130,7 @@ DECLARE
   bal_any_protected boolean := false;
   bal_partial_blocked boolean := false;
   bal_reused boolean := false;
+  skip_receipt_insert boolean := false;
   is_admin_correction boolean := false;
   ag_actor uuid;
   ag_actor_name text;
@@ -433,7 +434,7 @@ BEGIN
           )
         );
     END IF;
-    IF NOT bal_reused THEN
+    IF NOT bal_reused AND NOT skip_receipt_insert THEN
       DELETE FROM public.inventory_ledger_entries WHERE id IN (entry.id, receipt_id);
     ELSE
       DELETE FROM public.inventory_ledger_entries WHERE id = entry.id;
@@ -591,6 +592,18 @@ BEGIN
             USING ERRCODE = '42501';
         END IF;
       END IF;
+      -- CE (R1b): If A's first save skipped inserting balance_receipt because B owns -BAL, keep it skipped on A's later kg edit while B still owns -BAL
+      IF NOT is_admin_correction
+         AND NOT bal_partial_blocked
+         AND bal_other_roll_owner IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1
+           FROM public.inventory_ledger_entries AS existing_rec
+           WHERE existing_rec.id = receipt_id
+         )
+      THEN
+        skip_receipt_insert := true;
+      END IF;
     END IF;
   END IF;
 
@@ -680,7 +693,7 @@ BEGIN
       WHERE barcode_id = existing_parent;
     END IF;
 
-    IF next_balance > 0 AND NOT bal_reused THEN
+    IF next_balance > 0 AND NOT bal_reused AND NOT skip_receipt_insert THEN
       INSERT INTO public.inventory_rolls (
         barcode_id, roll_type, item_id, item_name, category, job_name, order_id,
         micron, width_mm, film_type, net_weight_kg, available_weight_kg, gross_weight_kg,
@@ -784,7 +797,7 @@ BEGIN
       updated_at = pg_catalog.now()
   WHERE id = entry.id;
 
-  IF NOT bal_reused THEN
+  IF NOT bal_reused AND NOT skip_receipt_insert THEN
     IF next_balance > 0 THEN
       INSERT INTO public.inventory_ledger_entries (
         id, entry_kind, scope_key, stage, barcode, parent_barcode, balance_barcode,

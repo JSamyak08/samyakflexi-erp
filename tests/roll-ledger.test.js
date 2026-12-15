@@ -714,3 +714,64 @@ test('CC: after remove-hold (inputRollsList = []), production record, wastage R0
   assert.equal(r01.actual, '10%');
   assert.equal(r01.status, 'fail');
 });
+
+test('BZ: remove or set-0 hold with 40 kg booked shows exact hold note "40 kg held, used by ORD-B"', () => {
+  const entries = [
+    mapRollLedgerRow({
+      id: 'issue-bz',
+      entry_kind: 'issue',
+      barcode: 'RM-BZ-R1',
+      balance_barcode: 'RM-BZ-R1-BAL',
+      stock_item_id: 'ITEM-BZ',
+      qty_kg: 100,
+      initial_kg: 100,
+      consumed_kg: 40,
+      applied_stock_kg: 40,
+      stock_held: true,
+      held_kg: 40,
+      held_requested_kg: 0,
+      held_by_order: 'ORD-B',
+      order_id: 'ORD-A',
+      production_record_id: 'PR-ORD-BZ-A',
+      stage: 'Printing',
+      occurred_at: '2026-12-09T11:00:00.000Z'
+    })
+  ];
+  const rolls = [
+    { barcodeId: 'RM-BZ-R1-BAL', status: 'Issued to Printing', orderId: 'ORD-B', availableWeightKg: 0, netWeightKg: 60 }
+  ];
+
+  // Set-0 hold (consumedWeightKg: 0)
+  const resolvedZero = resolveInputRollConsumption(
+    { barcodeId: 'RM-BZ-R1', consumedWeightKg: 0 },
+    { recordId: 'PR-ORD-BZ-A', orderId: 'ORD-A', ledgerEntries: entries, inventoryRolls: rolls }
+  );
+  assert.equal(resolvedZero.bookedKg, 40);
+  assert.equal(resolvedZero.holdNote, '40 kg held, used by ORD-B');
+
+  const txLine = rollLedgerTransactions(entries, rolls).find((l) => l.txId === 'issue-bz');
+  assert.equal(txLine.consumedKg, 40);
+  assert.equal(txLine.holdNote, '40 kg held, used by ORD-B');
+  assert.ok(txLine.notes.includes('40 kg held, used by ORD-B'));
+
+  const parentSum = summarizeParentRollLedger(entries, rolls);
+  assert.deepEqual(parentSum[0].holdNotes, ['40 kg held, used by ORD-B']);
+
+  // Remove-hold (inputRollsList: [])
+  const removedRec = applyLedgerHoldToRecord(
+    { id: 'PR-ORD-BZ-A', orderId: 'ORD-A', inputRollsList: [], materialsList: [] },
+    { ledgerEntries: entries, inventoryRolls: rolls }
+  );
+  assert.equal(removedRec.inputRollsList[0].consumedWeightKg, 40);
+  assert.equal(removedRec.inputRollsList[0].holdNote, '40 kg held, used by ORD-B');
+  assert.equal(removedRec.materialsList[0].netConsumedQtyKg, 40);
+  assert.equal(removedRec.materialsList[0].holdNote, '40 kg held, used by ORD-B');
+
+  const matLine = buildMaterialUsageLedgerLine(
+    { id: 'm-bz', barcode: 'RM-BZ-R1', netConsumedQtyKg: 0, issueQtyKg: 0, returnQtyKg: 0 },
+    { id: 'PR-ORD-BZ-A', orderId: 'ORD-A' },
+    { ledgerEntries: entries, inventoryRolls: rolls, unitStr: 'kg', rate: 100 }
+  );
+  assert.equal(matLine.outwardQtyKg, 40);
+  assert.equal(matLine.holdNote, '40 kg held, used by ORD-B');
+});
