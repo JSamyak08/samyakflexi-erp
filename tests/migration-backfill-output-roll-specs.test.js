@@ -305,6 +305,13 @@ test('real schema through 20261209100000: backfill runs without trigger disable,
   assert.equal(rec216All[1].micron, undefined);
   assert.equal(Number(rec216All[1].widthMm), 375);
 
+  // BO: dry run fills ONLY blank non-printing widths from inventory_rolls (never sfg_goods, never overwriting saved widths)
+  const dryWidthFilled = lastRes.rows.filter((row) => row.width_before !== row.width_after);
+  assert.equal(dryWidthFilled.length, 3);
+  assert.ok(dryWidthFilled.some((row) => row.barcode === 'FG-SLT-STOCK-WIDTH' && String(row.width_after) === '375'));
+  assert.ok(!dryWidthFilled.some((row) => row.barcode === 'SFG-LAM-209-BLANK'));
+  assert.ok(!dryWidthFilled.some((row) => row.barcode === 'SFG-PRN-TEXT-WIDTH'));
+
   // Non-printing lamination SFG and laminated FG in REC-290 keep filmType/micron unchanged; widthMm fills from inventory_rolls only
   const rec290 = await db.query(`SELECT process_logs FROM public.production_records WHERE id = 'REC-290'`);
   const lamRoll = rec290.rows[0].process_logs.outputRolls[0];

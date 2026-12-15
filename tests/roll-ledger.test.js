@@ -1,13 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyLedgerHoldToRecord,
   extractConversionId,
   mapRollLedgerRow,
   materialCoveredByRollLedger,
   openRollConsumptionWarnings,
   rollLedgerJobLink,
-  rollLedgerTransactions
+  rollLedgerTransactions,
+  summarizeParentRollLedger
 } from '../src/utils/rollLedger.js';
+import { describeSubstrateAnalysis } from '../src/utils/productionRecordQuality.js';
+import { buildYieldReconciliation } from '../src/utils/yieldReconciliation.js';
+import { buildJobFlowReport } from '../src/utils/jobFlowReport.js';
+import { evaluateServerValidationRules } from '../src/utils/serverValidationRules.js';
 
 test('open roll warnings are the rows a user still has to resolve', () => {
   const open = openRollConsumptionWarnings([
@@ -312,4 +318,177 @@ test('roll_transfer entries render as Balance roll transfer with 0 inward/outwar
   assert.match(transfer.notes, /54\.23 kg/);
   assert.match(transfer.notes, /ORD-2026-232/);
   assert.match(transfer.notes, /ORD-2026-255/);
+});
+
+test('BK: after an AG stock hold, wastage/costing/reports count booked 40 kg, show "60 kg held, used by ORD-B", and parent total is 100 kg', () => {
+  const entries = [
+    mapRollLedgerRow({
+      id: 'issue-A',
+      entry_kind: 'issue',
+      barcode: 'RM-R1',
+      balance_barcode: 'RM-R1-BAL',
+      qty_kg: 100,
+      initial_kg: 100,
+      consumed_kg: 40,
+      applied_stock_kg: 40,
+      balance_kg: 60,
+      stock_held: true,
+      held_kg: 60,
+      held_requested_kg: 100,
+      held_by_order: 'ORD-B',
+      order_id: 'ORD-A',
+      production_record_id: 'PR-ORD-A',
+      job_name: 'Job A',
+      stage: 'Printing',
+      occurred_at: '2026-12-09T06:00:00.000Z'
+    }),
+    mapRollLedgerRow({
+      id: 'ret-A',
+      entry_kind: 'balance_receipt',
+      barcode: 'RM-R1-BAL',
+      parent_barcode: 'RM-R1',
+      qty_kg: 60,
+      balance_kg: 60,
+      order_id: 'ORD-A',
+      production_record_id: 'PR-ORD-A',
+      job_name: 'Job A',
+      stage: 'Printing',
+      occurred_at: '2026-12-09T06:00:01.000Z'
+    }),
+    mapRollLedgerRow({
+      id: 'issue-B',
+      entry_kind: 'issue',
+      barcode: 'RM-R1-BAL',
+      qty_kg: 60,
+      initial_kg: 60,
+      consumed_kg: 60,
+      applied_stock_kg: 60,
+      order_id: 'ORD-B',
+      production_record_id: 'PR-ORD-B',
+      job_name: 'Job B',
+      stage: 'Printing',
+      occurred_at: '2026-12-09T07:00:00.000Z'
+    })
+  ];
+  const rolls = [
+    { barcodeId: 'RM-R1', netWeightKg: 100, availableWeightKg: 0, status: 'Issued to Printing' },
+    { barcodeId: 'RM-R1-BAL', netWeightKg: 60, availableWeightKg: 0, status: 'Issued to Printing', orderId: 'ORD-B' }
+  ];
+
+  // Roll ledger lines & per-parent total
+  const txLines = rollLedgerTransactions(entries, rolls);
+  const issueALine = txLines.find((l) => l.txId === 'issue-A');
+  assert.equal(issueALine.consumedKg, 40);
+  assert.equal(issueALine.holdNote, '60 kg held, used by ORD-B');
+  assert.ok(issueALine.notes.includes('60 kg held, used by ORD-B'));
+
+  const parentSummary = summarizeParentRollLedger(entries, rolls);
+  assert.equal(parentSummary.length, 1);
+  assert.equal(parentSummary[0].parentBarcode, 'RM-R1');
+  assert.equal(parentSummary[0].totalConsumedKg, 100);
+  assert.equal(parentSummary[0].remainingKg, 0);
+
+  // Record-level wastage, substrate analysis, yield reconciliation, job flow report, and film costing count 40 kg
+  const rawRecord = {
+    id: 'PR-ORD-A',
+    orderId: 'ORD-A',
+    jobName: 'Job A',
+    printedOutputKg: 38,
+    qtyPrinting: 38,
+    printingPlainSettingWastageKg: 2,
+    printingWastageKg: 2,
+    totalMaterialCostRs: 20000,
+    finalProductionCostRs: 21000,
+    inputRollsList: [
+      { barcodeId: 'RM-R1', filmType: 'PET', micron: 12, widthMm: 800, initialWeightKg: 100, consumedWeightKg: 100 }
+    ],
+    materialsList: [
+      { barcode: 'RM-R1', filmType: 'PET Film', netConsumedQtyKg: 100, unitPricePerKg: 200, totalMaterialCost: 20000 }
+    ]
+  };
+
+  const adjusted = applyLedgerHoldToRecord(rawRecord, { ledgerEntries: entries, inventoryRolls: rolls });
+  assert.equal(adjusted.inputRollsList[0].consumedWeightKg, 40);
+  assert.equal(adjusted.inputRollsList[0].holdNote, '60 kg held, used by ORD-B');
+  assert.equal(adjusted.materialsList[0].netConsumedQtyKg, 40);
+  assert.equal(adjusted.materialsList[0].totalMaterialCost, 8000);
+  assert.equal(adjusted.materialsList[0].holdNote, '60 kg held, used by ORD-B');
+  assert.equal(adjusted.totalMaterialCostRs, undefined);
+
+  const substrate = describeSubstrateAnalysis({ record: rawRecord, ledgerEntries: entries, inventoryRolls: rolls });
+  assert.equal(substrate.inputKg, 40);
+
+  const yieldModel = buildYieldReconciliation({ targetRecord: rawRecord, ledgerEntries: entries, inventoryRolls: rolls });
+  assert.equal(yieldModel.totalInputConsumedKg, 40);
+
+  const flow = buildJobFlowReport({ record: rawRecord, ledgerEntries: entries, inventoryRolls: rolls });
+  assert.equal(flow.stages[0].inputKg, 40);
+  assert.equal(flow.stages[0].inputRolls[0].consKg, 40);
+  assert.equal(flow.stages[0].inputRolls[0].holdNote, '60 kg held, used by ORD-B');
+
+  // Wastage rule R01 evaluates 4 kg waste / 40 kg booked input = 10% (not 4 / 100 = 4%)
+  const serverRules = evaluateServerValidationRules({
+    record: rawRecord,
+    ledgerEntries: entries,
+    inventoryRolls: rolls,
+    wastageAllowances: { printing: 6 }
+  });
+  const r01 = serverRules.flags.find((r) => r.code === 'R01');
+  assert.equal(r01.actual, '10%');
+  assert.equal(r01.status, 'fail');
+});
+
+test('BM: Q addendum 5 kg gap shows exact note in roll ledger and production record roll line while keeping B roll at 60 kg', () => {
+  const entries = [
+    mapRollLedgerRow({
+      id: 'issue-qa',
+      entry_kind: 'issue',
+      barcode: 'RM-QA-R1',
+      balance_barcode: 'RM-QA-R1-BAL',
+      qty_kg: 100,
+      initial_kg: 100,
+      consumed_kg: 45,
+      applied_stock_kg: 45,
+      balance_kg: 55,
+      stock_held: false,
+      order_id: 'ORD-QA-A',
+      production_record_id: 'PR-ORD-QA-A',
+      job_name: 'Creator QA',
+      stage: 'Printing',
+      occurred_at: '2026-12-09T08:00:00.000Z'
+    }),
+    mapRollLedgerRow({
+      id: 'ret-qa',
+      entry_kind: 'balance_receipt',
+      barcode: 'RM-QA-R1-BAL',
+      parent_barcode: 'RM-QA-R1',
+      qty_kg: 55,
+      balance_kg: 55,
+      order_id: 'ORD-QA-A',
+      production_record_id: 'PR-ORD-QA-A',
+      job_name: 'Creator QA',
+      stage: 'Printing',
+      occurred_at: '2026-12-09T08:00:01.000Z'
+    })
+  ];
+  const rolls = [
+    { barcodeId: 'RM-QA-R1-BAL', orderId: 'ORD-QA-B', status: 'In Stock (RM)', availableWeightKg: 60, netWeightKg: 60, lengthMeters: 600 }
+  ];
+
+  const txLines = rollLedgerTransactions(entries, rolls);
+  const receiptLine = txLines.find((l) => l.txId === 'ret-qa');
+  const issueLine = txLines.find((l) => l.txId === 'issue-qa');
+  assert.equal(receiptLine.gapNote, 'Balance receipt 55 kg vs balance roll 60 kg (5 kg gap)');
+  assert.ok(receiptLine.notes.includes('Balance receipt 55 kg vs balance roll 60 kg (5 kg gap)'));
+  assert.equal(issueLine.gapNote, 'Balance receipt 55 kg vs balance roll 60 kg (5 kg gap)');
+  assert.ok(issueLine.notes.includes('Balance receipt 55 kg vs balance roll 60 kg (5 kg gap)'));
+
+  const adjusted = applyLedgerHoldToRecord({
+    id: 'PR-ORD-QA-A',
+    orderId: 'ORD-QA-A',
+    inputRollsList: [{ barcodeId: 'RM-QA-R1', initialWeightKg: 100, consumedWeightKg: 45 }]
+  }, { ledgerEntries: entries, inventoryRolls: rolls });
+  assert.equal(adjusted.inputRollsList[0].consumedWeightKg, 45);
+  assert.equal(adjusted.inputRollsList[0].gapNote, 'Balance receipt 55 kg vs balance roll 60 kg (5 kg gap)');
+  assert.equal(rolls[0].availableWeightKg, 60);
 });

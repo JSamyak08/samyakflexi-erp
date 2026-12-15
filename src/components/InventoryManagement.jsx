@@ -12507,6 +12507,16 @@ export default function InventoryManagement({
                                   💬 {tx.itemRemarks}
                                 </div>
                               )}
+                              {tx.holdNote && (
+                                <div style={{ fontSize: '0.73rem', color: '#b45309', fontWeight: '700', marginTop: '3px' }}>
+                                  {tx.holdNote}
+                                </div>
+                              )}
+                              {tx.gapNote && (
+                                <div style={{ fontSize: '0.73rem', color: '#0369a1', fontWeight: '700', marginTop: '3px' }}>
+                                  {tx.gapNote}
+                                </div>
+                              )}
                             </td>
 
                             {/* Updatable Barcode Column */}

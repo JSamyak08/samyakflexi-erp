@@ -67,6 +67,7 @@ import { derivedBalanceMeters, enteredMetersRun } from '../utils/printRunMeters'
 import {
   fetchHistoricalInventoryRolls,
   fetchInventoryRollsByBarcodes,
+  fetchOrderRollLedgerEntries,
   fetchRollConsumptionExceptions,
   fetchSystemSetting,
   resolveMissingInventoryRolls,
@@ -107,7 +108,7 @@ import {
   validateProductionEntry
 } from '../utils/jobMasterGuardrails';
 import { factoryCalendarDate } from '../services/employeeAttendance';
-import { openRollConsumptionWarnings } from '../utils/rollLedger';
+import { applyLedgerHoldToRecord, mapRollLedgerRow, openRollConsumptionWarnings } from '../utils/rollLedger';
 import { buildYieldReconciliation, YIELD_BAND_SETTING_KEY } from '../utils/yieldReconciliation';
 import { canSeeServerCheckFlags, getServerChecksForRecord, isRecordFlagged } from '../utils/serverValidationRules';
 import { canSeeWastageAllowances } from '../utils/wastageAllowances';
@@ -134,6 +135,7 @@ function RollWiseInputOutputMasterRolls({
   productionRecords = [],
   inventoryRolls = [],
   sfgGoods = [],
+  ledgerEntries = [],
   materialsList = [],
   onOpenSfgModal,
   onOpenFgModal,
@@ -154,8 +156,9 @@ function RollWiseInputOutputMasterRolls({
     productionRecords,
     inventoryRolls,
     sfgGoods,
+    ledgerEntries,
     bands: yieldBands
-  }), [targetOrder, targetRecord, orders, productionRecords, inventoryRolls, sfgGoods, yieldBands]);
+  }), [targetOrder, targetRecord, orders, productionRecords, inventoryRolls, sfgGoods, ledgerEntries, yieldBands]);
   const {
     linkedRolls,
     lotTotals,
@@ -500,6 +503,16 @@ function RollWiseInputOutputMasterRolls({
                               <div style={{ fontSize: '0.68rem', color: '#475569', marginLeft: '16px' }}>
                                 {inR.filmType} • {inR.micron}µ • {inR.widthMm}mm
                               </div>
+                              {inR.holdNote && (
+                                <div style={{ fontSize: '0.68rem', color: '#b45309', fontWeight: '700', marginLeft: '16px' }}>
+                                  {inR.holdNote}
+                                </div>
+                              )}
+                              {inR.gapNote && (
+                                <div style={{ fontSize: '0.68rem', color: '#0369a1', fontWeight: '700', marginLeft: '16px' }}>
+                                  {inR.gapNote}
+                                </div>
+                              )}
                             </div>
                           ))}
                           <div style={{ fontSize: '0.72rem', color: '#0f172a', fontWeight: '800', marginTop: '4px', borderTop: '1px dashed #cbd5e1', paddingTop: '3px' }}>
@@ -534,6 +547,16 @@ function RollWiseInputOutputMasterRolls({
                           {pair.inBalKg > 0 && (
                             <div style={{ fontSize: '0.68rem', color: '#16a34a', fontWeight: '700' }}>
                               Remaining Balance: {pair.inBalKg.toFixed(2)} kg
+                            </div>
+                          )}
+                          {pair.inputRoll.holdNote && (
+                            <div style={{ fontSize: '0.68rem', color: '#b45309', fontWeight: '700' }}>
+                              {pair.inputRoll.holdNote}
+                            </div>
+                          )}
+                          {pair.inputRoll.gapNote && (
+                            <div style={{ fontSize: '0.68rem', color: '#0369a1', fontWeight: '700' }}>
+                              {pair.inputRoll.gapNote}
                             </div>
                           )}
                         </>
@@ -639,6 +662,7 @@ export default function ProductionRecordManagement({
   inventory = [],
   inventoryRolls = [],
   sfgGoods = [],
+  rollLedgerEntries: rollLedgerEntriesProp = [],
   deliveryChallans = [],
   dispatchShipments = [],
   orderCloseSettings,
@@ -675,6 +699,7 @@ export default function ProductionRecordManagement({
   const [correctionHistory, setCorrectionHistory] = useState([]);
   const [correctionSuccessNotice, setCorrectionSuccessNotice] = useState('');
   const [historicalRollsForRecord, setHistoricalRollsForRecord] = useState([]);
+  const [selectedRecordLedgerEntries, setSelectedRecordLedgerEntries] = useState([]);
   const [activeJobCardData, setActiveJobCardData] = useState(null);
   const [filterStatus, setFilterStatus] = useState('all');
 
@@ -686,11 +711,33 @@ export default function ProductionRecordManagement({
     [inventoryRolls, historicalRollsForRecord]
   );
 
+  const effectiveLedgerEntries = useMemo(() => {
+    const merged = [...(rollLedgerEntriesProp || []), ...(selectedRecordLedgerEntries || [])]
+      .map(mapRollLedgerRow)
+      .filter(Boolean);
+    const seen = new Set();
+    return merged.filter((entry) => {
+      if (!entry.id) return true;
+      if (seen.has(entry.id)) return false;
+      seen.add(entry.id);
+      return true;
+    });
+  }, [rollLedgerEntriesProp, selectedRecordLedgerEntries]);
+
+  const effectiveSelectedRecord = useMemo(
+    () => applyLedgerHoldToRecord(selectedRecord, {
+      ledgerEntries: effectiveLedgerEntries,
+      inventoryRolls: selectedRecordCombinedRolls
+    }),
+    [selectedRecord, effectiveLedgerEntries, selectedRecordCombinedRolls]
+  );
+
   React.useEffect(() => {
     setShowAllServerRules(false);
     setIsCorrectionModalOpen(false);
     setCorrectionSuccessNotice('');
     setHistoricalRollsForRecord([]);
+    setSelectedRecordLedgerEntries([]);
     if (!selectedRecord) return undefined;
     let cancelled = false;
     hydrateMissingRollsForRecord({
@@ -702,6 +749,34 @@ export default function ProductionRecordManagement({
       .then(({ historicalRolls }) => {
         if (!cancelled && historicalRolls.length > 0) {
           setHistoricalRollsForRecord(historicalRolls);
+        }
+      })
+      .catch(() => {});
+    const inputCodes = (selectedRecord.inputRollsList || [])
+      .map((r) => String(r?.barcodeId || r?.barcode || '').trim())
+      .filter(Boolean);
+    const balCodes = inputCodes.map((c) => `${c}-BAL`);
+    fetchOrderRollLedgerEntries({
+      recordId: selectedRecord.id,
+      orderId: selectedRecord.orderId,
+      barcodes: [...inputCodes, ...balCodes]
+    })
+      .then((rows) => {
+        if (cancelled) return;
+        setSelectedRecordLedgerEntries(rows);
+        const fetchedBalCodes = [...new Set(
+          (rows || [])
+            .map((r) => String(r?.balance_barcode || r?.balanceBarcode || (r?.entry_kind === 'balance_receipt' ? r?.barcode : '') || '').trim())
+            .filter(Boolean)
+        )];
+        if (fetchedBalCodes.length > 0) {
+          fetchInventoryRollsByBarcodes(fetchedBalCodes)
+            .then((balRows) => {
+              if (!cancelled && Array.isArray(balRows) && balRows.length > 0) {
+                setHistoricalRollsForRecord((prev) => mergeInventoryRollsByBarcode(prev, balRows));
+              }
+            })
+            .catch(() => {});
         }
       })
       .catch(() => {});
@@ -3141,14 +3216,16 @@ export default function ProductionRecordManagement({
           {(() => {
             const linkedOrder = orders.find(o => o.id && o.id === selectedRecord.orderId) || null;
             const matchedJM = resolveJobMaster({ order: linkedOrder, record: selectedRecord, jobMasters }).jobMaster;
-            const substrateCard = substrateMatchSummary({ order: linkedOrder, record: selectedRecord, jobMasters });
+            const substrateCard = substrateMatchSummary({ order: linkedOrder, record: effectiveSelectedRecord || selectedRecord, jobMasters });
 
-            const inputRolls = selectedRecord.inputRollsList || [];
+            const inputRolls = (effectiveSelectedRecord || selectedRecord).inputRollsList || [];
             const outputRolls = selectedRecord.rollsBreakdown || selectedRecord.outputRolls || [];
             const analysis = describeSubstrateAnalysis({
-              record: selectedRecord,
+              record: effectiveSelectedRecord || selectedRecord,
               order: linkedOrder,
-              jobMaster: matchedJM
+              jobMaster: matchedJM,
+              ledgerEntries: effectiveLedgerEntries,
+              inventoryRolls: selectedRecordCombinedRolls
             });
             const { dry } = analysis;
             const operatorInkGsm = finiteNumber(selectedRecord.inkGsmInSpeed);
@@ -3306,7 +3383,19 @@ export default function ProductionRecordManagement({
                               <td>{finiteNumber(r.micron) === null ? NOT_RECORDED : `${r.micron}µ`}</td>
                               <td>{finiteNumber(r.widthMm) === null ? NOT_RECORDED : `${r.widthMm} mm`}</td>
                               <td>{initW.toFixed(1)} kg</td>
-                              <td style={{ fontWeight: '800', color: '#0284c7' }}>{consW.toFixed(1)} kg</td>
+                              <td style={{ fontWeight: '800', color: '#0284c7' }}>
+                                {consW.toFixed(1)} kg
+                                {r.holdNote && (
+                                  <div style={{ fontSize: '0.7rem', color: '#b45309', fontWeight: '700', marginTop: '2px' }}>
+                                    {r.holdNote}
+                                  </div>
+                                )}
+                                {r.gapNote && (
+                                  <div style={{ fontSize: '0.7rem', color: '#0369a1', fontWeight: '700', marginTop: '2px' }}>
+                                    {r.gapNote}
+                                  </div>
+                                )}
+                              </td>
                               <td style={{ fontWeight: '800', color: '#0369a1' }}>{enteredMetersRun(r) !== null ? `${enteredMetersRun(r)} m` : '—'}</td>
                               <td style={{ fontWeight: '800', color: '#0369a1' }}>{derivedBalanceMeters(r) ? `${derivedBalanceMeters(r)} m` : '—'}</td>
                               <td>
@@ -3434,7 +3523,7 @@ export default function ProductionRecordManagement({
 
           {/* Visual Roll to Roll Process Flow & Wastage Tracking */}
           <RollToRollVisualFlow 
-            record={selectedRecord} 
+            record={effectiveSelectedRecord || selectedRecord} 
             jobMaster={
               (selectedRecord.jobMasterId && jobMasters.find(j => String(j.id) === String(selectedRecord.jobMasterId))) ||
               jobMasters.find(j =>
@@ -3444,11 +3533,12 @@ export default function ProductionRecordManagement({
             } 
             sfgGoods={sfgGoods}
             inventoryRolls={selectedRecordCombinedRolls}
+            ledgerEntries={effectiveLedgerEntries}
             wastageAllowances={wastageAllowances}
             currentUser={currentUser}
           />
 
-          <RollLineageSummary record={selectedRecord} inventoryRolls={selectedRecordCombinedRolls} />
+          <RollLineageSummary record={effectiveSelectedRecord || selectedRecord} inventoryRolls={selectedRecordCombinedRolls} />
 
           {/* Ingredient Materials Breakdown Table */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
@@ -3488,7 +3578,7 @@ export default function ProductionRecordManagement({
                 </tr>
               </thead>
               <tbody>
-                {(selectedRecord.materialsList || []).map((m, idx) => (
+                {((effectiveSelectedRecord || selectedRecord).materialsList || []).map((m, idx) => (
                   <tr key={idx}>
                     <td style={{ fontWeight: '600' }}>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
@@ -3524,6 +3614,11 @@ export default function ProductionRecordManagement({
                         {(m.itemRemarks || m.remarks || m.notes) && (
                           <div style={{ fontSize: '0.72rem', color: '#0369a1', fontWeight: '500' }}>
                             💬 {m.itemRemarks || m.remarks || m.notes}
+                          </div>
+                        )}
+                        {m.holdNote && (
+                          <div style={{ fontSize: '0.72rem', color: '#b45309', fontWeight: '700' }}>
+                            {m.holdNote}
                           </div>
                         )}
                       </div>
@@ -3654,11 +3749,12 @@ export default function ProductionRecordManagement({
           {/* SFG / FG Output Barcode Master Rolls & Roll-Wise Input Vs Output Details */}
           <RollWiseInputOutputMasterRolls 
             targetOrder={findOrderByRecordStrict(orders, selectedRecord) || selectedOrder}
-            targetRecord={selectedRecord}
+            targetRecord={effectiveSelectedRecord || selectedRecord}
             orders={orders}
             productionRecords={productionRecords}
-            inventoryRolls={inventoryRolls}
+            inventoryRolls={selectedRecordCombinedRolls}
             sfgGoods={sfgGoods}
+            ledgerEntries={effectiveLedgerEntries}
             materialsList={selectedRecord.materialsList || []}
             onOpenSfgModal={canEditStore ? handleOpenSfgModal : null}
             onOpenFgModal={canEditStore ? handleOpenFgModal : null}
@@ -3915,7 +4011,8 @@ export default function ProductionRecordManagement({
                   0
                 );
 
-                const materials = selectedRecord.materialsList || [];
+                const costRecord = effectiveSelectedRecord || selectedRecord;
+                const materials = costRecord.materialsList || [];
                 const isInkOrSolvent = (m) => {
                   const text = `${m.filmType || ''} ${m.category || ''} ${m.itemName || ''}`.toLowerCase();
                   return text.includes('ink') || text.includes('solvent') || text.includes('reducer') || text.includes('retarder') || text.includes('ethyl') || /ea|cy|mg|ye|bl|wh/i.test(m.filmType || '');
@@ -3987,10 +4084,10 @@ export default function ProductionRecordManagement({
                   parseFloat(selectedRecord.processingCostRs) ||
                   (actualQtyKg * actualProcRatePerKg)
                 );
-                const actualMaterialCost = selectedRecord.totalMaterialCostRs !== undefined && Number(selectedRecord.totalMaterialCostRs) > 0
-                  ? roundToTwo(Number(selectedRecord.totalMaterialCostRs))
+                const actualMaterialCost = costRecord.totalMaterialCostRs !== undefined && Number(costRecord.totalMaterialCostRs) > 0
+                  ? roundToTwo(Number(costRecord.totalMaterialCostRs))
                   : roundToTwo(filmsCost + finalInksSolventsCost + adhesiveCost + paperCoreCost);
-                const actualProductionCost = roundToTwo(Number(selectedRecord.finalProductionCostRs || selectedRecord.totalProductionCostRs || 0) || (actualMaterialCost + actualProcCost));
+                const actualProductionCost = roundToTwo(Number(costRecord.finalProductionCostRs || costRecord.totalProductionCostRs || 0) || (actualMaterialCost + actualProcCost));
 
                 const totalGrossRevenue = actualQtyKg > 0 && sellingPricePerKg > 0 ? Math.round(actualQtyKg * sellingPricePerKg) : 0;
                 const netProfitRs = totalGrossRevenue > 0 ? totalGrossRevenue - actualProductionCost : 0;

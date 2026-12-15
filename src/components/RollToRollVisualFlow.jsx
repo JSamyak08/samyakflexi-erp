@@ -274,6 +274,7 @@ export default function RollToRollVisualFlow({
   jobMaster,
   sfgGoods = [],
   inventoryRolls = [],
+  ledgerEntries = [],
   wastageAllowances = null,
   currentUser = null,
   flagsByRecordId = {}
@@ -285,6 +286,7 @@ export default function RollToRollVisualFlow({
     jobMaster,
     sfgGoods,
     inventoryRolls,
+    ledgerEntries,
     wastageAllowances,
     currentUser,
     flagsByRecordId

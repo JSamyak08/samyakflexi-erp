@@ -5,6 +5,39 @@ export function ledgerRollMeters(roll, barcode) {
   return Number.isFinite(meters) && meters > 0 ? meters : null;
 }
 
+export function formatLedgerKg(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '0';
+  return String(Number(num.toFixed(2)));
+}
+
+function roundLedgerKg(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  return Number(num.toFixed(2));
+}
+
+function normCode(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+export function formatHoldNote(heldKg, heldByOrder = '') {
+  const kg = roundLedgerKg(heldKg);
+  if (!(kg > 0)) return '';
+  const order = String(heldByOrder || '').trim() || 'another order';
+  return `${formatLedgerKg(kg)} kg held, used by ${order}`;
+}
+
+export function formatBalanceGapNote(receiptKg, rollKg) {
+  const rec = roundLedgerKg(receiptKg);
+  const roll = Number(rollKg);
+  if (!(rec > 0) || !Number.isFinite(roll)) return '';
+  const roundedRoll = roundLedgerKg(roll);
+  const gap = roundLedgerKg(Math.abs(roundedRoll - rec));
+  if (gap < 0.01) return '';
+  return `Balance receipt ${formatLedgerKg(rec)} kg vs balance roll ${formatLedgerKg(roundedRoll)} kg (${formatLedgerKg(gap)} kg gap)`;
+}
+
 export function openRollConsumptionWarnings(rows) {
   return (rows || []).filter((row) => String(row?.status || 'open') === 'open' && String(row?.reason || '').trim());
 }
@@ -68,8 +101,250 @@ export function mapRollLedgerRow(row) {
     parentInwardAt: row.parent_inward_at || row.parentInwardAt || row.parentInwardDatetime || null,
     micron: row.micron,
     widthMm: row.width_mm ?? row.widthMm,
+    stockHeld: Boolean(row.stock_held ?? row.stockHeld),
+    heldKg: row.held_kg !== undefined && row.held_kg !== null ? (Number(row.held_kg) || 0) : (row.heldKg !== undefined && row.heldKg !== null ? (Number(row.heldKg) || 0) : 0),
+    heldRequestedKg: row.held_requested_kg ?? row.heldRequestedKg ?? null,
+    heldByOrder: String(row.held_by_order || row.heldByOrder || '').trim(),
     recordPayload: row.record_payload || row.recordPayload || null
   };
+}
+
+function findMatchingLedgerEntry(entries, kind, { barcode = '', parentBarcode = '', recordId = '', orderId = '' } = {}) {
+  const targetCode = normCode(barcode);
+  const targetParent = normCode(parentBarcode);
+  const recKey = String(recordId || '').trim();
+  const ordKey = normCode(orderId);
+  const candidates = (entries || []).filter((entry) => {
+    if (!entry || (entry.entryKind || entry.entry_kind) !== kind) return false;
+    if (targetCode && normCode(entry.barcode) === targetCode) return true;
+    if (targetParent && normCode(entry.parentBarcode || entry.parent_barcode) === targetParent) return true;
+    return false;
+  });
+  if (candidates.length === 0) return null;
+  if (recKey) {
+    const byRec = candidates.find((c) => String(c.productionRecordId || c.production_record_id || '').trim() === recKey);
+    if (byRec) return byRec;
+  }
+  if (ordKey) {
+    const byOrd = candidates.find((c) => normCode(c.orderId || c.order_id) === ordKey);
+    if (byOrd) return byOrd;
+  }
+  return candidates[0];
+}
+
+function findStockRollByCode(rolls, barcode) {
+  const target = normCode(barcode);
+  if (!target) return null;
+  return (rolls || []).find((roll) => (
+    normCode(roll?.barcodeId || roll?.barcode_id || roll?.barcode || roll?.id) === target
+  )) || null;
+}
+
+export function resolveInputRollConsumption(roll, { recordId = '', orderId = '', ledgerEntries = [], inventoryRolls = [] } = {}) {
+  const barcode = String(roll?.barcodeId || roll?.barcode || '').trim();
+  const fallbackConsumed = roundLedgerKg(roll?.consumedWeightKg ?? roll?.consumedKg ?? roll?.netConsumedQtyKg);
+  if (!barcode) {
+    return {
+      bookedKg: fallbackConsumed,
+      isHeld: false,
+      heldKg: 0,
+      heldByOrder: '',
+      holdNote: '',
+      receiptKg: null,
+      rollKg: null,
+      gapKg: 0,
+      gapNote: ''
+    };
+  }
+  const issue = findMatchingLedgerEntry(ledgerEntries, 'issue', { barcode, recordId, orderId });
+  const isHeld = Boolean(issue && (issue.stockHeld ?? issue.stock_held));
+  const bookedRaw = issue
+    ? (isHeld
+      ? Number((issue.appliedStockKg ?? issue.applied_stock_kg) || (issue.consumedKg ?? issue.consumed_kg) || 0)
+      : Number((issue.consumedKg ?? issue.consumed_kg) ?? fallbackConsumed))
+    : fallbackConsumed;
+  const bookedKg = isHeld ? roundLedgerKg(bookedRaw) : fallbackConsumed;
+  const heldKg = isHeld ? roundLedgerKg(issue.heldKg ?? issue.held_kg) : 0;
+  const heldByOrder = isHeld ? String(issue.heldByOrder || issue.held_by_order || 'another order').trim() : '';
+  const holdNote = isHeld ? formatHoldNote(heldKg, heldByOrder) : '';
+
+  const balCode = String(issue?.balanceBarcode || issue?.balance_barcode || `${barcode}-BAL`).trim();
+  const receipt = findMatchingLedgerEntry(ledgerEntries, 'balance_receipt', {
+    barcode: balCode,
+    parentBarcode: barcode,
+    recordId: recordId || issue?.productionRecordId || issue?.production_record_id || '',
+    orderId: orderId || issue?.orderId || issue?.order_id || ''
+  });
+  const balRoll = findStockRollByCode(inventoryRolls, receipt?.barcode || balCode);
+  const receiptKg = receipt ? roundLedgerKg(receipt.qtyKg ?? receipt.qty_kg ?? receipt.balanceKg ?? receipt.balance_kg) : null;
+  const rawRollWeight = balRoll ? (balRoll.availableWeightKg ?? balRoll.available_weight_kg ?? balRoll.netWeightKg ?? balRoll.net_weight_kg) : null;
+  const rollKg = rawRollWeight !== null && rawRollWeight !== undefined ? roundLedgerKg(rawRollWeight) : null;
+  const gapNote = (!isHeld && receiptKg > 0 && rollKg !== null) ? formatBalanceGapNote(receiptKg, rollKg) : '';
+  const gapKg = gapNote ? roundLedgerKg(Math.abs(rollKg - receiptKg)) : 0;
+
+  return {
+    bookedKg,
+    isHeld,
+    heldKg,
+    heldByOrder,
+    holdNote,
+    receiptKg,
+    rollKg,
+    gapKg,
+    gapNote
+  };
+}
+
+export function applyLedgerHoldToRecord(record, { ledgerEntries = [], inventoryRolls = [] } = {}) {
+  if (!record || typeof record !== 'object') return record;
+  const entries = Array.isArray(ledgerEntries) ? ledgerEntries : [];
+  const rolls = Array.isArray(inventoryRolls) ? inventoryRolls : [];
+  if (entries.length === 0 && rolls.length === 0) return record;
+
+  const recordId = String(record.id || '').trim();
+  const orderId = String(record.orderId || record.order_id || '').trim();
+  let anyHeld = false;
+
+  const inputRolls = Array.isArray(record.inputRollsList) ? record.inputRollsList : [];
+  const nextInputRolls = inputRolls.map((roll) => {
+    const resolved = resolveInputRollConsumption(roll, { recordId, orderId, ledgerEntries: entries, inventoryRolls: rolls });
+    if (resolved.isHeld) anyHeld = true;
+    if (!resolved.isHeld && !resolved.gapNote) return roll;
+    return {
+      ...roll,
+      consumedWeightKg: resolved.isHeld ? resolved.bookedKg : roll.consumedWeightKg,
+      consumedKg: resolved.isHeld ? resolved.bookedKg : roll.consumedKg,
+      heldKg: resolved.heldKg || undefined,
+      heldByOrder: resolved.heldByOrder || undefined,
+      holdNote: resolved.holdNote || undefined,
+      gapNote: resolved.gapNote || undefined
+    };
+  });
+
+  const materials = Array.isArray(record.materialsList) ? record.materialsList : [];
+  let costDeltaRemoved = false;
+  const nextMaterials = materials.map((mat) => {
+    const barcode = String(mat?.barcode || mat?.barcodeId || '').trim();
+    if (!barcode) return mat;
+    const resolved = resolveInputRollConsumption(
+      { barcodeId: barcode, netConsumedQtyKg: mat.netConsumedQtyKg ?? mat.consumedKg ?? mat.issueQtyKg },
+      { recordId, orderId, ledgerEntries: entries, inventoryRolls: rolls }
+    );
+    if (!resolved.isHeld) return mat;
+    anyHeld = true;
+    costDeltaRemoved = true;
+    const rate = Number(mat.unitPricePerKg ?? mat.ratePerKg ?? mat.rate) || 0;
+    return {
+      ...mat,
+      netConsumedQtyKg: resolved.bookedKg,
+      totalMaterialCost: rate > 0 ? Math.round(resolved.bookedKg * rate) : mat.totalMaterialCost,
+      heldKg: resolved.heldKg,
+      heldByOrder: resolved.heldByOrder,
+      holdNote: resolved.holdNote
+    };
+  });
+
+  if (!anyHeld && nextInputRolls.every((r, idx) => r === inputRolls[idx])) {
+    return record;
+  }
+
+  return {
+    ...record,
+    inputRollsList: nextInputRolls,
+    materialsList: nextMaterials,
+    // Recompute totals dynamically instead of trusting stale pre-hold snapshots
+    ...(costDeltaRemoved ? { totalMaterialCostRs: undefined, finalProductionCostRs: undefined } : {})
+  };
+}
+
+export function summarizeParentRollLedger(entries = [], rolls = []) {
+  const list = (entries || []).filter(Boolean);
+  const parentByChild = new Map();
+  for (const entry of list) {
+    const kind = entry.entryKind || entry.entry_kind;
+    if (kind === 'balance_receipt' || kind === 'conversion_balance') {
+      const child = normCode(entry.barcode);
+      const parent = normCode(entry.parentBarcode || entry.parent_barcode);
+      if (child && parent) parentByChild.set(child, parent);
+    }
+    if (kind === 'issue' || kind === 'conversion_issue') {
+      const bal = normCode(entry.balanceBarcode || entry.balance_barcode);
+      const bar = normCode(entry.barcode);
+      if (bal && bar && !parentByChild.has(bal)) parentByChild.set(bal, bar);
+    }
+  }
+  const rootOf = (barcode) => {
+    let cur = normCode(barcode);
+    const seen = new Set();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      if (parentByChild.has(cur)) {
+        cur = parentByChild.get(cur);
+      } else if (/-bal$/i.test(cur)) {
+        const stripped = cur.replace(/-bal$/i, '');
+        if (list.some((e) => normCode(e.barcode) === stripped) || parentByChild.has(stripped)) {
+          cur = stripped;
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+    return cur;
+  };
+
+  const groups = new Map();
+  for (const entry of list) {
+    const kind = entry.entryKind || entry.entry_kind;
+    if (kind !== 'issue' && kind !== 'conversion_issue') continue;
+    const rootKey = rootOf(entry.barcode);
+    if (!rootKey) continue;
+    if (!groups.has(rootKey)) {
+      const rootStockRoll = findStockRollByCode(rolls, rootKey);
+      const initialCandidates = list
+        .filter((e) => normCode(e.barcode) === rootKey && ((e.entryKind || e.entry_kind) === 'issue' || (e.entryKind || e.entry_kind) === 'conversion_issue'))
+        .map((e) => Number(e.initialKg ?? e.initial_kg ?? e.parentNetKg ?? e.parent_net_kg ?? e.qtyKg ?? e.qty_kg) || 0)
+        .filter((v) => v > 0);
+      const rollWeight = Number(rootStockRoll?.netWeightKg ?? rootStockRoll?.net_weight_kg ?? rootStockRoll?.grossWeightKg ?? 0) || 0;
+      groups.set(rootKey, {
+        parentBarcode: String((rootStockRoll?.barcodeId || entry.parentBarcode || entry.barcode || rootKey)).replace(/(?:-bal)+$/i, ''),
+        parentWeightKg: rollWeight || initialCandidates[0] || 0,
+        rawConsumedKg: 0,
+        holdNotes: [],
+        issues: []
+      });
+    }
+    const g = groups.get(rootKey);
+    const isHeld = Boolean(entry.stockHeld ?? entry.stock_held);
+    const booked = roundLedgerKg(
+      isHeld
+        ? Number((entry.appliedStockKg ?? entry.applied_stock_kg) || (entry.consumedKg ?? entry.consumed_kg) || 0)
+        : Number((entry.consumedKg ?? entry.consumed_kg) || 0)
+    );
+    g.rawConsumedKg = roundLedgerKg(g.rawConsumedKg + booked);
+    const heldKg = isHeld ? roundLedgerKg(entry.heldKg ?? entry.held_kg) : 0;
+    const holdNote = isHeld ? formatHoldNote(heldKg, entry.heldByOrder ?? entry.held_by_order) : '';
+    if (holdNote) g.holdNotes.push(holdNote);
+    g.issues.push({
+      id: entry.id,
+      barcode: entry.barcode,
+      orderId: entry.orderId || entry.order_id || '',
+      bookedKg: booked,
+      holdNote
+    });
+  }
+
+  return Array.from(groups.values()).map((g) => {
+    const totalConsumedKg = g.parentWeightKg > 0
+      ? Math.min(g.rawConsumedKg, roundLedgerKg(g.parentWeightKg))
+      : g.rawConsumedKg;
+    return {
+      ...g,
+      totalConsumedKg,
+      remainingKg: g.parentWeightKg > 0 ? roundLedgerKg(Math.max(0, g.parentWeightKg - totalConsumedKg)) : 0
+    };
+  });
 }
 
 export function materialCoveredByRollLedger(material, record, entries) {
@@ -133,10 +408,21 @@ export function rollLedgerTransactions(entries, rolls = []) {
     };
 
     if (entry.entryKind === 'balance_receipt') {
-      const meters = ledgerRollMeters(
-        (rolls || []).find((roll) => String(roll?.barcodeId || roll?.id || '').trim().toLowerCase() === String(entry.barcode || '').trim().toLowerCase()),
-        entry.barcode
-      );
+      const balRoll = findStockRollByCode(rolls, entry.barcode);
+      const meters = ledgerRollMeters(balRoll, entry.barcode);
+      const parentIssue = list.find((e) => (
+        (e.entryKind || e.entry_kind) === 'issue'
+        && (
+          (entry.parentBarcode && normCode(e.barcode) === normCode(entry.parentBarcode))
+          || (entry.barcode && normCode(e.balanceBarcode || e.balance_barcode) === normCode(entry.barcode))
+        )
+        && (!entry.productionRecordId || !e.productionRecordId || e.productionRecordId === entry.productionRecordId)
+      ));
+      const parentHeld = Boolean(parentIssue && (parentIssue.stockHeld ?? parentIssue.stock_held));
+      const liveRollWeight = balRoll ? (balRoll.availableWeightKg ?? balRoll.available_weight_kg ?? balRoll.netWeightKg ?? balRoll.net_weight_kg) : null;
+      const gapNote = (!parentHeld && liveRollWeight !== null && liveRollWeight !== undefined)
+        ? formatBalanceGapNote(entry.qtyKg, liveRollWeight)
+        : '';
       return [{
         ...common,
         txId: entry.id,
@@ -147,6 +433,7 @@ export function rollLedgerTransactions(entries, rolls = []) {
         inwardQtyKg: entry.qtyKg,
         outwardQtyKg: 0,
         status: 'In Stock (RM)',
+        gapNote,
         subParty: [entry.vendorName ? `Vendor: ${entry.vendorName}` : '', entry.batchNo ? `Batch: ${entry.batchNo}` : ''].filter(Boolean).join(' · ') || link.stage || 'Roll consumption',
         notes: [
           `Balance roll ${entry.barcode || ''} returned to stock.`,
@@ -155,7 +442,8 @@ export function rollLedgerTransactions(entries, rolls = []) {
           entry.grnNo ? `GRN ${entry.grnNo}.` : '',
           entry.parentNetKg ? `Original net ${entry.parentNetKg} kg.` : '',
           meters ? `Length ${meters} m.` : '',
-          link.label
+          link.label,
+          gapNote
         ].filter(Boolean).join(' ')
       }];
     }
@@ -289,6 +577,15 @@ export function rollLedgerTransactions(entries, rolls = []) {
     }
 
     if (entry.entryKind !== 'issue') return [];
+    const resolved = resolveInputRollConsumption(
+      { barcodeId: entry.barcode, consumedWeightKg: entry.consumedKg },
+      { recordId: entry.productionRecordId, orderId: entry.orderId, ledgerEntries: list, inventoryRolls: rolls }
+    );
+    const bookedKg = entry.stockHeld
+      ? (Number(entry.appliedStockKg > 0 ? entry.appliedStockKg : entry.consumedKg) || 0)
+      : (entry.consumedKg || 0);
+    const holdNote = entry.stockHeld ? formatHoldNote(entry.heldKg, entry.heldByOrder) : '';
+    const gapNote = !entry.stockHeld ? resolved.gapNote : '';
     return [{
       ...common,
       txId: entry.id,
@@ -296,8 +593,19 @@ export function rollLedgerTransactions(entries, rolls = []) {
       type: '📤 Job roll issue',
       inwardQtyKg: 0,
       outwardQtyKg: entry.qtyKg,
+      consumedKg: bookedKg,
+      stockHeld: Boolean(entry.stockHeld),
+      heldKg: entry.heldKg || 0,
+      heldByOrder: entry.heldByOrder || '',
+      holdNote,
+      gapNote,
       status: 'Issued to job',
-      notes: `Net consumed ${entry.consumedKg || 0} kg. ${link.label}`
+      notes: [
+        `Net consumed ${formatLedgerKg(bookedKg)} kg.`,
+        link.label,
+        holdNote,
+        gapNote
+      ].filter(Boolean).join(' · ')
     }];
   });
 }

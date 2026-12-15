@@ -186,6 +186,19 @@ test('Decision A & B: non-printing rolls show job structure + roll width only, p
   assert.equal(laminatedNoWidth.widthMm, null);
   assert.equal(formatOutputRollSpecLabel(laminatedNoWidth), 'PET 12 / METPET 12 / NGP 30 — 54µ (Not recorded)');
 
+  // BN: batch with no saved width and no inventory_rolls row shows 'Not recorded' even if sfg_goods has a width
+  const laminatedSfgWidthIgnored = resolveOutputRollView({
+    barcodeId: 'SFG-LAM-SFGONLY',
+    stage: 'Lamination (Pass 1)'
+  }, {
+    sfgGoods: [{ sfgBatchCode: 'SFG-LAM-SFGONLY', widthMm: 955, status: 'In Stock (SFG)' }],
+    inventoryRolls: [],
+    jobMaster: jm209
+  });
+  assert.equal(laminatedSfgWidthIgnored.widthMm, null);
+  assert.equal(laminatedSfgWidthIgnored.status, 'In Stock (SFG)');
+  assert.equal(formatOutputRollSpecLabel(laminatedSfgWidthIgnored), 'PET 12 / METPET 12 / NGP 30 — 54µ (Not recorded)');
+
   // AD: Slit roll with no saved width falls back to its inventory_rolls stock width (375 mm), never printWidthMm
   const slitFromStock = resolveOutputRollView({
     barcodeId: 'FG-SLT-STOCK-WIDTH',

@@ -5,6 +5,8 @@
  * There is no cap on how much SFG or FG an order may produce.
  */
 
+import { applyLedgerHoldToRecord } from './rollLedger.js';
+
 export const NOT_RECORDED = 'Not recorded';
 export const NO_JOB_SPEC = 'No linked job spec';
 export const WIDTH_TOLERANCE_MM = 5;
@@ -498,9 +500,10 @@ export function assertPersistableMeasures(record = {}) {
   throw error;
 }
 
-export function describeSubstrateAnalysis({ record = {}, order = {}, jobMaster = null } = {}) {
+export function describeSubstrateAnalysis({ record = {}, order = {}, jobMaster = null, ledgerEntries = [], inventoryRolls = [] } = {}) {
+  const effectiveRecord = applyLedgerHoldToRecord(record, { ledgerEntries, inventoryRolls });
   const spec = resolveJobSpec(order, jobMaster);
-  const inputs = Array.isArray(record.inputRollsList) ? record.inputRollsList : [];
+  const inputs = Array.isArray(effectiveRecord.inputRollsList) ? effectiveRecord.inputRollsList : [];
   const consumed = inputs.reduce((sum, roll) => sum + (finiteNumber(roll?.consumedWeightKg) || 0), 0);
   const inputKg = inputs.some((roll) => finiteNumber(roll?.consumedWeightKg) > 0) ? roundMeasure(consumed) : null;
   const widths = inputs.map((roll) => finiteNumber(roll?.widthMm)).filter((value) => value !== null);
@@ -512,12 +515,12 @@ export function describeSubstrateAnalysis({ record = {}, order = {}, jobMaster =
   const match = compareSubstrate({ spec, actual });
   const dry = computeDryInkSolids({
     inputKg,
-    outputKg: record.printedOutputKg,
+    outputKg: effectiveRecord.printedOutputKg,
     inputWidthMm: actual.widthMm,
     printWidthMm: spec?.printWidthMm,
-    meters: record.actualMetersPrinted,
-    plainSettingKg: record.printingPlainSettingWastageKg,
-    printingWastageKg: record.printingWastageKg
+    meters: effectiveRecord.actualMetersPrinted,
+    plainSettingKg: effectiveRecord.printingPlainSettingWastageKg,
+    printingWastageKg: effectiveRecord.printingWastageKg
   });
   return { spec, actual, match, dry, inputKg, inputCount: inputs.length };
 }

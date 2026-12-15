@@ -20,6 +20,7 @@ import {
   canSeeServerCheckFlags,
   getServerChecksForRecord
 } from './serverValidationRules.js';
+import { applyLedgerHoldToRecord } from './rollLedger.js';
 
 const num = (v) => {
   if (v === null || v === undefined || v === '') return null;
@@ -290,11 +291,13 @@ export function buildJobFlowReport({
   jobMaster = null,
   sfgGoods = [],
   inventoryRolls = [],
+  ledgerEntries = [],
   wastageAllowances = null,
   currentUser = null,
   flagsByRecordId = {}
 } = {}) {
   if (!record || typeof record !== 'object') return null;
+  record = applyLedgerHoldToRecord(record, { ledgerEntries, inventoryRolls });
 
   const allowancesVisible = canSeeWastageAllowances(currentUser);
   const flagsVisible = canSeeServerCheckFlags(currentUser);
@@ -442,7 +445,9 @@ export function buildJobFlowReport({
           initKg: round2(pos(r.initialWeightKg ?? r.initialKg)),
           consKg: round2(pos(r.consumedWeightKg ?? r.consumedKg)),
           balKg: round2(pos(r.balanceKg ?? (pos(r.initialWeightKg) > pos(r.consumedWeightKg) ? pos(r.initialWeightKg) - pos(r.consumedWeightKg) : 0))),
-          meters: round0(pos(enteredMetersRun(r) ?? r.metersRun ?? r.lengthMeters))
+          meters: round0(pos(enteredMetersRun(r) ?? r.metersRun ?? r.lengthMeters)),
+          holdNote: r.holdNote || '',
+          gapNote: r.gapNote || ''
         })),
         outputRolls,
         balanceRolls,

@@ -24,6 +24,7 @@ import {
   cleanOrderIdToken,
   findOrderByRecordStrict
 } from './jobRouting.js';
+import { applyLedgerHoldToRecord } from './rollLedger.js';
 
 export const YIELD_BAND_SETTING_KEY = 'yield_sanity_bands';
 
@@ -183,7 +184,9 @@ function normalizeInput(roll, source) {
       ?? roll.length_meters
       ?? roll.meters
     ),
-    source: source || roll.source || ''
+    source: source || roll.source || '',
+    holdNote: roll.holdNote || '',
+    gapNote: roll.gapNote || ''
   };
 }
 
@@ -361,10 +364,13 @@ export function buildYieldReconciliation({
   productionRecords = [],
   inventoryRolls = [],
   sfgGoods = [],
+  ledgerEntries = [],
   bands
 } = {}) {
   const yieldBands = normalizeYieldBands(bands);
-  const { effectiveOrder, effectiveRecord, ambiguousNames } = resolveContext({ targetOrder, targetRecord, orders, productionRecords });
+  const resolved = resolveContext({ targetOrder, targetRecord, orders, productionRecords });
+  const { effectiveOrder, ambiguousNames } = resolved;
+  const effectiveRecord = applyLedgerHoldToRecord(resolved.effectiveRecord, { ledgerEntries, inventoryRolls });
   const cleanOrderId = cleanId(effectiveOrder?.id || effectiveRecord?.orderId || effectiveRecord?.id);
   const jobName = cleanJobText(effectiveOrder?.jobName || effectiveRecord?.jobName);
   const context = {

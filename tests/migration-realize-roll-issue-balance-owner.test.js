@@ -334,10 +334,15 @@ test('20261209120000: partial-to-full edit while B owns -BAL in In Stock (RM) ho
   assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-A'`)).rows[0].stock_qty_kg), 9770);
   assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'RM-FULL-R1-BAL'`)).rows, rollBBefore.rows);
   assert.deepEqual((await db.query(`SELECT id, qty_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-FULL-A' AND entry_kind = 'balance_receipt'`)).rows, receiptBefore.rows);
-  const ledgerA = await db.query(`SELECT consumed_kg, balance_kg, applied_stock_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-FULL-A' AND entry_kind = 'issue' AND barcode = 'RM-FULL-R1'`);
-  assert.equal(Number(ledgerA.rows[0].consumed_kg), 100);
+  const ledgerA = await db.query(`SELECT consumed_kg, balance_kg, applied_stock_kg, stock_held, held_kg, held_requested_kg, held_by_order FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-FULL-A' AND entry_kind = 'issue' AND barcode = 'RM-FULL-R1'`);
+  // BK: booked kg (40) stays in consumed_kg while held_kg (60) and held_by_order ('ORD-FULL-B') are stored separately
+  assert.equal(Number(ledgerA.rows[0].consumed_kg), 40);
   assert.equal(Number(ledgerA.rows[0].balance_kg), 60);
   assert.equal(Number(ledgerA.rows[0].applied_stock_kg), 40);
+  assert.equal(ledgerA.rows[0].stock_held, true);
+  assert.equal(Number(ledgerA.rows[0].held_kg), 60);
+  assert.equal(Number(ledgerA.rows[0].held_requested_kg), 100);
+  assert.equal(ledgerA.rows[0].held_by_order, 'ORD-FULL-B');
   const holdAudit = await db.query(`SELECT details FROM public.audit_logs WHERE target_id = 'PR-ORD-FULL-A' AND module = 'Inventory'`);
   assert.equal(holdAudit.rows.length, 1);
   assert.match(holdAudit.rows[0].details, /PR-ORD-FULL-A/);
@@ -367,10 +372,21 @@ test('20261209120000: full-consumption edit after B already consumed -BAL saves 
   assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-FCON-R1-BAL'`)).rows, bRollBefore.rows);
   assert.deepEqual((await db.query(`SELECT id, qty_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-FCON-A' AND entry_kind = 'balance_receipt'`)).rows, receiptBefore.rows);
   assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-FCON'`)).rows[0].stock_qty_kg), stockBefore);
-  const issueA = await db.query(`SELECT consumed_kg, balance_kg, applied_stock_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-FCON-A' AND entry_kind = 'issue'`);
-  assert.equal(Number(issueA.rows[0].consumed_kg), 100);
+  const issueA = await db.query(`SELECT consumed_kg, balance_kg, applied_stock_kg, stock_held, held_kg, held_requested_kg, held_by_order FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-FCON-A' AND entry_kind = 'issue'`);
+  // BK: booked kg (40) stays in consumed_kg and parent total across A (40) + B (60) is 100 kg, not 160 kg
+  assert.equal(Number(issueA.rows[0].consumed_kg), 40);
   assert.equal(Number(issueA.rows[0].balance_kg), 60);
   assert.equal(Number(issueA.rows[0].applied_stock_kg), 40);
+  assert.equal(issueA.rows[0].stock_held, true);
+  assert.equal(Number(issueA.rows[0].held_kg), 60);
+  assert.equal(Number(issueA.rows[0].held_requested_kg), 100);
+  assert.equal(issueA.rows[0].held_by_order, 'ORD-FCON-B');
+  const parentConsumedTotal = await db.query(`
+    SELECT sum(consumed_kg)::numeric AS total
+    FROM public.inventory_ledger_entries
+    WHERE entry_kind = 'issue' AND barcode IN ('RM-FCON-R1', 'RM-FCON-R1-BAL')
+  `);
+  assert.equal(Number(parentConsumedTotal.rows[0].total), 100);
   const auditA = await db.query(`SELECT details FROM public.audit_logs WHERE target_id = 'PR-ORD-FCON-A' AND module = 'Inventory'`);
   assert.equal(auditA.rows.length, 1);
   assert.match(auditA.rows[0].details, /ORD-FCON-B/);
@@ -888,7 +904,7 @@ test('20261209120000 S5: A changing job_name on the production record after B us
   await db.close();
 });
 
-test('20261209120000 Q addendum & BA: B takes and returns -BAL while still owning it in In Stock (RM) -> A edits parent kg cleanly leaving B roll & length_meters unchanged', async () => {
+test('20261209120000 Q addendum, BA & BM: B takes and returns -BAL -> A edits 40->45 leaving B roll & length_meters (600) unchanged while receipt is 55 (5 kg gap)', async () => {
   const db = await createDbWith20261209();
   await db.exec(`
     INSERT INTO public.inventory (id, item_code, item_name, category, stock_qty_kg) VALUES
@@ -929,6 +945,11 @@ test('20261209120000 Q addendum & BA: B takes and returns -BAL while still ownin
     WHERE id = 'PR-ORD-QA-A';
   `);
   assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-QA-R1-BAL'`)).rows, bBefore.rows);
+  // BM: A's balance receipt becomes 55 kg and stock drops 5 kg while B's roll remains 60 kg (5 kg gap)
+  const qaReceipt = await db.query(`SELECT qty_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-QA-A' AND entry_kind = 'balance_receipt'`);
+  assert.equal(Number(qaReceipt.rows[0].qty_kg), 55);
+  assert.equal(Number(qaReceipt.rows[0].balance_kg), 55);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-QA'`)).rows[0].stock_qty_kg), 455);
   await db.close();
 });
 
@@ -1239,7 +1260,7 @@ test('20261209120000 AJ & AK: manual GUC by Admin raises, pr4 nested failure cle
   await db.close();
 });
 
-test('20261209120000 AZ: AG hold G3 (40->100->return->40), G5 (40->0->40), and unrelated re-save after hold end at exact 40-kg stock with zero extra audit rows', async () => {
+test('20261209120000 AZ & BL: G3 saves once B returned -BAL, G5 raises while B still holds -BAL, and hold re-save stays idempotent', async () => {
   const db = await createDbWith20261209();
 
   // G3: A 40/100, B takes -BAL, A sets 100 (hold), unrelated re-save writes no second audit row, B returns -BAL, A sets 40 again
@@ -1252,6 +1273,15 @@ test('20261209120000 AZ: AG hold G3 (40->100->return->40), G5 (40->0->40), and u
   `);
   assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-G3-A' AND module = 'Inventory'`)).rows[0].n, 1);
 
+  // BK: booked kg remains 40 while held_kg = 60, held_requested_kg = 100, held_by_order = 'ORD-G3-B'
+  const g3HoldRow = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held, held_kg, held_requested_kg, held_by_order FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-G3-A' AND entry_kind = 'issue'`);
+  assert.equal(Number(g3HoldRow.rows[0].consumed_kg), 40);
+  assert.equal(Number(g3HoldRow.rows[0].applied_stock_kg), 40);
+  assert.equal(g3HoldRow.rows[0].stock_held, true);
+  assert.equal(Number(g3HoldRow.rows[0].held_kg), 60);
+  assert.equal(Number(g3HoldRow.rows[0].held_requested_kg), 100);
+  assert.equal(g3HoldRow.rows[0].held_by_order, 'ORD-G3-B');
+
   // Unrelated re-save after 100-hold writes no second audit row and keeps receipt + stock intact
   await db.exec(`
     UPDATE public.production_records
@@ -1262,7 +1292,20 @@ test('20261209120000 AZ: AG hold G3 (40->100->return->40), G5 (40->0->40), and u
   assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G3'`)).rows[0].stock_qty_kg), g3StockBefore);
   assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-G3-A' AND entry_kind = 'balance_receipt'`)).rows[0].n, 1);
 
-  // B returns -BAL -> A sets back to 40 -> stock becomes 460 (exact plain 40-kg post), applied_stock_kg = 40, B roll untouched
+  // BL: While in 100-hold and B still holds -BAL, changing A back to 40 or to 0 MUST raise 42501
+  for (const nextKg of [40, 0]) {
+    await assert.rejects(
+      () => db.query(
+        `UPDATE public.production_records SET input_rolls_list = $1::jsonb WHERE id = 'PR-ORD-G3-A'`,
+        [JSON.stringify([{ barcodeId: 'RM-G3-R1', itemId: 'ITEM-G3', consumedWeightKg: nextKg, initialWeightKg: 100 }])]
+      ),
+      (err) => err?.code === '42501'
+        && err?.message === 'Balance roll RM-G3-R1-BAL was already used by order ORD-G3-B; use Admin Correct Entry to change this consumption.'
+    );
+  }
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G3'`)).rows[0].stock_qty_kg), g3StockBefore);
+
+  // G3: B returns -BAL first -> A sets back to 40 -> saves, stock becomes 460 (exact plain 40-kg post), applied_stock_kg = 40, B roll untouched
   await db.exec(`UPDATE public.production_records SET input_rolls_list = '[]'::jsonb WHERE id = 'PR-ORD-G3-B';`);
   const bG3Before = await db.query(`SELECT order_id, status, available_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-G3-R1-BAL'`);
   await db.exec(`
@@ -1271,13 +1314,15 @@ test('20261209120000 AZ: AG hold G3 (40->100->return->40), G5 (40->0->40), and u
     WHERE id = 'PR-ORD-G3-A';
   `);
   assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G3'`)).rows[0].stock_qty_kg), 460);
-  const g3Issue = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-G3-A' AND entry_kind = 'issue'`);
+  const g3Issue = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held, held_kg, held_by_order FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-G3-A' AND entry_kind = 'issue'`);
   assert.equal(Number(g3Issue.rows[0].consumed_kg), 40);
   assert.equal(Number(g3Issue.rows[0].applied_stock_kg), 40);
   assert.equal(g3Issue.rows[0].stock_held, false);
+  assert.equal(g3Issue.rows[0].held_kg, null);
+  assert.equal(g3Issue.rows[0].held_by_order, null);
   assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-G3-R1-BAL'`)).rows, bG3Before.rows);
 
-  // G5: A 40/100, B takes -BAL, A sets 0 (hold), unrelated re-save writes no second audit row, A sets 40 again while B still holds -BAL
+  // G5 (BL): A 40/100, B takes -BAL, A sets 0 (hold), unrelated re-save writes no second audit row, A sets 40 again while B still holds -BAL -> MUST RAISE 42501 with stock unchanged
   await seedReusedConsumedPair(db, 'G5');
   const g5StockBefore = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G5'`)).rows[0].stock_qty_kg); // 400
   const bG5Before = await db.query(`SELECT order_id, status, available_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-G5-R1-BAL'`);
@@ -1287,6 +1332,13 @@ test('20261209120000 AZ: AG hold G3 (40->100->return->40), G5 (40->0->40), and u
     WHERE id = 'PR-ORD-G5-A';
   `);
   assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-G5-A' AND module = 'Inventory'`)).rows[0].n, 1);
+  const g5HeldRow = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held, held_kg, held_requested_kg, held_by_order FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-G5-A' AND entry_kind = 'issue'`);
+  assert.equal(Number(g5HeldRow.rows[0].consumed_kg), 40);
+  assert.equal(Number(g5HeldRow.rows[0].applied_stock_kg), 40);
+  assert.equal(g5HeldRow.rows[0].stock_held, true);
+  assert.equal(Number(g5HeldRow.rows[0].held_kg), 40);
+  assert.equal(Number(g5HeldRow.rows[0].held_requested_kg), 0);
+  assert.equal(g5HeldRow.rows[0].held_by_order, 'ORD-G5-B');
 
   // Unrelated re-save after 0-hold writes no second audit row and keeps stock/parent/receipt
   await db.exec(`
@@ -1297,19 +1349,32 @@ test('20261209120000 AZ: AG hold G3 (40->100->return->40), G5 (40->0->40), and u
   assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-G5-A' AND module = 'Inventory'`)).rows[0].n, 1);
   assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G5'`)).rows[0].stock_qty_kg), g5StockBefore);
 
-  // A sets 40 again while B still holds -BAL -> applied_stock_kg stays 40, stock stays 400 (no extra -40), B roll untouched
-  await db.exec(`
-    UPDATE public.production_records
-    SET input_rolls_list = '[{"barcodeId":"RM-G5-R1","itemId":"ITEM-G5","consumedWeightKg":40,"initialWeightKg":100}]'::jsonb
-    WHERE id = 'PR-ORD-G5-A';
-  `);
+  // BL: A sets 40 again (or 50) while B STILL holds -BAL -> MUST RAISE exact 42501 message, stock & B roll unchanged
+  for (const nextKg of [40, 50]) {
+    await assert.rejects(
+      () => db.query(
+        `UPDATE public.production_records SET input_rolls_list = $1::jsonb WHERE id = 'PR-ORD-G5-A'`,
+        [JSON.stringify([{ barcodeId: 'RM-G5-R1', itemId: 'ITEM-G5', consumedWeightKg: nextKg, initialWeightKg: 100 }])]
+      ),
+      (err) => err?.code === '42501'
+        && err?.message === 'Balance roll RM-G5-R1-BAL was already used by order ORD-G5-B; use Admin Correct Entry to change this consumption.'
+    );
+  }
   assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G5'`)).rows[0].stock_qty_kg), g5StockBefore);
-  const g5Issue = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held, balance_barcode FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-G5-A' AND entry_kind = 'issue'`);
-  assert.equal(Number(g5Issue.rows[0].consumed_kg), 40);
-  assert.equal(Number(g5Issue.rows[0].applied_stock_kg), 40);
-  assert.equal(g5Issue.rows[0].stock_held, false);
-  assert.equal(g5Issue.rows[0].balance_barcode, 'RM-G5-R1-BAL');
   assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-G5-R1-BAL'`)).rows, bG5Before.rows);
+
+  // BL: Only Admin Correct Entry can change A's held kg while B still holds -BAL
+  await db.query('BEGIN');
+  await db.query(`SELECT set_config('request.jwt.claim.sub', '${ADMIN_UID}', true)`);
+  await db.query(`SET LOCAL ROLE authenticated`);
+  const g5Admin = await db.query(`SELECT public.apply_production_record_correction('PR-ORD-G5-A', '{"inputRollChanges":[{"barcodeId":"RM-G5-R1","consumedWeightKg":40}]}'::jsonb, 'Admin restores held row while B holds BAL') AS res`);
+  await db.query('COMMIT');
+  assert.equal(g5Admin.rows[0].res.ok, true);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-G5'`)).rows[0].stock_qty_kg), g5StockBefore);
+  const g5AfterAdmin = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-G5-A' AND entry_kind = 'issue'`);
+  assert.equal(Number(g5AfterAdmin.rows[0].consumed_kg), 40);
+  assert.equal(Number(g5AfterAdmin.rows[0].applied_stock_kg), 40);
+  assert.equal(g5AfterAdmin.rows[0].stock_held, false);
   await db.close();
 });
 
