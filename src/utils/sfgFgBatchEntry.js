@@ -17,6 +17,7 @@ import { planPrintingSfgLot, printingSfgLotCode } from './printingSfgLot.js';
 import { roundFilmKg } from './printingFilmIssue.js';
 import { filmOnlyMeters, checkMetersVariance } from './filmMeters.js';
 import { isPrintingOutputStage } from './outputRollSpecs.js';
+import { fetchInventoryRollsByBarcodesMinimal } from '../services/rollBarcodeLookup.js';
 
 export const LEDGER_SOURCE = 'sfg-fg-batch';
 
@@ -1559,11 +1560,7 @@ async function resolveExistingChildRollBarcodes(
 
   let fetcher = resolveExistingRollBarcodes;
   if (typeof fetcher !== 'function' && typeof import.meta !== 'undefined' && import.meta.env) {
-    // Keep dynamic import: supabaseDataService.js uses extensionless imports that fail under native Node ESM tests.
-    const mod = await import('../services/supabaseDataService.js');
-    if (typeof mod?.fetchInventoryRollsByBarcodes === 'function') {
-      fetcher = (codes) => mod.fetchInventoryRollsByBarcodes(codes);
-    }
+    fetcher = (codes) => fetchInventoryRollsByBarcodesMinimal(codes);
   }
   if (typeof fetcher === 'function') {
     const rows = await fetcher(childCodes);

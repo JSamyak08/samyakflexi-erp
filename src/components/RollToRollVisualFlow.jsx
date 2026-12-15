@@ -168,6 +168,8 @@ function StageFlowCard({ stage, allowancesVisible }) {
                       <code style={{ color: '#0369a1', fontSize: '0.72rem' }}>{r.barcode}</code>
                     </div>
                     {r.desc && <div style={{ fontSize: '0.66rem', color: '#64748b' }}>{r.desc}</div>}
+                    {r.holdNote && <div style={{ fontSize: '0.66rem', color: '#b45309', fontWeight: '700' }}>{r.holdNote}</div>}
+                    {r.gapNote && <div style={{ fontSize: '0.66rem', color: '#0369a1', fontWeight: '700' }}>{r.gapNote}</div>}
                   </div>
                   <div style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                     <div style={{ fontWeight: '800', color: '#0f172a' }}>{formatKg(r.consKg)}</div>

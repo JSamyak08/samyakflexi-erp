@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyLedgerHoldToRecord,
+  buildMaterialUsageLedgerLine,
   extractConversionId,
   mapRollLedgerRow,
   materialCoveredByRollLedger,
   openRollConsumptionWarnings,
+  resolveInputRollConsumption,
   rollLedgerJobLink,
   rollLedgerTransactions,
   summarizeParentRollLedger
@@ -491,4 +493,224 @@ test('BM: Q addendum 5 kg gap shows exact note in roll ledger and production rec
   assert.equal(adjusted.inputRollsList[0].consumedWeightKg, 45);
   assert.equal(adjusted.inputRollsList[0].gapNote, 'Balance receipt 55 kg vs balance roll 60 kg (5 kg gap)');
   assert.equal(rolls[0].availableWeightKg, 60);
+});
+
+test('BX: no false gap note while B holds -BAL, after B consumed it, or after B partly used and returned it', () => {
+  const baseEntries = [
+    mapRollLedgerRow({
+      id: 'issue-bx',
+      entry_kind: 'issue',
+      barcode: 'RM-BX-R1',
+      balance_barcode: 'RM-BX-R1-BAL',
+      qty_kg: 100,
+      initial_kg: 100,
+      consumed_kg: 40,
+      applied_stock_kg: 40,
+      balance_kg: 60,
+      stock_held: false,
+      order_id: 'ORD-BX-A',
+      production_record_id: 'PR-ORD-BX-A',
+      occurred_at: '2026-12-09T08:00:00.000Z'
+    }),
+    mapRollLedgerRow({
+      id: 'ret-bx',
+      entry_kind: 'balance_receipt',
+      barcode: 'RM-BX-R1-BAL',
+      parent_barcode: 'RM-BX-R1',
+      qty_kg: 60,
+      balance_kg: 60,
+      order_id: 'ORD-BX-A',
+      production_record_id: 'PR-ORD-BX-A',
+      occurred_at: '2026-12-09T08:00:01.000Z'
+    })
+  ];
+
+  // 1) While B holds -BAL (available 0, status Issued to Printing, live issue by B)
+  const heldEntries = [
+    ...baseEntries,
+    mapRollLedgerRow({ id: 'issue-b-hold', entry_kind: 'issue', barcode: 'RM-BX-R1-BAL', consumed_kg: 60, order_id: 'ORD-BX-B', production_record_id: 'PR-ORD-BX-B' })
+  ];
+  const heldRolls = [{ barcodeId: 'RM-BX-R1-BAL', orderId: 'ORD-BX-B', status: 'Issued to Printing', availableWeightKg: 0, netWeightKg: 60 }];
+  assert.equal(resolveInputRollConsumption({ barcodeId: 'RM-BX-R1', consumedWeightKg: 40 }, { recordId: 'PR-ORD-BX-A', orderId: 'ORD-BX-A', ledgerEntries: heldEntries, inventoryRolls: heldRolls }).gapNote, '');
+  assert.equal(rollLedgerTransactions(heldEntries, heldRolls).find((l) => l.txId === 'ret-bx').gapNote, '');
+
+  // 2) After B consumed it completely
+  const consumedRolls = [{ barcodeId: 'RM-BX-R1-BAL', orderId: 'ORD-BX-B', status: 'Consumed', availableWeightKg: 0, netWeightKg: 60 }];
+  assert.equal(resolveInputRollConsumption({ barcodeId: 'RM-BX-R1', consumedWeightKg: 40 }, { recordId: 'PR-ORD-BX-A', orderId: 'ORD-BX-A', ledgerEntries: heldEntries, inventoryRolls: consumedRolls }).gapNote, '');
+  assert.equal(rollLedgerTransactions(heldEntries, consumedRolls).find((l) => l.txId === 'ret-bx').gapNote, '');
+
+  // 3) After B partly used -BAL (e.g. 20 kg -> created -BAL-BAL 40 kg)
+  const partialEntries = [
+    ...baseEntries,
+    mapRollLedgerRow({ id: 'issue-b-part', entry_kind: 'issue', barcode: 'RM-BX-R1-BAL', balance_barcode: 'RM-BX-R1-BAL-BAL', consumed_kg: 20, initial_kg: 60, balance_kg: 40, order_id: 'ORD-BX-B', production_record_id: 'PR-ORD-BX-B' })
+  ];
+  const partialRolls = [
+    { barcodeId: 'RM-BX-R1-BAL', orderId: 'ORD-BX-B', status: 'Consumed', availableWeightKg: 0, netWeightKg: 60 },
+    { barcodeId: 'RM-BX-R1-BAL-BAL', orderId: 'ORD-BX-B', status: 'In Stock (RM)', availableWeightKg: 40, netWeightKg: 40 }
+  ];
+  assert.equal(resolveInputRollConsumption({ barcodeId: 'RM-BX-R1', consumedWeightKg: 40 }, { recordId: 'PR-ORD-BX-A', orderId: 'ORD-BX-A', ledgerEntries: partialEntries, inventoryRolls: partialRolls }).gapNote, '');
+  assert.equal(rollLedgerTransactions(partialEntries, partialRolls).find((l) => l.txId === 'ret-bx').gapNote, '');
+});
+
+test('BY(4): buildMaterialUsageLedgerLine adjusts held materialsList lines (barcoded & unbarcoded) to booked kg with holdNote', () => {
+  const entries = [
+    mapRollLedgerRow({
+      id: 'issue-by4',
+      entry_kind: 'issue',
+      barcode: 'RM-BY4-R1',
+      balance_barcode: 'RM-BY4-R1-BAL',
+      stock_item_id: 'ITEM-BY4',
+      qty_kg: 100,
+      initial_kg: 100,
+      consumed_kg: 40,
+      applied_stock_kg: 40,
+      stock_held: true,
+      held_kg: 60,
+      held_requested_kg: 100,
+      held_by_order: 'ORD-B',
+      order_id: 'ORD-A',
+      production_record_id: 'PR-ORD-BY4',
+      occurred_at: '2026-12-09T09:00:00.000Z'
+    })
+  ];
+  const rolls = [{ barcodeId: 'RM-BY4-R1-BAL', status: 'Issued to Printing', orderId: 'ORD-B', availableWeightKg: 0, netWeightKg: 60 }];
+  const rec = { id: 'PR-ORD-BY4', orderId: 'ORD-A', jobName: 'Job BY4', clientName: 'Client', inputRollsList: [{ barcodeId: 'RM-BY4-R1', consumedWeightKg: 100 }] };
+
+  const barcodedLine = buildMaterialUsageLedgerLine(
+    { id: 'm1', barcode: 'RM-BY4-R1', netConsumedQtyKg: 100, issueQtyKg: 100, returnQtyKg: 0 },
+    rec,
+    { ledgerEntries: entries, inventoryRolls: rolls, unitStr: 'kg', rate: 200 }
+  );
+  assert.equal(barcodedLine.outwardQtyKg, 40);
+  assert.equal(barcodedLine.totalValue, 8000);
+  assert.equal(barcodedLine.holdNote, '60 kg held, used by ORD-B');
+  assert.ok(barcodedLine.notes.includes('Net: 40 kg'));
+  assert.ok(barcodedLine.notes.includes('60 kg held, used by ORD-B'));
+
+  const unbarcodedLine = buildMaterialUsageLedgerLine(
+    { id: 'm2', stockItemId: 'ITEM-BY4', netConsumedQtyKg: 100, issueQtyKg: 100, returnQtyKg: 0 },
+    rec,
+    { ledgerEntries: entries, inventoryRolls: rolls, unitStr: 'kg', rate: 200 }
+  );
+  assert.equal(unbarcodedLine.outwardQtyKg, 40);
+  assert.equal(unbarcodedLine.totalValue, 8000);
+  assert.equal(unbarcodedLine.holdNote, '60 kg held, used by ORD-B');
+});
+
+test('CA display: once B returned -BAL to In Stock (RM) with no live issue, holdNote is suppressed even before re-save', () => {
+  const entries = [
+    mapRollLedgerRow({
+      id: 'issue-ca',
+      entry_kind: 'issue',
+      barcode: 'RM-CA-R1',
+      balance_barcode: 'RM-CA-R1-BAL',
+      qty_kg: 100,
+      initial_kg: 100,
+      consumed_kg: 40,
+      applied_stock_kg: 40,
+      stock_held: true,
+      held_kg: 60,
+      held_requested_kg: 100,
+      held_by_order: 'ORD-B',
+      order_id: 'ORD-A',
+      production_record_id: 'PR-ORD-CA'
+    })
+  ];
+  const returnedRolls = [
+    { barcodeId: 'RM-CA-R1-BAL', orderId: 'ORD-B', status: 'In Stock (RM)', availableWeightKg: 60, netWeightKg: 60 }
+  ];
+
+  const resolved = resolveInputRollConsumption(
+    { barcodeId: 'RM-CA-R1', consumedWeightKg: 100 },
+    { recordId: 'PR-ORD-CA', orderId: 'ORD-A', ledgerEntries: entries, inventoryRolls: returnedRolls }
+  );
+  assert.equal(resolved.bookedKg, 40);
+  assert.equal(resolved.holdNote, '');
+
+  const tx = rollLedgerTransactions(entries, returnedRolls).find((l) => l.txId === 'issue-ca');
+  assert.equal(tx.consumedKg, 40);
+  assert.equal(tx.holdNote, '');
+
+  const summary = summarizeParentRollLedger(entries, returnedRolls);
+  assert.deepEqual(summary[0].holdNotes, []);
+
+  const rec = applyLedgerHoldToRecord(
+    { id: 'PR-ORD-CA', orderId: 'ORD-A', inputRollsList: [{ barcodeId: 'RM-CA-R1', consumedWeightKg: 100 }] },
+    { ledgerEntries: entries, inventoryRolls: returnedRolls }
+  );
+  assert.equal(rec.inputRollsList[0].consumedWeightKg, 40);
+  assert.equal(rec.inputRollsList[0].holdNote, undefined);
+});
+
+test('CC: after remove-hold (inputRollsList = []), production record, wastage R01 and costing still show booked 40 kg & hold note', () => {
+  const entries = [
+    mapRollLedgerRow({
+      id: 'issue-cc',
+      entry_kind: 'issue',
+      barcode: 'RM-CC-R1',
+      balance_barcode: 'RM-CC-R1-BAL',
+      stock_item_id: 'ITEM-CC',
+      item_name: 'PET 12 800',
+      film_type: 'PET',
+      micron: 12,
+      width_mm: 800,
+      purchase_rate: 200,
+      qty_kg: 100,
+      initial_kg: 100,
+      consumed_kg: 40,
+      applied_stock_kg: 40,
+      stock_held: true,
+      held_kg: 40,
+      held_requested_kg: 0,
+      held_by_order: 'ORD-CC-B',
+      order_id: 'ORD-CC-A',
+      production_record_id: 'PR-ORD-CC-A',
+      stage: 'Printing',
+      occurred_at: '2026-12-09T10:00:00.000Z'
+    })
+  ];
+  const rolls = [
+    { barcodeId: 'RM-CC-R1-BAL', status: 'Issued to Printing', orderId: 'ORD-CC-B', availableWeightKg: 0, netWeightKg: 60 }
+  ];
+  const rawRecord = {
+    id: 'PR-ORD-CC-A',
+    orderId: 'ORD-CC-A',
+    jobName: 'Job CC',
+    printedOutputKg: 38,
+    qtyPrinting: 38,
+    printingPlainSettingWastageKg: 2,
+    printingWastageKg: 2,
+    totalMaterialCostRs: 0,
+    finalProductionCostRs: 0,
+    inputRollsList: [],
+    materialsList: []
+  };
+
+  const adjusted = applyLedgerHoldToRecord(rawRecord, { ledgerEntries: entries, inventoryRolls: rolls });
+  assert.equal(adjusted.inputRollsList.length, 1);
+  assert.equal(adjusted.inputRollsList[0].barcodeId, 'RM-CC-R1');
+  assert.equal(adjusted.inputRollsList[0].consumedWeightKg, 40);
+  assert.equal(adjusted.inputRollsList[0].holdNote, '40 kg held, used by ORD-CC-B');
+  assert.equal(adjusted.materialsList.length, 1);
+  assert.equal(adjusted.materialsList[0].netConsumedQtyKg, 40);
+  assert.equal(adjusted.materialsList[0].totalMaterialCost, 8000);
+  assert.equal(adjusted.materialsList[0].holdNote, '40 kg held, used by ORD-CC-B');
+
+  const substrate = describeSubstrateAnalysis({ record: rawRecord, ledgerEntries: entries, inventoryRolls: rolls });
+  assert.equal(substrate.inputKg, 40);
+  const yieldModel = buildYieldReconciliation({ targetRecord: rawRecord, ledgerEntries: entries, inventoryRolls: rolls });
+  assert.equal(yieldModel.totalInputConsumedKg, 40);
+  const flow = buildJobFlowReport({ record: rawRecord, ledgerEntries: entries, inventoryRolls: rolls });
+  assert.equal(flow.stages[0].inputKg, 40);
+  assert.equal(flow.stages[0].inputRolls[0].holdNote, '40 kg held, used by ORD-CC-B');
+
+  const serverRules = evaluateServerValidationRules({
+    record: rawRecord,
+    ledgerEntries: entries,
+    inventoryRolls: rolls,
+    wastageAllowances: { printing: 6 }
+  });
+  const r01 = serverRules.flags.find((r) => r.code === 'R01');
+  assert.equal(r01.actual, '10%');
+  assert.equal(r01.status, 'fail');
 });

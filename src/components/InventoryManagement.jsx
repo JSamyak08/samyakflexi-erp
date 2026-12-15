@@ -82,7 +82,7 @@ import { selectOverdueGrns, sendQcOverdueAlert } from '../services/qcEscalationD
 import { sanitizeInventoryItem, sanitizeGRN, formatFilmItemName, allocateGrnNumber, allocateOrderIdFromServer, loadDeletedBarcodes, findDeletedBarcodeHits, previewInventoryItemDelete, deleteInwardQcInspection, setInventoryRollAvailability, fetchHistoricalInventoryRolls, fetchInventoryRollsByBarcodes, findBarcodeConflictsInDatabase, formatBarcodeConflictMessage, generateFreshDatabaseBarcode, resolveMissingInventoryRolls } from '../services/supabaseDataService';
 import { HISTORICAL_INVENTORY_ROLL_STATUSES } from '../utils/inventoryRollStatuses';
 import { grnInwardLedgerEntries, ledgerLineMatchesSearch, ledgerRowLink, ledgerRowRate, ledgerSearchText, rollBelongsOnItemLedger } from '../services/inventoryLedgerMatch';
-import { ledgerRollMeters, mapRollLedgerRow, materialCoveredByRollLedger, rollLedgerTransactions } from '../utils/rollLedger';
+import { buildMaterialUsageLedgerLine, formatLedgerKg, ledgerRollMeters, mapRollLedgerRow, materialCoveredByRollLedger, rollLedgerTransactions, summarizeParentRollLedger } from '../utils/rollLedger';
 import { isInventoryItemActive } from '../services/inventoryArchive';
 import { deletedBarcodeMessage, findRetiredBarcode, isRetiredBarcode } from '../utils/barcodeRegistry';
 import {
@@ -11618,6 +11618,7 @@ export default function InventoryManagement({
         const jobUsageLines = [];
         // posted roll issues are appended after the material loop below
         const postedRollLines = rollLedgerTransactions(rollLedgerEntries, inventoryRolls);
+        const parentRollSummaries = summarizeParentRollLedger(rollLedgerEntries, inventoryRolls);
         const postedIssues = postedRollLines.filter((line) => line.category === 'usage');
         const postedReturns = postedRollLines.filter((line) => line.category === 'inward');
         const postedTransfers = postedRollLines.filter((line) => line.category === 'transfer');
@@ -11626,27 +11627,18 @@ export default function InventoryManagement({
             if (materialCoveredByRollLedger(mat, rec, rollLedgerEntries)) return;
             if (isItemMatch(mat, item)) {
               const txId = `JOB_${rec.id}_${mat.id || idx}`;
-              const qty = mat.netConsumedQtyKg || mat.issueQtyKg || 0;
               const rate = ledgerRowRate(mat, fallbackRate);
+              const line = buildMaterialUsageLedgerLine(mat, rec, {
+                ledgerEntries: rollLedgerEntries,
+                inventoryRolls,
+                unitStr,
+                rate,
+                customBarcode: customBarcodesMap[txId] || '',
+                itemLastBatch: item.lastBatch || ''
+              });
               jobUsageLines.push({
+                ...line,
                 txId,
-                category: 'usage',
-                type: '📤 Job Production Usage',
-                date: rec.dateFilled || rec.approvalDate || rec.created_at || new Date().toISOString().split('T')[0],
-                refNo: rec.jobName || 'Job Production',
-                subRef: `Order: ${rec.orderId || 'ORD'}`,
-                partyName: rec.clientName || 'Customer Job',
-                subParty: `Plant Mgr: ${rec.filledBy ? rec.filledBy.split(' ')[0] : 'Production'}`,
-                inwardQtyKg: 0,
-                outwardQtyKg: qty,
-                adjQtyKg: 0,
-                ratePerKg: rate,
-                unitPrice: rate,
-                totalValue: qty * rate,
-                barcode: customBarcodesMap[txId] || mat.barcode || `BAR-JOB-${(rec.orderId || '89').replace('ORD-2026-', '')}`,
-                batchNo: mat.batchNo || mat.barcode || item.lastBatch || '',
-                status: rec.status || 'Consumed in Production',
-                notes: `Gross Issued: ${mat.issueQtyKg || 0} ${unitStr} | Returned: ${mat.returnQtyKg || 0} ${unitStr} | Net: ${qty} ${unitStr}`,
                 legacy: itemLink(mat).legacy
               });
             }
@@ -12355,6 +12347,24 @@ export default function InventoryManagement({
                 </div>
 
               </div>
+
+              {/* Per-parent roll consumption totals (capped at parent weight) */}
+              {parentRollSummaries.length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '10px', padding: '8px 10px', background: '#f8fafc', border: '1px solid var(--border-color)', borderRadius: '8px', fontSize: '0.78rem' }}>
+                  <span style={{ fontWeight: '700', color: '#334155', marginRight: '4px' }}>Parent Roll Totals:</span>
+                  {parentRollSummaries.map((ps) => (
+                    <span key={ps.parentBarcode} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '2px 8px' }}>
+                      <code style={{ color: '#0369a1', fontWeight: '700' }}>{ps.parentBarcode}</code>
+                      <span>
+                        {formatLedgerKg(ps.totalConsumedKg)} / {formatLedgerKg(ps.parentWeightKg)} {unitStr}
+                      </span>
+                      {ps.holdNotes.length > 0 && (
+                        <span style={{ color: '#b45309', fontWeight: '700' }}>({ps.holdNotes.join('; ')})</span>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              )}
 
               {/* Comprehensive Material Stock Ledger Table */}
               <div className="mobile-table-scroll-hint">← Swipe horizontally to view full ledger history →</div>

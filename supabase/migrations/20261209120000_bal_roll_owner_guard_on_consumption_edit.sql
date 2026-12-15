@@ -314,8 +314,17 @@ BEGIN
   END IF;
 
   IF entry.print_consumed IS NULL AND entry.record_consumed IS NULL OR COALESCE(chosen_consumed, 0) <= 0 THEN
-    -- AZ idempotency: if already held at 0 / remove, do not raise or write a duplicate audit row
+    -- AZ idempotency + CA clear hold once B has returned -BAL to In Stock (RM)
     IF old_held AND COALESCE(private.round_kg(old_held_requested), 0) <= 0 THEN
+      IF NOT bal_partial_blocked AND bal_roll_found AND bal_roll_in_stock_rm THEN
+        UPDATE public.inventory_ledger_entries
+        SET stock_held = false,
+            held_kg = NULL,
+            held_requested_kg = NULL,
+            held_by_order = NULL,
+            updated_at = pg_catalog.now()
+        WHERE id = entry.id;
+      END IF;
       RETURN;
     END IF;
 
@@ -448,17 +457,29 @@ BEGIN
     END IF;
   ELSIF old_held
      AND chosen_consumed IS NOT DISTINCT FROM private.round_kg(old_held_requested)
-     AND chosen_initial IS NOT DISTINCT FROM COALESCE(entry.initial_kg, chosen_initial)
-     AND bal_any_protected
   THEN
+    IF NOT bal_partial_blocked AND bal_roll_found AND bal_roll_in_stock_rm THEN
+      -- CA: Once B returned -BAL to In Stock (RM) with no live issue, clear stale hold metadata while preserving booked kg
+      UPDATE public.inventory_ledger_entries
+      SET initial_kg = chosen_initial,
+          stock_held = false,
+          held_kg = NULL,
+          held_requested_kg = NULL,
+          held_by_order = NULL,
+          updated_at = pg_catalog.now()
+      WHERE id = entry.id;
+    ELSIF chosen_initial IS DISTINCT FROM COALESCE(entry.initial_kg, chosen_initial) THEN
+      -- CB (M6): Updating only parent initial_kg while held (consumed_kg unchanged) saves without raising BL or moving stock
+      UPDATE public.inventory_ledger_entries
+      SET initial_kg = chosen_initial,
+          updated_at = pg_catalog.now()
+      WHERE id = entry.id;
+    END IF;
     -- AZ: Idempotent re-save while in an active stock hold writes no duplicate audit row and keeps stock/receipt untouched
     RETURN;
   ELSIF old_held
      AND NOT is_admin_correction
-     AND (
-       chosen_consumed IS DISTINCT FROM private.round_kg(old_held_requested)
-       OR chosen_initial IS DISTINCT FROM COALESCE(entry.initial_kg, chosen_initial)
-     )
+     AND chosen_consumed IS DISTINCT FROM private.round_kg(old_held_requested)
      AND (bal_partial_blocked OR (bal_held_by_other AND bal_other_transfer_order IS NULL AND bal_other_roll_owner IS NOT NULL))
   THEN
     -- BL: When A is in a hold and B still owns or holds -BAL, any non-admin change to A's kg must raise 42501
