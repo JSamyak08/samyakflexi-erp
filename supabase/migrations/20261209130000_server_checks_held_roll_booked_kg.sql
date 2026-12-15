@@ -4,27 +4,75 @@
 -- 20261203100000_production_server_checks.sql without altering 20261203100000.
 -- For any roll/material with an active stock hold (stock_held = true) on the
 -- record's inventory_ledger_entries issue row:
---   * R01, R06, R12 and R16 substitute COALESCE(NULLIF(applied_stock_kg, 0), consumed_kg, 0).
+--   * R01, R06, R12 and R16 substitute COALESCE(applied_stock_kg, consumed_kg, 0).
 --   * After a remove-hold (input_rolls_list = [] / materials_list = []), held issue
 --     rows for the record are still counted toward v_roll_input_kg, v_print_input_kg,
 --     and v_mat_input_kg (so R01/R06/R16 see the booked kg, e.g. 40 kg).
---
--- Prerequisite migrations (must already be in supabase_migrations.schema_migrations):
---   20261203100000_production_server_checks
---   20261209120000_bal_roll_owner_guard_on_consumption_edit
+--   * Unbarcoded materials_list rows matching a held stock_item_id resolve their
+--     booked total from the record's issue ledger rows (covering set-0/remove-hold).
+--   * NULL-production_record_id held rows match deterministically to a single
+--     posting record on the order rather than every record of that order.
 
 DO $guard$
 BEGIN
-  IF pg_catalog.to_regclass('supabase_migrations.schema_migrations') IS NULL THEN
-    RAISE EXCEPTION 'supabase_migrations.schema_migrations not found; apply 20261203100000 and 20261209120000 first';
+  IF pg_catalog.to_regprocedure('private.evaluate_production_record_flags(text)') IS NULL THEN
+    RAISE EXCEPTION 'private.evaluate_production_record_flags(text) not found; apply 20261203100000_production_server_checks first';
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM supabase_migrations.schema_migrations WHERE version = '20261203100000')
-     OR NOT EXISTS (SELECT 1 FROM supabase_migrations.schema_migrations WHERE version = '20261209120000')
+  IF pg_catalog.to_regclass('public.inventory_ledger_entries') IS NULL
+     OR NOT EXISTS (
+       SELECT 1
+       FROM pg_catalog.pg_attribute
+       WHERE attrelid = pg_catalog.to_regclass('public.inventory_ledger_entries')
+         AND attname = 'stock_held'
+         AND NOT attisdropped
+     )
   THEN
-    RAISE EXCEPTION 'Apply 20261203100000_production_server_checks and 20261209120000_bal_roll_owner_guard_on_consumption_edit before 20261209130000_server_checks_held_roll_booked_kg';
+    RAISE EXCEPTION 'public.inventory_ledger_entries.stock_held not found; apply 20261209120000_bal_roll_owner_guard_on_consumption_edit first';
   END IF;
 END
 $guard$;
+
+-- Deterministically resolve at most one target production_records row when a held
+-- issue entry has production_record_id IS NULL (e.g. posted solely by print_run).
+CREATE OR REPLACE FUNCTION private.held_issue_target_record_id(
+  p_order_id text,
+  p_barcode text,
+  p_stage text
+)
+RETURNS text
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT pr.id
+  FROM public.production_records AS pr
+  WHERE NULLIF(pg_catalog.btrim(COALESCE(p_order_id, '')), '') IS NOT NULL
+    AND pg_catalog.lower(pg_catalog.btrim(COALESCE(pr.order_id, ''))) = pg_catalog.lower(pg_catalog.btrim(p_order_id))
+  ORDER BY
+    CASE
+      WHEN EXISTS (
+        SELECT 1
+        FROM pg_catalog.jsonb_array_elements(
+          CASE WHEN pr.input_rolls_list IS NOT NULL AND pg_catalog.jsonb_typeof(pr.input_rolls_list) = 'array'
+               THEN pr.input_rolls_list ELSE '[]'::jsonb END
+        ) AS ir(value)
+        WHERE pg_catalog.lower(pg_catalog.btrim(COALESCE(ir.value ->> 'barcodeId', ir.value ->> 'barcode', ''))) = pg_catalog.lower(pg_catalog.btrim(COALESCE(p_barcode, '')))
+      ) THEN 0
+      WHEN COALESCE(p_stage, '') <> '' AND (
+        COALESCE(pr.stages::text, '') ILIKE '%' || pg_catalog.btrim(p_stage) || '%'
+        OR pg_catalog.lower(pg_catalog.btrim(COALESCE(pr.process_logs ->> 'stage', ''))) = pg_catalog.lower(pg_catalog.btrim(p_stage))
+      ) THEN 1
+      WHEN (COALESCE(p_stage, '') = '' OR pg_catalog.lower(p_stage) LIKE '%print%')
+           AND COALESCE(pr.qty_printing, pr.qty_first_pass_l1, pr.actual_meters_printed, 0) > 0 THEN 2
+      ELSE 3
+    END ASC,
+    pr.recorded_at ASC NULLS LAST,
+    pr.id ASC
+  LIMIT 1;
+$$;
+
+REVOKE ALL ON FUNCTION private.held_issue_target_record_id(text, text, text) FROM PUBLIC, anon;
 
 -- Evaluate all 20 server rules (R01..R20) for one production_records row
 CREATE OR REPLACE FUNCTION private.evaluate_production_record_flags(p_record_id text)
@@ -221,7 +269,7 @@ BEGIN
       v_elem_item_id := pg_catalog.btrim(COALESCE(v_elem ->> 'stockItemId', v_elem ->> 'itemId', ''));
       IF v_elem_code <> '' THEN
         v_seen_mat_codes := v_seen_mat_codes || v_elem_code;
-        SELECT COALESCE(NULLIF(e.applied_stock_kg, 0), e.consumed_kg, 0)
+        SELECT COALESCE(e.applied_stock_kg, e.consumed_kg, 0)
           INTO v_held_booked
         FROM public.inventory_ledger_entries AS e
         WHERE e.entry_kind = 'issue'
@@ -231,8 +279,7 @@ BEGIN
             e.production_record_id = rec.id
             OR (
               NULLIF(pg_catalog.btrim(COALESCE(e.production_record_id, '')), '') IS NULL
-              AND NULLIF(pg_catalog.btrim(COALESCE(rec.order_id, '')), '') IS NOT NULL
-              AND pg_catalog.lower(pg_catalog.btrim(COALESCE(e.order_id, ''))) = pg_catalog.lower(pg_catalog.btrim(rec.order_id))
+              AND rec.id = private.held_issue_target_record_id(e.order_id, e.barcode, e.stage)
             )
           )
         LIMIT 1;
@@ -241,22 +288,49 @@ BEGIN
         END IF;
       ELSIF v_elem_item_id <> '' THEN
         v_seen_mat_items := v_seen_mat_items || v_elem_item_id;
-        SELECT COALESCE(pg_catalog.sum(GREATEST(COALESCE(e.held_requested_kg, 0) - COALESCE(NULLIF(e.applied_stock_kg, 0), e.consumed_kg, 0), 0)), 0)
-          INTO v_held_delta
+        SELECT COALESCE(pg_catalog.sum(COALESCE(e.applied_stock_kg, e.consumed_kg, 0)), 0)
+          INTO v_held_booked
         FROM public.inventory_ledger_entries AS e
         WHERE e.entry_kind = 'issue'
-          AND e.stock_held = true
           AND pg_catalog.btrim(COALESCE(e.stock_item_id, '')) = v_elem_item_id
           AND (
             e.production_record_id = rec.id
             OR (
               NULLIF(pg_catalog.btrim(COALESCE(e.production_record_id, '')), '') IS NULL
-              AND NULLIF(pg_catalog.btrim(COALESCE(rec.order_id, '')), '') IS NOT NULL
-              AND pg_catalog.lower(pg_catalog.btrim(COALESCE(e.order_id, ''))) = pg_catalog.lower(pg_catalog.btrim(rec.order_id))
+              AND rec.id = private.held_issue_target_record_id(e.order_id, e.barcode, e.stage)
             )
+          )
+          AND EXISTS (
+            SELECT 1
+            FROM public.inventory_ledger_entries AS h
+            WHERE h.entry_kind = 'issue'
+              AND h.stock_held = true
+              AND pg_catalog.btrim(COALESCE(h.stock_item_id, '')) = v_elem_item_id
+              AND (
+                h.production_record_id = rec.id
+                OR (
+                  NULLIF(pg_catalog.btrim(COALESCE(h.production_record_id, '')), '') IS NULL
+                  AND rec.id = private.held_issue_target_record_id(h.order_id, h.barcode, h.stage)
+                )
+              )
           );
-        IF v_held_delta > 0 AND v_elem_kg >= v_held_delta THEN
-          v_elem_kg := GREATEST(v_elem_kg - v_held_delta, 0);
+        IF v_held_booked > 0 THEN
+          v_elem_kg := v_held_booked;
+        ELSIF EXISTS (
+          SELECT 1
+          FROM public.inventory_ledger_entries AS h
+          WHERE h.entry_kind = 'issue'
+            AND h.stock_held = true
+            AND pg_catalog.btrim(COALESCE(h.stock_item_id, '')) = v_elem_item_id
+            AND (
+              h.production_record_id = rec.id
+              OR (
+                NULLIF(pg_catalog.btrim(COALESCE(h.production_record_id, '')), '') IS NULL
+                AND rec.id = private.held_issue_target_record_id(h.order_id, h.barcode, h.stage)
+              )
+            )
+        ) THEN
+          v_elem_kg := 0;
         END IF;
       END IF;
       IF v_elem_kg > 0 THEN
@@ -276,7 +350,7 @@ BEGIN
       v_elem_code := pg_catalog.lower(pg_catalog.btrim(COALESCE(v_elem ->> 'barcodeId', v_elem ->> 'barcode', '')));
       IF v_elem_code <> '' THEN
         v_seen_roll_codes := v_seen_roll_codes || v_elem_code;
-        SELECT COALESCE(NULLIF(e.applied_stock_kg, 0), e.consumed_kg, 0)
+        SELECT COALESCE(e.applied_stock_kg, e.consumed_kg, 0)
           INTO v_held_booked
         FROM public.inventory_ledger_entries AS e
         WHERE e.entry_kind = 'issue'
@@ -286,8 +360,7 @@ BEGIN
             e.production_record_id = rec.id
             OR (
               NULLIF(pg_catalog.btrim(COALESCE(e.production_record_id, '')), '') IS NULL
-              AND NULLIF(pg_catalog.btrim(COALESCE(rec.order_id, '')), '') IS NOT NULL
-              AND pg_catalog.lower(pg_catalog.btrim(COALESCE(e.order_id, ''))) = pg_catalog.lower(pg_catalog.btrim(rec.order_id))
+              AND rec.id = private.held_issue_target_record_id(e.order_id, e.barcode, e.stage)
             )
           )
         LIMIT 1;
@@ -309,18 +382,17 @@ BEGIN
     SELECT
       pg_catalog.lower(pg_catalog.btrim(e.barcode)) AS code_norm,
       COALESCE(pg_catalog.btrim(e.stock_item_id), '') AS item_id,
-      COALESCE(NULLIF(e.applied_stock_kg, 0), e.consumed_kg, 0) AS booked_kg,
+      COALESCE(e.applied_stock_kg, e.consumed_kg, 0) AS booked_kg,
       COALESCE(e.stage, '') AS stage
     FROM public.inventory_ledger_entries AS e
     WHERE e.entry_kind = 'issue'
       AND e.stock_held = true
-      AND COALESCE(NULLIF(e.applied_stock_kg, 0), e.consumed_kg, 0) > 0
+      AND COALESCE(e.applied_stock_kg, e.consumed_kg, 0) > 0
       AND (
         e.production_record_id = rec.id
         OR (
           NULLIF(pg_catalog.btrim(COALESCE(e.production_record_id, '')), '') IS NULL
-          AND NULLIF(pg_catalog.btrim(COALESCE(rec.order_id, '')), '') IS NOT NULL
-          AND pg_catalog.lower(pg_catalog.btrim(COALESCE(e.order_id, ''))) = pg_catalog.lower(pg_catalog.btrim(rec.order_id))
+          AND rec.id = private.held_issue_target_record_id(e.order_id, e.barcode, e.stage)
         )
       )
       AND NOT (pg_catalog.lower(pg_catalog.btrim(e.barcode)) = ANY(v_seen_roll_codes))
@@ -524,7 +596,7 @@ BEGIN
           v_elem_kg := COALESCE(private.server_check_num(v_elem ->> 'consumedWeightKg'), private.server_check_num(v_elem ->> 'consumedKg'), 0);
           v_elem_code := pg_catalog.lower(pg_catalog.btrim(COALESCE(v_elem ->> 'barcodeId', v_elem ->> 'barcode', '')));
           IF v_elem_code <> '' THEN
-            SELECT COALESCE(NULLIF(e.applied_stock_kg, 0), e.consumed_kg, 0)
+            SELECT COALESCE(e.applied_stock_kg, e.consumed_kg, 0)
               INTO v_held_booked
             FROM public.inventory_ledger_entries AS e
             WHERE e.entry_kind = 'issue'
@@ -534,8 +606,7 @@ BEGIN
                 e.production_record_id = rec.id
                 OR (
                   NULLIF(pg_catalog.btrim(COALESCE(e.production_record_id, '')), '') IS NULL
-                  AND NULLIF(pg_catalog.btrim(COALESCE(rec.order_id, '')), '') IS NOT NULL
-                  AND pg_catalog.lower(pg_catalog.btrim(COALESCE(e.order_id, ''))) = pg_catalog.lower(pg_catalog.btrim(rec.order_id))
+                  AND rec.id = private.held_issue_target_record_id(e.order_id, e.barcode, e.stage)
                 )
               )
             LIMIT 1;
@@ -555,21 +626,20 @@ BEGIN
     END IF;
     FOR v_held_rec IN
       SELECT
-        COALESCE(NULLIF(e.applied_stock_kg, 0), e.consumed_kg, 0) AS booked_kg,
+        COALESCE(e.applied_stock_kg, e.consumed_kg, 0) AS booked_kg,
         e.micron,
         e.width_mm,
         e.film_type
       FROM public.inventory_ledger_entries AS e
       WHERE e.entry_kind = 'issue'
         AND e.stock_held = true
-        AND COALESCE(NULLIF(e.applied_stock_kg, 0), e.consumed_kg, 0) > 0
+        AND COALESCE(e.applied_stock_kg, e.consumed_kg, 0) > 0
         AND (COALESCE(e.stage, '') = '' OR pg_catalog.lower(e.stage) LIKE '%print%')
         AND (
           e.production_record_id = rec.id
           OR (
             NULLIF(pg_catalog.btrim(COALESCE(e.production_record_id, '')), '') IS NULL
-            AND NULLIF(pg_catalog.btrim(COALESCE(rec.order_id, '')), '') IS NOT NULL
-            AND pg_catalog.lower(pg_catalog.btrim(COALESCE(e.order_id, ''))) = pg_catalog.lower(pg_catalog.btrim(rec.order_id))
+            AND rec.id = private.held_issue_target_record_id(e.order_id, e.barcode, e.stage)
           )
         )
         AND NOT (pg_catalog.lower(pg_catalog.btrim(e.barcode)) = ANY(v_seen_roll_codes))
@@ -780,18 +850,22 @@ $$;
 
 REVOKE ALL ON FUNCTION private.evaluate_production_record_flags(text) FROM PUBLIC, anon;
 
--- Refresh already-held records so production_record_flags reflect booked kg immediately on deploy
+-- Refresh already-held records so production_record_flags reflect booked kg immediately on deploy,
+-- including held print_run rows whose production_record_id is NULL.
 DO $$
 DECLARE
   r record;
 BEGIN
   FOR r IN
-    SELECT DISTINCT production_record_id AS id
-    FROM public.inventory_ledger_entries
-    WHERE entry_kind = 'issue'
-      AND stock_held = true
-      AND NULLIF(pg_catalog.btrim(COALESCE(production_record_id, '')), '') IS NOT NULL
+    SELECT DISTINCT COALESCE(
+      NULLIF(pg_catalog.btrim(COALESCE(e.production_record_id, '')), ''),
+      private.held_issue_target_record_id(e.order_id, e.barcode, e.stage)
+    ) AS id
+    FROM public.inventory_ledger_entries AS e
+    WHERE e.entry_kind = 'issue'
+      AND e.stock_held = true
   LOOP
+    CONTINUE WHEN r.id IS NULL;
     BEGIN
       PERFORM private.evaluate_production_record_flags(r.id);
     EXCEPTION WHEN OTHERS THEN

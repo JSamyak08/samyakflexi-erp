@@ -1525,9 +1525,26 @@ test('20261209120000 BE/AR & BG/AX: bare Issued status wording and took-and-retu
 
 test('20261209120000 & 20261209130000 BY(3) & CC: SQL R01 evaluates booked kg on held records including remove-hold (input_rolls_list = [])', async () => {
   const checksSql = fs.readFileSync(serverChecksBookedPath, 'utf8');
-  assert.match(checksSql, /20261203100000/);
-  assert.match(checksSql, /20261209120000/);
+  assert.match(checksSql, /to_regprocedure\('private\.evaluate_production_record_flags\(text\)'\)/);
+  assert.match(checksSql, /attname = 'stock_held'/);
   assert.doesNotMatch(checksSql, /^\s*(BEGIN|COMMIT);/im);
+
+  // CJ(1): Running 120000 and 130000 back to back without inserting 20261209120000 into schema_migrations succeeds
+  const backToBackDb = await createDbWith20261209({ with120000: false, with130000: false });
+  await backToBackDb.exec(`
+    CREATE SCHEMA IF NOT EXISTS supabase_migrations;
+    CREATE TABLE IF NOT EXISTS supabase_migrations.schema_migrations (version text PRIMARY KEY, name text);
+    INSERT INTO supabase_migrations.schema_migrations (version, name) VALUES
+      ('20261204100000', 'pr4_entry_locking_and_cascade_corrections'),
+      ('20261209090000', 'stop_bal_roll_rehome'),
+      ('20261209100000', 'allow_bal_cross_order_reuse');
+  `);
+  // Before 120000 creates stock_held, 130000 raises on missing stock_held column
+  await assert.rejects(() => backToBackDb.exec(checksSql), (err) => /stock_held/.test(String(err?.message)));
+  // Apply 120000 then immediately 130000 with NO 20261209120000 schema_migrations row -> succeeds
+  await backToBackDb.exec(fs.readFileSync(ownerGuardEditPath, 'utf8'));
+  await backToBackDb.exec(checksSql);
+  await backToBackDb.close();
 
   const db = await createDbWith20261209();
   await seedReusedConsumedPair(db, 'SC1');
@@ -1570,9 +1587,9 @@ test('20261209120000 & 20261209130000 BY(3) & CC: SQL R01 evaluates booked kg on
   await db.close();
 });
 
-test('20261209120000 CA: after B returns -BAL, an unrelated re-save of held A (100-hold and remove-hold) clears stale hold metadata while preserving booked 40 kg', async () => {
+test('20261209120000 CA & CH(2)-(4): after B returns -BAL, 100-hold/set-0/remove-hold re-saves via record trigger clear stale hold without re-holding on next save', async () => {
   const db = await createDbWith20261209();
-  // Case 1: 100-hold -> B returns -BAL -> A re-saves unrelated field (e.g. sfgConsumptions / materials_list)
+  // Case 1 (100-hold): re-save #1 clears hold; CH(2) re-save #2 with unchanged 100 must NOT re-hold or write a 2nd audit row
   await seedReusedConsumedPair(db, 'CA1');
   await db.exec(`
     UPDATE public.production_records
@@ -1581,32 +1598,56 @@ test('20261209120000 CA: after B returns -BAL, an unrelated re-save of held A (1
     UPDATE public.production_records SET input_rolls_list = '[]'::jsonb WHERE id = 'PR-ORD-CA1-B';
   `);
   const stockBeforeCa1 = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-CA1'`)).rows[0].stock_qty_kg);
+  const auditsBeforeResave2 = (await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-CA1-A'`)).rows[0].n;
   await db.exec(`
     UPDATE public.production_records
     SET process_logs = '{"sfgConsumptions":[],"outputRolls":[{"rollNo":1,"barcodeId":"SFG-CA1","netWeightKg":38}]}'::jsonb,
         materials_list = '[{"itemId":"INK-CA1","itemName":"Blue Ink CA1","category":"Inks","netConsumedQtyKg":1}]'::jsonb
     WHERE id = 'PR-ORD-CA1-A';
   `);
-  const ledgerCa1 = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held, held_kg, held_requested_kg, held_by_order FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-CA1-A' AND entry_kind = 'issue' AND barcode = 'RM-CA1-R1'`);
+  const ledgerCa1 = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held, held_kg, held_requested_kg, held_by_order, resolved_hold_requested_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-CA1-A' AND entry_kind = 'issue' AND barcode = 'RM-CA1-R1'`);
   assert.equal(ledgerCa1.rows[0].stock_held, false);
   assert.equal(ledgerCa1.rows[0].held_kg, null);
   assert.equal(ledgerCa1.rows[0].held_requested_kg, null);
   assert.equal(ledgerCa1.rows[0].held_by_order, null);
+  assert.equal(Number(ledgerCa1.rows[0].resolved_hold_requested_kg), 100);
   assert.equal(Number(ledgerCa1.rows[0].consumed_kg), 40);
   assert.equal(Number(ledgerCa1.rows[0].applied_stock_kg), 40);
   assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-CA1'`)).rows[0].stock_qty_kg), stockBeforeCa1);
 
-  // Case 2: remove/0 hold -> B returns -BAL -> re-realizing clears hold while keeping booked 40 kg
+  // CH(2): Second re-save of A with unchanged 100 while B's -BAL is still In Stock (RM) -> stays unheld, 0 new audits, booked 40 kg
+  await db.exec(`
+    UPDATE public.production_records
+    SET materials_list = '[{"itemId":"INK-CA1","itemName":"Blue Ink CA1","category":"Inks","netConsumedQtyKg":2}]'::jsonb
+    WHERE id = 'PR-ORD-CA1-A';
+  `);
+  const ledgerCa1After2 = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held, held_kg, held_by_order FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-CA1-A' AND entry_kind = 'issue' AND barcode = 'RM-CA1-R1'`);
+  assert.equal(ledgerCa1After2.rows[0].stock_held, false);
+  assert.equal(ledgerCa1After2.rows[0].held_kg, null);
+  assert.equal(ledgerCa1After2.rows[0].held_by_order, null);
+  assert.equal(Number(ledgerCa1After2.rows[0].consumed_kg), 40);
+  assert.equal(Number(ledgerCa1After2.rows[0].applied_stock_kg), 40);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-CA1'`)).rows[0].stock_qty_kg), stockBeforeCa1);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-CA1-A'`)).rows[0].n, auditsBeforeResave2);
+
+  // Case 2 (CH(3)): Set-0 hold re-save through record trigger BEFORE B returns stays held; AFTER B returns clears hold with booked 40 kg
   await seedReusedConsumedPair(db, 'CA2');
   await db.exec(`
     UPDATE public.production_records SET input_rolls_list = '[{"barcodeId":"RM-CA2-R1","itemId":"ITEM-CA2","consumedWeightKg":0,"initialWeightKg":100}]'::jsonb WHERE id = 'PR-ORD-CA2-A';
-    UPDATE public.production_records SET input_rolls_list = '[]'::jsonb WHERE id = 'PR-ORD-CA2-B';
+    -- While B still holds -BAL, trigger re-save keeps hold active with 0 duplicate audits
+    UPDATE public.production_records SET materials_list = '[{"itemId":"INK-CA2","itemName":"Blue Ink CA2","category":"Inks","netConsumedQtyKg":1}]'::jsonb WHERE id = 'PR-ORD-CA2-A';
   `);
+  const heldWhileBBusy = await db.query(`SELECT stock_held, consumed_kg, held_by_order FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-CA2-A' AND entry_kind = 'issue'`);
+  assert.equal(heldWhileBBusy.rows[0].stock_held, true);
+  assert.equal(Number(heldWhileBBusy.rows[0].consumed_kg), 40);
+
+  await db.exec(`UPDATE public.production_records SET input_rolls_list = '[]'::jsonb WHERE id = 'PR-ORD-CA2-B';`);
   const stockBeforeCa2 = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-CA2'`)).rows[0].stock_qty_kg);
+  const auditsCa2Before = (await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-CA2-A'`)).rows[0].n;
   await db.exec(`
-    SELECT private.realize_roll_issue(id)
-    FROM public.inventory_ledger_entries
-    WHERE production_record_id = 'PR-ORD-CA2-A' AND entry_kind = 'issue' AND barcode = 'RM-CA2-R1';
+    UPDATE public.production_records
+    SET materials_list = '[{"itemId":"INK-CA2","itemName":"Blue Ink CA2","category":"Inks","netConsumedQtyKg":2}]'::jsonb
+    WHERE id = 'PR-ORD-CA2-A';
   `);
   const ledgerCa2 = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held, held_kg, held_by_order FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-CA2-A' AND entry_kind = 'issue' AND barcode = 'RM-CA2-R1'`);
   assert.equal(ledgerCa2.rows[0].stock_held, false);
@@ -1615,6 +1656,108 @@ test('20261209120000 CA: after B returns -BAL, an unrelated re-save of held A (1
   assert.equal(Number(ledgerCa2.rows[0].consumed_kg), 40);
   assert.equal(Number(ledgerCa2.rows[0].applied_stock_kg), 40);
   assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-CA2'`)).rows[0].stock_qty_kg), stockBeforeCa2);
+
+  // Case 3 (CH(3)): Remove-hold re-save through record trigger (never calling realize_roll_issue directly) clears hold once B returns
+  await seedReusedConsumedPair(db, 'CA3');
+  await db.exec(`
+    UPDATE public.production_records SET input_rolls_list = '[]'::jsonb WHERE id = 'PR-ORD-CA3-A';
+    UPDATE public.production_records SET input_rolls_list = '[]'::jsonb WHERE id = 'PR-ORD-CA3-B';
+  `);
+  const stockBeforeCa3 = Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-CA3'`)).rows[0].stock_qty_kg);
+  await db.exec(`
+    UPDATE public.production_records
+    SET materials_list = '[{"itemId":"INK-CA3","itemName":"Blue Ink CA3","category":"Inks","netConsumedQtyKg":1}]'::jsonb
+    WHERE id = 'PR-ORD-CA3-A';
+    UPDATE public.production_records
+    SET materials_list = '[{"itemId":"INK-CA3","itemName":"Blue Ink CA3","category":"Inks","netConsumedQtyKg":2}]'::jsonb
+    WHERE id = 'PR-ORD-CA3-A';
+  `);
+  const ledgerCa3 = await db.query(`SELECT consumed_kg, applied_stock_kg, stock_held, held_kg, held_by_order FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-CA3-A' AND entry_kind = 'issue'`);
+  assert.equal(ledgerCa3.rows[0].stock_held, false);
+  assert.equal(ledgerCa3.rows[0].held_kg, null);
+  assert.equal(Number(ledgerCa3.rows[0].consumed_kg), 40);
+  assert.equal(Number(ledgerCa3.rows[0].applied_stock_kg), 40);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-CA3'`)).rows[0].stock_qty_kg), stockBeforeCa3);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-CA2-A'`)).rows[0].n, auditsCa2Before);
+  await db.close();
+});
+
+test('20261209130000 CJ(2)-(4): applied_stock_kg=0, NULL production_record_id single-record match/refresh, and unbarcoded set-0 materials_list adjustment', async () => {
+  const db = await createDbWith20261209();
+  const checksSql = fs.readFileSync(serverChecksBookedPath, 'utf8');
+  await db.exec(`
+    INSERT INTO public.system_settings (setting_key, setting_value) VALUES
+      ('wastage_allowances', '{"printing":{"default":6,"reverse":6,"surface":6}}')
+    ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value;
+  `);
+
+  // CJ(4): set-0 hold with unbarcoded materials_list line (netConsumedQtyKg: 0) adjusts to booked 40 kg (4 / 40 = 10% -> fail)
+  await seedReusedConsumedPair(db, 'CJ4');
+  await db.exec(`
+    UPDATE public.production_records
+    SET qty_printing = 36,
+        printing_plain_setting_wastage_kg = 2,
+        printing_wastage_kg = 2,
+        gross_production_kg = 36,
+        total_wastage_kg = 4,
+        input_rolls_list = '[{"barcodeId":"RM-CJ4-R1","itemId":"ITEM-CJ4","consumedWeightKg":0,"initialWeightKg":100}]'::jsonb,
+        materials_list = '[{"stockItemId":"ITEM-CJ4","itemName":"METPET 12 900","netConsumedQtyKg":0}]'::jsonb
+    WHERE id = 'PR-ORD-CJ4-A';
+  `);
+  const flagsCj4 = (await db.query(`SELECT flags FROM public.production_record_flags WHERE record_id = 'PR-ORD-CJ4-A'`)).rows[0].flags.find((f) => f.code === 'R01');
+  assert.equal(flagsCj4.status, 'fail');
+  assert.match(flagsCj4.message, /10(\.00)?%/);
+
+  // CJ(2) & CJ(3): NULL production_record_id held issue matches ONLY the single posting record (not sibling record) and refreshes on migration run
+  await db.exec(`
+    INSERT INTO public.inventory (id, item_code, item_name, category, stock_qty_kg) VALUES
+      ('ITEM-CJ3', 'PET-12-800-CJ3', 'PET 12 800 CJ3', 'Raw Material (RM)', 500);
+    INSERT INTO public.orders (id, job_name, client_name, order_qty_kg, status) VALUES
+      ('ORD-CJ3', 'Null Rec Job', 'Client CJ3', 500, 'In Production');
+    INSERT INTO public.production_records (
+      id, order_id, job_name, stages, status, qty_printing, printing_wastage_kg, input_rolls_list, process_logs
+    ) VALUES
+      ('PR-ORD-CJ3-LAM', 'ORD-CJ3', 'Null Rec Job', '["Lamination"]'::jsonb, 'Filled by Plant Manager', 0, 4, '[]'::jsonb, '{"outputRolls":[]}'::jsonb),
+      ('PR-ORD-CJ3-PRN', 'ORD-CJ3', 'Null Rec Job', '["Printing"]'::jsonb, 'Filled by Plant Manager', 36, 4, '[{"barcodeId":"RM-CJ3-R1","itemId":"ITEM-CJ3","consumedWeightKg":100,"initialWeightKg":100}]'::jsonb, '{"outputRolls":[]}'::jsonb);
+    -- Replace issue row with NULL production_record_id & held applied_stock_kg = 40 (and verify sibling LAM is NOT matched)
+    DELETE FROM public.inventory_ledger_entries WHERE order_id = 'ORD-CJ3' AND entry_kind = 'issue';
+    INSERT INTO public.inventory_ledger_entries (
+      id, entry_kind, scope_key, stage, barcode, stock_item_id, order_id, production_record_id,
+      qty_kg, consumed_kg, applied_stock_kg, stock_held, held_kg, held_requested_kg, held_by_order
+    ) VALUES (
+      'roll-issue:ord:ORD-CJ3:rm-cj3-r1', 'issue', 'ord:ORD-CJ3', 'Printing', 'RM-CJ3-R1', 'ITEM-CJ3', 'ORD-CJ3', NULL,
+      100, 40, 40, true, 60, 100, 'ORD-OTHER'
+    );
+    -- Also test CJ(2): applied_stock_kg = 0 with consumed_kg = 40 -> booked = 0 (cannot calculate weight wastage)
+    INSERT INTO public.orders (id, job_name, client_name, order_qty_kg, status) VALUES
+      ('ORD-CJ2', 'Zero Booked Job', 'Client CJ2', 500, 'In Production');
+    INSERT INTO public.production_records (
+      id, order_id, job_name, stages, status, qty_printing, printing_wastage_kg, input_rolls_list, process_logs
+    ) VALUES (
+      'PR-ORD-CJ2', 'ORD-CJ2', 'Zero Booked Job', '["Printing"]'::jsonb, 'Filled by Plant Manager', 36, 4,
+      '[{"barcodeId":"RM-CJ2-R1","itemId":"ITEM-CJ3","consumedWeightKg":100}]'::jsonb, '{"outputRolls":[]}'::jsonb
+    );
+    DELETE FROM public.inventory_ledger_entries WHERE order_id = 'ORD-CJ2' AND entry_kind = 'issue';
+    INSERT INTO public.inventory_ledger_entries (
+      id, entry_kind, scope_key, stage, barcode, stock_item_id, order_id, production_record_id,
+      qty_kg, consumed_kg, applied_stock_kg, stock_held, held_kg, held_requested_kg, held_by_order
+    ) VALUES (
+      'roll-issue:ord:ORD-CJ2:rm-cj2-r1', 'issue', 'ord:ORD-CJ2', 'Printing', 'RM-CJ2-R1', 'ITEM-CJ3', 'ORD-CJ2', 'PR-ORD-CJ2',
+      40, 40, 0, true, 40, 0, 'ORD-OTHER'
+    );
+  `);
+  // Re-run 130000 migration so its refresh loop updates NULL-production_record_id held rows automatically
+  await db.exec(checksSql);
+  const cj3PrnR01 = (await db.query(`SELECT flags FROM public.production_record_flags WHERE record_id = 'PR-ORD-CJ3-PRN'`)).rows[0].flags.find((f) => f.code === 'R01');
+  const cj3LamR01 = (await db.query(`SELECT flags FROM public.production_record_flags WHERE record_id = 'PR-ORD-CJ3-LAM'`)).rows[0].flags.find((f) => f.code === 'R01');
+  assert.equal(cj3PrnR01.status, 'fail');
+  assert.match(cj3PrnR01.message, /10(\.00)?%/);
+  assert.equal(cj3LamR01.status, 'na');
+  assert.match(cj3LamR01.message, /cannot be calculated/);
+
+  const cj2R01 = (await db.query(`SELECT flags FROM public.production_record_flags WHERE record_id = 'PR-ORD-CJ2'`)).rows[0].flags.find((f) => f.code === 'R01');
+  assert.equal(cj2R01.status, 'na');
+  assert.match(cj2R01.message, /cannot be calculated/);
   await db.close();
 });
 

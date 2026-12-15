@@ -10,8 +10,10 @@ import {
   resolveInputRollConsumption,
   rollLedgerJobLink,
   rollLedgerTransactions,
+  summarizeDisplayedParentRollLedger,
   summarizeParentRollLedger
 } from '../src/utils/rollLedger.js';
+import { fetchInventoryRollsByBarcodesMinimal } from '../src/services/rollBarcodeLookup.js';
 import { describeSubstrateAnalysis } from '../src/utils/productionRecordQuality.js';
 import { buildYieldReconciliation } from '../src/utils/yieldReconciliation.js';
 import { buildJobFlowReport } from '../src/utils/jobFlowReport.js';
@@ -774,4 +776,208 @@ test('BZ: remove or set-0 hold with 40 kg booked shows exact hold note "40 kg he
   );
   assert.equal(matLine.outwardQtyKg, 40);
   assert.equal(matLine.holdNote, '40 kg held, used by ORD-B');
+});
+
+test('CH(1) & CH(4): after CA clears stock_held, screens show ledger booked 40 kg (not 100) with no holdNote and keep materials line', () => {
+  const clearedEntries = [
+    mapRollLedgerRow({
+      id: 'issue-ch1',
+      entry_kind: 'issue',
+      barcode: 'RM-CH1-R1',
+      balance_barcode: 'RM-CH1-R1-BAL',
+      stock_item_id: 'ITEM-CH1',
+      item_name: 'PET 12 800',
+      film_type: 'PET',
+      micron: 12,
+      width_mm: 800,
+      purchase_rate: 200,
+      qty_kg: 100,
+      initial_kg: 100,
+      consumed_kg: 40,
+      applied_stock_kg: 40,
+      stock_held: false,
+      held_kg: null,
+      held_requested_kg: null,
+      held_by_order: null,
+      order_id: 'ORD-CH1-A',
+      production_record_id: 'PR-ORD-CH1-A',
+      stage: 'Printing',
+      occurred_at: '2026-12-09T11:00:00.000Z'
+    })
+  ];
+  const returnedRolls = [
+    { barcodeId: 'RM-CH1-R1-BAL', orderId: 'ORD-CH1-B', status: 'In Stock (RM)', availableWeightKg: 60, netWeightKg: 60 }
+  ];
+
+  // 1) Record still carries 100 in inputRollsList & materialsList after hold cleared
+  const rawRecord = {
+    id: 'PR-ORD-CH1-A',
+    orderId: 'ORD-CH1-A',
+    jobName: 'Job CH1',
+    printedOutputKg: 36,
+    qtyPrinting: 36,
+    printingPlainSettingWastageKg: 2,
+    printingWastageKg: 2,
+    totalMaterialCostRs: 20000,
+    finalProductionCostRs: 21000,
+    inputRollsList: [{ barcodeId: 'RM-CH1-R1', filmType: 'PET', micron: 12, widthMm: 800, initialWeightKg: 100, consumedWeightKg: 100 }],
+    materialsList: [{ id: 'm1', barcode: 'RM-CH1-R1', stockItemId: 'ITEM-CH1', netConsumedQtyKg: 100, unitPricePerKg: 200, totalMaterialCost: 20000 }]
+  };
+  const adjusted = applyLedgerHoldToRecord(rawRecord, { ledgerEntries: clearedEntries, inventoryRolls: returnedRolls });
+  assert.equal(adjusted.inputRollsList[0].consumedWeightKg, 40);
+  assert.equal(adjusted.inputRollsList[0].holdNote, undefined);
+  assert.equal(adjusted.materialsList[0].netConsumedQtyKg, 40);
+  assert.equal(adjusted.materialsList[0].totalMaterialCost, 8000);
+  assert.equal(adjusted.materialsList[0].holdNote, undefined);
+  assert.equal(describeSubstrateAnalysis({ record: rawRecord, ledgerEntries: clearedEntries, inventoryRolls: returnedRolls }).inputKg, 40);
+  assert.equal(buildYieldReconciliation({ targetRecord: rawRecord, ledgerEntries: clearedEntries, inventoryRolls: returnedRolls }).totalInputConsumedKg, 40);
+  const flow = buildJobFlowReport({ record: rawRecord, ledgerEntries: clearedEntries, inventoryRolls: returnedRolls });
+  assert.equal(flow.stages[0].inputKg, 40);
+  assert.equal(flow.stages[0].inputRolls[0].consKg, 40);
+  assert.equal(flow.stages[0].inputRolls[0].holdNote, '');
+  const r01 = evaluateServerValidationRules({ record: rawRecord, ledgerEntries: clearedEntries, inventoryRolls: returnedRolls, wastageAllowances: { printing: 6 } }).flags.find((f) => f.code === 'R01');
+  assert.equal(r01.actual, '10%');
+
+  const matUsageLine = buildMaterialUsageLedgerLine(
+    rawRecord.materialsList[0],
+    rawRecord,
+    { ledgerEntries: clearedEntries, inventoryRolls: returnedRolls, unitStr: 'kg', rate: 200 }
+  );
+  assert.equal(matUsageLine.outwardQtyKg, 40);
+  assert.equal(matUsageLine.holdNote, '');
+
+  // 2) After remove-hold cleared (inputRollsList = [], materialsList = []), A still shows 40 kg, keeps materials line, with no hold note
+  const removedCleared = applyLedgerHoldToRecord(
+    { id: 'PR-ORD-CH1-A', orderId: 'ORD-CH1-A', inputRollsList: [], materialsList: [] },
+    { ledgerEntries: clearedEntries, inventoryRolls: returnedRolls }
+  );
+  assert.equal(removedCleared.inputRollsList.length, 1);
+  assert.equal(removedCleared.inputRollsList[0].consumedWeightKg, 40);
+  assert.equal(removedCleared.inputRollsList[0].holdNote, undefined);
+  assert.equal(removedCleared.materialsList.length, 1);
+  assert.equal(removedCleared.materialsList[0].netConsumedQtyKg, 40);
+  assert.equal(removedCleared.materialsList[0].totalMaterialCost, 8000);
+  assert.equal(removedCleared.materialsList[0].holdNote, undefined);
+});
+
+test('CI: BX gapNote checks current owner (or latest transfer target when blank), never any old transfer row', () => {
+  const receiptEntry = mapRollLedgerRow({
+    id: 'ret-ci',
+    entry_kind: 'balance_receipt',
+    barcode: 'RM-CI-R1-BAL',
+    parent_barcode: 'RM-CI-R1',
+    qty_kg: 55,
+    balance_kg: 55,
+    order_id: 'ORD-A',
+    production_record_id: 'PR-ORD-A',
+    occurred_at: '2026-12-09T08:00:00.000Z'
+  });
+  const xferToB = mapRollLedgerRow({
+    id: 'xfer-1',
+    entry_kind: 'roll_transfer',
+    barcode: 'RM-CI-R1-BAL',
+    order_id: 'ORD-B',
+    qty_kg: 60,
+    record_payload: { fromOrderId: 'ORD-A', toOrderId: 'ORD-B' },
+    occurred_at: '2026-12-09T09:00:00.000Z'
+  });
+  const xferBackToA = mapRollLedgerRow({
+    id: 'xfer-2',
+    entry_kind: 'roll_transfer',
+    barcode: 'RM-CI-R1-BAL',
+    order_id: 'ORD-A',
+    qty_kg: 60,
+    record_payload: { fromOrderId: 'ORD-B', toOrderId: 'ORD-A' },
+    occurred_at: '2026-12-09T10:00:00.000Z'
+  });
+
+  // 1) Transferred back to A (owner = ORD-A): no gap note despite xfer-1 in history
+  const ownerARoll = [{ barcodeId: 'RM-CI-R1-BAL', orderId: 'ORD-A', status: 'In Stock (RM)', availableWeightKg: 60, netWeightKg: 60 }];
+  assert.equal(
+    resolveInputRollConsumption({ barcodeId: 'RM-CI-R1', consumedWeightKg: 45 }, { recordId: 'PR-ORD-A', orderId: 'ORD-A', ledgerEntries: [receiptEntry, xferToB, xferBackToA], inventoryRolls: ownerARoll }).gapNote,
+    ''
+  );
+
+  // 2) Blank owner on -BAL decides from latest transfer target: back to ORD-A -> '', still ORD-B -> gapNote
+  const blankOwnerRoll = [{ barcodeId: 'RM-CI-R1-BAL', orderId: null, status: 'In Stock (RM)', availableWeightKg: 60, netWeightKg: 60 }];
+  assert.equal(
+    resolveInputRollConsumption({ barcodeId: 'RM-CI-R1', consumedWeightKg: 45 }, { recordId: 'PR-ORD-A', orderId: 'ORD-A', ledgerEntries: [receiptEntry, xferToB, xferBackToA], inventoryRolls: blankOwnerRoll }).gapNote,
+    ''
+  );
+  assert.equal(
+    resolveInputRollConsumption({ barcodeId: 'RM-CI-R1', consumedWeightKg: 45 }, { recordId: 'PR-ORD-A', orderId: 'ORD-A', ledgerEntries: [receiptEntry, xferToB], inventoryRolls: blankOwnerRoll }).gapNote,
+    'Balance receipt 55 kg vs balance roll 60 kg (5 kg gap)'
+  );
+});
+
+test('CJ(2) JS: held row with explicit applied_stock_kg = 0 reports bookedKg = 0 instead of consumed_kg', () => {
+  const entries = [
+    mapRollLedgerRow({
+      id: 'issue-cj2',
+      entry_kind: 'issue',
+      barcode: 'RM-CJ2-R1',
+      qty_kg: 40,
+      consumed_kg: 40,
+      applied_stock_kg: 0,
+      stock_held: true,
+      held_kg: 40,
+      held_requested_kg: 0,
+      held_by_order: 'ORD-B',
+      order_id: 'ORD-A',
+      production_record_id: 'PR-ORD-CJ2'
+    })
+  ];
+  const resolved = resolveInputRollConsumption(
+    { barcodeId: 'RM-CJ2-R1', consumedWeightKg: 0 },
+    { recordId: 'PR-ORD-CJ2', orderId: 'ORD-A', ledgerEntries: entries, inventoryRolls: [] }
+  );
+  assert.equal(resolved.bookedKg, 0);
+  const summary = summarizeParentRollLedger(entries, []);
+  assert.equal(summary[0].totalConsumedKg, 0);
+  const tx = rollLedgerTransactions(entries, []).find((l) => l.txId === 'issue-cj2');
+  assert.equal(tx.consumedKg, 0);
+});
+
+test('CK: summarizeDisplayedParentRollLedger limits Parent Roll Totals to parents present in displayed ledger lines', () => {
+  const entries = [
+    mapRollLedgerRow({ id: 'iss-p1', entry_kind: 'issue', barcode: 'RM-P1', qty_kg: 100, initial_kg: 100, consumed_kg: 40, applied_stock_kg: 40, order_id: 'ORD-1', production_record_id: 'PR-1' }),
+    mapRollLedgerRow({ id: 'iss-p1-b', entry_kind: 'issue', barcode: 'RM-P1-BAL', qty_kg: 60, initial_kg: 60, consumed_kg: 60, applied_stock_kg: 60, order_id: 'ORD-2', production_record_id: 'PR-2' }),
+    mapRollLedgerRow({ id: 'iss-p2', entry_kind: 'issue', barcode: 'RM-P2', qty_kg: 80, initial_kg: 80, consumed_kg: 50, applied_stock_kg: 50, order_id: 'ORD-3', production_record_id: 'PR-3' })
+  ];
+  const rolls = [
+    { barcodeId: 'RM-P1', netWeightKg: 100 },
+    { barcodeId: 'RM-P2', netWeightKg: 80 }
+  ];
+  const filtered = summarizeDisplayedParentRollLedger(entries, rolls, [{ barcode: 'RM-P1-BAL' }]);
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].parentBarcode, 'RM-P1');
+  assert.equal(filtered[0].totalConsumedKg, 100);
+  assert.deepEqual(summarizeDisplayedParentRollLedger(entries, rolls, []), []);
+});
+
+test('CL: fetchInventoryRollsByBarcodesMinimal logs [Supabase Sync Error] inventory_rolls and rethrows original error', async () => {
+  const postgrestErr = Object.assign(new Error('column does not exist'), { code: '42703', details: 'bad col' });
+  const failingClient = {
+    from: () => ({
+      select: () => ({
+        in: () => ({
+          order: async () => ({ data: null, error: postgrestErr })
+        })
+      })
+    })
+  };
+  const logged = [];
+  const origErr = console.error;
+  console.error = (...args) => logged.push(args);
+  try {
+    await assert.rejects(
+      () => fetchInventoryRollsByBarcodesMinimal(['RM-1'], { client: failingClient }),
+      (err) => err === postgrestErr && err.code === '42703'
+    );
+    assert.equal(logged.length, 1);
+    assert.equal(logged[0][0], '[Supabase Sync Error] inventory_rolls:');
+    assert.equal(logged[0][1], postgrestErr);
+  } finally {
+    console.error = origErr;
+  }
 });

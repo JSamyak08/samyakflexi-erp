@@ -1,3 +1,5 @@
+import * as Sentry from '@sentry/react';
+
 /**
  * A save or delete that is not awaited by the screen must still be visible
  * and must be sent to Sentry. Callers pass toast: false when they already
@@ -60,15 +62,13 @@ export function reportBackgroundFailure(error, context, hooks = {}) {
     hooks.capture(err, extra);
     return err;
   }
-  import('@sentry/react')
-    .then((Sentry) => {
-      if (typeof Sentry.captureException === 'function') {
-        Sentry.captureException(err, { extra });
-      }
-    })
-    .catch((sentryError) => {
-      console.error('Sentry did not receive a background save failure', sentryError);
-    });
+  try {
+    if (typeof Sentry?.captureException === 'function') {
+      Sentry.captureException(err, { extra });
+    }
+  } catch (sentryError) {
+    console.error('Sentry did not receive a background save failure', sentryError);
+  }
   return err;
 }
 

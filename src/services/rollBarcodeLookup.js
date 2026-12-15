@@ -32,7 +32,8 @@ export async function fetchInventoryRollsByBarcodesMinimal(barcodes = [], { clie
       .in('barcode_id', batch)
       .order('barcode_id', { ascending: true });
     if (error) {
-      throw new Error(`Failed loading inventory_rolls by barcodes: ${error.message || error}`);
+      console.error('[Supabase Sync Error] inventory_rolls:', error);
+      throw error;
     }
     if (Array.isArray(data)) rows.push(...data);
   }

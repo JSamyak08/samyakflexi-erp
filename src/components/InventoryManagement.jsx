@@ -82,7 +82,7 @@ import { selectOverdueGrns, sendQcOverdueAlert } from '../services/qcEscalationD
 import { sanitizeInventoryItem, sanitizeGRN, formatFilmItemName, allocateGrnNumber, allocateOrderIdFromServer, loadDeletedBarcodes, findDeletedBarcodeHits, previewInventoryItemDelete, deleteInwardQcInspection, setInventoryRollAvailability, fetchHistoricalInventoryRolls, fetchInventoryRollsByBarcodes, findBarcodeConflictsInDatabase, formatBarcodeConflictMessage, generateFreshDatabaseBarcode, resolveMissingInventoryRolls } from '../services/supabaseDataService';
 import { HISTORICAL_INVENTORY_ROLL_STATUSES } from '../utils/inventoryRollStatuses';
 import { grnInwardLedgerEntries, ledgerLineMatchesSearch, ledgerRowLink, ledgerRowRate, ledgerSearchText, rollBelongsOnItemLedger } from '../services/inventoryLedgerMatch';
-import { buildMaterialUsageLedgerLine, formatLedgerKg, ledgerRollMeters, mapRollLedgerRow, materialCoveredByRollLedger, rollLedgerTransactions, summarizeParentRollLedger } from '../utils/rollLedger';
+import { buildMaterialUsageLedgerLine, formatLedgerKg, ledgerRollMeters, mapRollLedgerRow, materialCoveredByRollLedger, rollLedgerTransactions, summarizeDisplayedParentRollLedger } from '../utils/rollLedger';
 import { isInventoryItemActive } from '../services/inventoryArchive';
 import { deletedBarcodeMessage, findRetiredBarcode, isRetiredBarcode } from '../utils/barcodeRegistry';
 import {
@@ -11618,7 +11618,6 @@ export default function InventoryManagement({
         const jobUsageLines = [];
         // posted roll issues are appended after the material loop below
         const postedRollLines = rollLedgerTransactions(rollLedgerEntries, inventoryRolls);
-        const parentRollSummaries = summarizeParentRollLedger(rollLedgerEntries, inventoryRolls);
         const postedIssues = postedRollLines.filter((line) => line.category === 'usage');
         const postedReturns = postedRollLines.filter((line) => line.category === 'inward');
         const postedTransfers = postedRollLines.filter((line) => line.category === 'transfer');
@@ -11915,6 +11914,7 @@ export default function InventoryManagement({
             subItems: ledgerSource.subItems
           });
         });
+        const parentRollSummaries = summarizeDisplayedParentRollLedger(rollLedgerEntries, inventoryRolls, displayLines);
         const ledgerQueryText = ledgerSearchText(ledgerSearchTerm);
 
         const paginatedLedgerItems = displayLines.slice((ledgerCurrentPage - 1) * ledgerPageSize, ledgerCurrentPage * ledgerPageSize);
