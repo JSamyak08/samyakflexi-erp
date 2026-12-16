@@ -1178,4 +1178,34 @@ test('CX: 100-hold and set-0 hold (while held and after CA clear) with empty mat
     }
   );
   assert.deepEqual(plainRec.materialsList, []);
+
+  // 6) CZ-b: Record already having a barcoded or unbarcoded materials line for the roll does not get a duplicate line
+  const active100Entries = mkEntry({ stock_held: true, held_kg: 60, held_requested_kg: 100, resolved_hold_requested_kg: null, held_by_order: 'ORD-CX-B' });
+  const existingBarcoded = applyLedgerHoldToRecord(
+    {
+      id: 'PR-CX',
+      orderId: 'ORD-CX',
+      inputRollsList: [{ barcodeId: 'RM-CX-R1', consumedWeightKg: 100 }],
+      materialsList: [{ barcode: 'RM-CX-R1', stockItemId: 'IT', netConsumedQtyKg: 40 }]
+    },
+    { ledgerEntries: active100Entries, inventoryRolls: [] }
+  );
+  assert.equal(existingBarcoded.inputRollsList.length, 1);
+  assert.equal(existingBarcoded.materialsList.length, 1);
+  assert.equal(existingBarcoded.materialsList[0].netConsumedQtyKg, 40);
+  assert.equal(existingBarcoded.materialsList[0].holdNote, '60 kg held, used by ORD-CX-B');
+  assert.equal(existingBarcoded.materialsList.some((m) => m.heldFromRemovedInput), false);
+
+  const existingUnbarcoded = applyLedgerHoldToRecord(
+    {
+      id: 'PR-CX',
+      orderId: 'ORD-CX',
+      inputRollsList: [{ barcodeId: 'RM-CX-R1', consumedWeightKg: 100 }],
+      materialsList: [{ stockItemId: 'ITEM-CX', itemId: 'ITEM-CX', netConsumedQtyKg: 40 }]
+    },
+    { ledgerEntries: active100Entries, inventoryRolls: [] }
+  );
+  assert.equal(existingUnbarcoded.inputRollsList.length, 1);
+  assert.equal(existingUnbarcoded.materialsList.length, 1);
+  assert.equal(existingUnbarcoded.materialsList[0].netConsumedQtyKg, 40);
 });

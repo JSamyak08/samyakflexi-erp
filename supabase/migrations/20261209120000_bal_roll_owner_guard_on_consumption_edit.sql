@@ -543,9 +543,14 @@ BEGIN
           USING ERRCODE = '42501';
       END IF;
       -- AG & BK: Non-admin partial->full when another order owns or used -BAL keeps booked consumed_kg,
-      -- stores held_kg + held_by_order, and leaves stock & B roll/receipt untouched
+      -- stores held_kg + held_by_order, and leaves stock & B roll/receipt untouched.
+      -- CZ: When held_delta = 0 (e.g., input roll removed while barcoded materials line kept same kg with no initial),
+      -- leave the ledger row untouched without creating a 0 kg hold or audit row.
       IF NOT is_admin_correction AND bal_held_by_other THEN
         held_delta := private.round_kg(ABS(chosen_consumed - old_applied));
+        IF held_delta = 0 THEN
+          RETURN;
+        END IF;
         UPDATE public.inventory_ledger_entries
         SET consumed_kg = old_applied,
             initial_kg = chosen_initial,
@@ -592,9 +597,12 @@ BEGIN
           USING ERRCODE = '42501';
       ELSIF is_admin_correction AND bal_any_protected THEN
         -- BB/AI: Admin partial->full keeps receipt & -BAL untouched and holds extra stock so already-used -BAL is not double-booked
+        next_held_kg := private.round_kg(ABS(chosen_consumed - old_applied));
+        IF next_held_kg = 0 THEN
+          RETURN;
+        END IF;
         bal_reused := true;
         hold_stock_for_admin := true;
-        next_held_kg := private.round_kg(ABS(chosen_consumed - old_applied));
         next_held_requested := chosen_consumed;
         next_held_by_order := COALESCE(bal_other_order, entry.order_id, 'later stage');
       END IF;

@@ -2056,3 +2056,80 @@ test('20261209120000 CR: Admin Correct Entry 40->45 and 45->35 after R1b skipped
   assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-CR-A' AND module = 'Production Records'`)).rows[0].n, 2);
   await db.close();
 });
+
+test('CZ: removing input roll while same barcode stays in materials_list at same kg does not create a 0 kg hold', async () => {
+  const db = await createDbWith20261209();
+  await db.exec(`
+    INSERT INTO public.inventory (id, item_code, item_name, category, stock_qty_kg) VALUES
+      ('ITEM-K7', 'PET-12-800-K7', 'PET 12 800 K7', 'Raw Material (RM)', 1000);
+    INSERT INTO public.orders (id, job_name, client_name, order_qty_kg, status) VALUES
+      ('ORD-K7A', 'Job K7 A', 'Client K7A', 500, 'In Production'),
+      ('ORD-WB', 'Job K7 B', 'Client WB', 500, 'In Production');
+    INSERT INTO public.inventory_rolls (
+      barcode_id, barcode, roll_type, item_id, item_name, category,
+      film_type, micron, width_mm, net_weight_kg, available_weight_kg, gross_weight_kg, status
+    ) VALUES (
+      'K7', 'K7', 'RAW_MATERIAL', 'ITEM-K7', 'PET 12 800 K7', 'Raw Material (RM)',
+      'PET', 12, 800, 100, 100, 100, 'In Stock (RM)'
+    );
+    INSERT INTO public.production_records (
+      id, order_id, job_name, status, input_rolls_list, materials_list, process_logs
+    ) VALUES (
+      'PR-K7A', 'ORD-K7A', 'Job K7 A', 'Filled by Plant Manager',
+      '[{"barcodeId":"K7","itemId":"ITEM-K7","consumedWeightKg":40,"initialWeightKg":100}]'::jsonb,
+      '[{"barcode":"K7","stockItemId":"ITEM-K7","netConsumedQtyKg":40}]'::jsonb,
+      '{"outputRolls":[]}'::jsonb
+    );
+    -- Move K7-BAL (60 kg) to ORD-WB
+    INSERT INTO public.production_records (
+      id, order_id, job_name, status, input_rolls_list, process_logs
+    ) VALUES (
+      'PR-K7B', 'ORD-WB', 'Job K7 B', 'Filled by Plant Manager',
+      '[{"barcodeId":"K7-BAL","itemId":"ITEM-K7","consumedWeightKg":60,"initialWeightKg":60}]'::jsonb,
+      '{"outputRolls":[]}'::jsonb
+    );
+  `);
+
+  // Non-admin re-save removes K7 from input_rolls_list while keeping barcoded materials_list at 40 (no issueQtyKg)
+  await db.exec(`
+    UPDATE public.production_records
+    SET input_rolls_list = '[]'::jsonb,
+        materials_list = '[{"barcode":"K7","stockItemId":"ITEM-K7","netConsumedQtyKg":40}]'::jsonb
+    WHERE id = 'PR-K7A';
+  `);
+
+  const issueAfterRemove = await db.query(`
+    SELECT consumed_kg, applied_stock_kg, stock_held, held_kg, held_requested_kg, held_by_order
+    FROM public.inventory_ledger_entries
+    WHERE production_record_id = 'PR-K7A' AND entry_kind = 'issue'
+  `);
+  assert.equal(issueAfterRemove.rows.length, 1);
+  assert.equal(Number(issueAfterRemove.rows[0].consumed_kg), 40);
+  assert.equal(Number(issueAfterRemove.rows[0].applied_stock_kg), 40);
+  assert.equal(issueAfterRemove.rows[0].stock_held, false);
+  assert.ok(issueAfterRemove.rows[0].held_kg === null || Number(issueAfterRemove.rows[0].held_kg) === 0);
+  assert.equal(issueAfterRemove.rows[0].held_requested_kg, null);
+  assert.equal(issueAfterRemove.rows[0].held_by_order, null);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE details LIKE 'Stock held%PR-K7A%'`)).rows[0].n, 0);
+
+  // Next non-admin materials edit 40 -> 45 must NOT raise the old_held 42501 error;
+  // it takes the normal non-admin partial->full AG/BK path (holds extra 5 kg while ORD-WB holds K7-BAL)
+  await db.exec(`
+    UPDATE public.production_records
+    SET materials_list = '[{"barcode":"K7","stockItemId":"ITEM-K7","netConsumedQtyKg":45}]'::jsonb
+    WHERE id = 'PR-K7A';
+  `);
+  const issueAfter45 = await db.query(`
+    SELECT consumed_kg, applied_stock_kg, stock_held, held_kg, held_requested_kg, held_by_order
+    FROM public.inventory_ledger_entries
+    WHERE production_record_id = 'PR-K7A' AND entry_kind = 'issue'
+  `);
+  assert.equal(Number(issueAfter45.rows[0].consumed_kg), 40);
+  assert.equal(Number(issueAfter45.rows[0].applied_stock_kg), 40);
+  assert.equal(issueAfter45.rows[0].stock_held, true);
+  assert.equal(Number(issueAfter45.rows[0].held_kg), 5);
+  assert.equal(Number(issueAfter45.rows[0].held_requested_kg), 45);
+  assert.equal(issueAfter45.rows[0].held_by_order, 'ORD-WB');
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE details LIKE 'Stock held%PR-K7A%'`)).rows[0].n, 1);
+  await db.close();
+});
