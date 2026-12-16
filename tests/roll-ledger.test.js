@@ -1089,3 +1089,93 @@ test('CP & CQ: plain records with materialsList [] or unbarcoded IT 40 after 40-
   assert.equal(setZeroClearedRec.inputRollsList[0].consumedWeightKg, 40);
   assert.equal(setZeroClearedRec.materialsList[0].netConsumedQtyKg, 40);
 });
+
+test('CX: 100-hold and set-0 hold (while held and after CA clear) with empty materialsList add one booked 40 kg materials line while plain record stays empty', () => {
+  const mkEntry = (overrides) => [
+    mapRollLedgerRow({
+      id: 'issue-cx-1',
+      entry_kind: 'issue',
+      barcode: 'RM-CX-R1',
+      stock_item_id: 'ITEM-CX',
+      item_name: 'PET 12',
+      film_type: 'PET',
+      micron: 12,
+      width_mm: 800,
+      purchase_rate: 150,
+      qty_kg: 100,
+      initial_kg: 100,
+      consumed_kg: 40,
+      applied_stock_kg: 40,
+      order_id: 'ORD-CX',
+      production_record_id: 'PR-CX',
+      ...overrides
+    })
+  ];
+  const returnedBalRoll = [{ barcodeId: 'RM-CX-R1-BAL', status: 'In Stock (RM)', netWeightKg: 60, availableWeightKg: 60, orderId: 'ORD-CX-B' }];
+
+  // 1) 100-hold while B holds
+  const hold100Active = applyLedgerHoldToRecord(
+    { id: 'PR-CX', orderId: 'ORD-CX', inputRollsList: [{ barcodeId: 'RM-CX-R1', consumedWeightKg: 100 }], materialsList: [] },
+    {
+      ledgerEntries: mkEntry({ stock_held: true, held_kg: 60, held_requested_kg: 100, resolved_hold_requested_kg: null, held_by_order: 'ORD-CX-B' }),
+      inventoryRolls: []
+    }
+  );
+  assert.equal(hold100Active.inputRollsList.length, 1);
+  assert.equal(hold100Active.inputRollsList[0].consumedWeightKg, 40);
+  assert.equal(hold100Active.materialsList.length, 1);
+  assert.equal(hold100Active.materialsList[0].netConsumedQtyKg, 40);
+  assert.equal(hold100Active.materialsList[0].holdNote, '60 kg held, used by ORD-CX-B');
+
+  // 2) 100-hold after CA clear
+  const hold100Cleared = applyLedgerHoldToRecord(
+    { id: 'PR-CX', orderId: 'ORD-CX', inputRollsList: [{ barcodeId: 'RM-CX-R1', consumedWeightKg: 100 }], materialsList: [] },
+    {
+      ledgerEntries: mkEntry({ stock_held: false, held_kg: 0, held_requested_kg: null, resolved_hold_requested_kg: 100, held_by_order: null }),
+      inventoryRolls: returnedBalRoll
+    }
+  );
+  assert.equal(hold100Cleared.inputRollsList.length, 1);
+  assert.equal(hold100Cleared.inputRollsList[0].consumedWeightKg, 40);
+  assert.equal(hold100Cleared.materialsList.length, 1);
+  assert.equal(hold100Cleared.materialsList[0].netConsumedQtyKg, 40);
+  assert.equal(hold100Cleared.materialsList[0].holdNote, undefined);
+
+  // 3) Set-0 hold while B holds
+  const set0Active = applyLedgerHoldToRecord(
+    { id: 'PR-CX', orderId: 'ORD-CX', inputRollsList: [{ barcodeId: 'RM-CX-R1', consumedWeightKg: 0 }], materialsList: [] },
+    {
+      ledgerEntries: mkEntry({ stock_held: true, held_kg: 40, held_requested_kg: 0, resolved_hold_requested_kg: null, held_by_order: 'ORD-CX-B' }),
+      inventoryRolls: []
+    }
+  );
+  assert.equal(set0Active.inputRollsList.length, 1);
+  assert.equal(set0Active.inputRollsList[0].consumedWeightKg, 40);
+  assert.equal(set0Active.materialsList.length, 1);
+  assert.equal(set0Active.materialsList[0].netConsumedQtyKg, 40);
+  assert.equal(set0Active.materialsList[0].holdNote, '40 kg held, used by ORD-CX-B');
+
+  // 4) Set-0 hold after CA clear
+  const set0Cleared = applyLedgerHoldToRecord(
+    { id: 'PR-CX', orderId: 'ORD-CX', inputRollsList: [{ barcodeId: 'RM-CX-R1', consumedWeightKg: 0 }], materialsList: [] },
+    {
+      ledgerEntries: mkEntry({ stock_held: false, held_kg: 0, held_requested_kg: null, resolved_hold_requested_kg: 0, held_by_order: null }),
+      inventoryRolls: returnedBalRoll
+    }
+  );
+  assert.equal(set0Cleared.inputRollsList.length, 1);
+  assert.equal(set0Cleared.inputRollsList[0].consumedWeightKg, 40);
+  assert.equal(set0Cleared.materialsList.length, 1);
+  assert.equal(set0Cleared.materialsList[0].netConsumedQtyKg, 40);
+  assert.equal(set0Cleared.materialsList[0].holdNote, undefined);
+
+  // 5) Plain never-held record with materialsList [] still shows []
+  const plainRec = applyLedgerHoldToRecord(
+    { id: 'PR-CX', orderId: 'ORD-CX', inputRollsList: [{ barcodeId: 'RM-CX-R1', consumedWeightKg: 40 }], materialsList: [] },
+    {
+      ledgerEntries: mkEntry({ stock_held: false, held_kg: 0, held_requested_kg: null, resolved_hold_requested_kg: null, held_by_order: null }),
+      inventoryRolls: []
+    }
+  );
+  assert.deepEqual(plainRec.materialsList, []);
+});

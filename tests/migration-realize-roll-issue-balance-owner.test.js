@@ -1761,25 +1761,33 @@ test('20261209130000 CJ(2)-(4): applied_stock_kg=0, NULL production_record_id si
   assert.equal(cj2R01.status, 'na');
   assert.match(cj2R01.message, /cannot be calculated/);
 
-  // CS: Two sibling records where neither lists the barcode in input_rolls_list/materials_list -> returns NULL & matches neither
+  // CS & CY: Sole record on an order that does not list the barcode still resolves to that record;
+  // two sibling records neither listing it return NULL & match neither
   await db.exec(`
     INSERT INTO public.orders (id, job_name, client_name, order_qty_kg, status) VALUES
+      ('ORD-CY', 'Single Unlisted Print Job', 'Client CY', 500, 'In Production'),
       ('ORD-CS', 'Unmatched Print Job', 'Client CS', 500, 'In Production');
     INSERT INTO public.production_records (
       id, order_id, job_name, stages, status, qty_printing, printing_wastage_kg, input_rolls_list, materials_list, process_logs
     ) VALUES
+      ('PR-ORD-CY-1', 'ORD-CY', 'Single Unlisted Print Job', '["Printing"]'::jsonb, 'Filled by Plant Manager', 36, 4, '[]'::jsonb, '[]'::jsonb, '{"stage":"Printing"}'::jsonb),
       ('PR-ORD-CS-1', 'ORD-CS', 'Unmatched Print Job', '["Printing"]'::jsonb, 'Filled by Plant Manager', 36, 4, '[]'::jsonb, '[]'::jsonb, '{"stage":"Printing"}'::jsonb),
       ('PR-ORD-CS-2', 'ORD-CS', 'Unmatched Print Job', '["Printing"]'::jsonb, 'Filled by Plant Manager', 36, 4, '[]'::jsonb, '[]'::jsonb, '{"stage":"Printing"}'::jsonb);
     INSERT INTO public.inventory_ledger_entries (
       id, entry_kind, scope_key, stage, barcode, stock_item_id, order_id, production_record_id,
-      qty_kg, consumed_kg, applied_stock_kg, stock_held, held_kg, held_requested_kg, held_by_order
-    ) VALUES (
-      'roll-issue:ord:ORD-CS:rm-cs-unlisted', 'issue', 'ord:ORD-CS', 'Printing', 'RM-CS-UNLISTED', 'ITEM-CJ3', 'ORD-CS', NULL,
-      100, 40, 40, true, 60, 100, 'ORD-OTHER'
-    );
+      qty_source, qty_kg, consumed_kg, applied_stock_kg, stock_held, held_kg, held_requested_kg, held_by_order
+    ) VALUES
+      ('roll-issue:ord:ORD-CY:rm-cy-unlisted', 'issue', 'ord:ORD-CY', 'Printing', 'RM-CY-UNLISTED', 'ITEM-CJ3', 'ORD-CY', NULL,
+       'print_run', 100, 40, 40, true, 60, 100, 'ORD-OTHER'),
+      ('roll-issue:ord:ORD-CS:rm-cs-unlisted', 'issue', 'ord:ORD-CS', 'Printing', 'RM-CS-UNLISTED', 'ITEM-CJ3', 'ORD-CS', NULL,
+       'print_run', 100, 40, 40, true, 60, 100, 'ORD-OTHER');
   `);
+  assert.equal((await db.query(`SELECT private.held_issue_target_record_id('ORD-CY', 'RM-CY-UNLISTED', 'Printing') AS id`)).rows[0].id, 'PR-ORD-CY-1');
   assert.equal((await db.query(`SELECT private.held_issue_target_record_id('ORD-CS', 'RM-CS-UNLISTED', 'Printing') AS id`)).rows[0].id, null);
   await db.exec(checksSql);
+  const cyR01 = (await db.query(`SELECT flags FROM public.production_record_flags WHERE record_id = 'PR-ORD-CY-1'`)).rows[0].flags.find((f) => f.code === 'R01');
+  assert.equal(cyR01.status, 'fail');
+  assert.match(cyR01.message, /10(\.00)?%/);
   for (const rid of ['PR-ORD-CS-1', 'PR-ORD-CS-2']) {
     const r01 = (await db.query(`SELECT flags FROM public.production_record_flags WHERE record_id = $1`, [rid])).rows[0].flags.find((f) => f.code === 'R01');
     assert.equal(r01.status, 'na');

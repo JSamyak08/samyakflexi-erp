@@ -34,8 +34,9 @@ $guard$;
 
 -- Deterministically resolve at most one target production_records row when a held
 -- issue entry has production_record_id IS NULL (e.g. posted solely by print_run).
--- Matches only when the record actually lists p_barcode in input_rolls_list or
--- materials_list; if neither matches, returns NULL instead of guessing a sibling.
+-- 1) Prefer a record on the order that lists p_barcode in input_rolls_list or materials_list.
+-- 2) If no record lists p_barcode and the order has exactly one production record, use that record.
+-- 3) Otherwise return NULL instead of guessing across sibling records.
 CREATE OR REPLACE FUNCTION private.held_issue_target_record_id(
   p_order_id text,
   p_barcode text,
@@ -47,44 +48,55 @@ STABLE
 SECURITY DEFINER
 SET search_path = ''
 AS $$
-  SELECT pr.id
-  FROM public.production_records AS pr
-  WHERE NULLIF(pg_catalog.btrim(COALESCE(p_order_id, '')), '') IS NOT NULL
-    AND NULLIF(pg_catalog.btrim(COALESCE(p_barcode, '')), '') IS NOT NULL
-    AND pg_catalog.lower(pg_catalog.btrim(COALESCE(pr.order_id, ''))) = pg_catalog.lower(pg_catalog.btrim(p_order_id))
-    AND (
-      EXISTS (
-        SELECT 1
-        FROM pg_catalog.jsonb_array_elements(
-          CASE WHEN pr.input_rolls_list IS NOT NULL AND pg_catalog.jsonb_typeof(pr.input_rolls_list) = 'array'
-               THEN pr.input_rolls_list ELSE '[]'::jsonb END
-        ) AS ir(value)
-        WHERE pg_catalog.lower(pg_catalog.btrim(COALESCE(ir.value ->> 'barcodeId', ir.value ->> 'barcode', ''))) = pg_catalog.lower(pg_catalog.btrim(p_barcode))
-      )
-      OR EXISTS (
-        SELECT 1
-        FROM pg_catalog.jsonb_array_elements(
-          CASE WHEN pr.materials_list IS NOT NULL AND pg_catalog.jsonb_typeof(pr.materials_list) = 'array'
-               THEN pr.materials_list ELSE '[]'::jsonb END
-        ) AS ml(value)
-        WHERE pg_catalog.lower(pg_catalog.btrim(COALESCE(ml.value ->> 'barcode', ml.value ->> 'barcodeId', ''))) = pg_catalog.lower(pg_catalog.btrim(p_barcode))
-      )
+  SELECT COALESCE(
+    (
+      SELECT pr.id
+      FROM public.production_records AS pr
+      WHERE NULLIF(pg_catalog.btrim(COALESCE(p_order_id, '')), '') IS NOT NULL
+        AND NULLIF(pg_catalog.btrim(COALESCE(p_barcode, '')), '') IS NOT NULL
+        AND pg_catalog.lower(pg_catalog.btrim(COALESCE(pr.order_id, ''))) = pg_catalog.lower(pg_catalog.btrim(p_order_id))
+        AND (
+          EXISTS (
+            SELECT 1
+            FROM pg_catalog.jsonb_array_elements(
+              CASE WHEN pr.input_rolls_list IS NOT NULL AND pg_catalog.jsonb_typeof(pr.input_rolls_list) = 'array'
+                   THEN pr.input_rolls_list ELSE '[]'::jsonb END
+            ) AS ir(value)
+            WHERE pg_catalog.lower(pg_catalog.btrim(COALESCE(ir.value ->> 'barcodeId', ir.value ->> 'barcode', ''))) = pg_catalog.lower(pg_catalog.btrim(p_barcode))
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM pg_catalog.jsonb_array_elements(
+              CASE WHEN pr.materials_list IS NOT NULL AND pg_catalog.jsonb_typeof(pr.materials_list) = 'array'
+                   THEN pr.materials_list ELSE '[]'::jsonb END
+            ) AS ml(value)
+            WHERE pg_catalog.lower(pg_catalog.btrim(COALESCE(ml.value ->> 'barcode', ml.value ->> 'barcodeId', ''))) = pg_catalog.lower(pg_catalog.btrim(p_barcode))
+          )
+        )
+      ORDER BY
+        CASE
+          WHEN EXISTS (
+            SELECT 1
+            FROM pg_catalog.jsonb_array_elements(
+              CASE WHEN pr.input_rolls_list IS NOT NULL AND pg_catalog.jsonb_typeof(pr.input_rolls_list) = 'array'
+                   THEN pr.input_rolls_list ELSE '[]'::jsonb END
+            ) AS ir(value)
+            WHERE pg_catalog.lower(pg_catalog.btrim(COALESCE(ir.value ->> 'barcodeId', ir.value ->> 'barcode', ''))) = pg_catalog.lower(pg_catalog.btrim(p_barcode))
+          ) THEN 0
+          ELSE 1
+        END ASC,
+        pr.recorded_at ASC NULLS LAST,
+        pr.id ASC
+      LIMIT 1
+    ),
+    (
+      SELECT pg_catalog.min(pr.id)
+      FROM public.production_records AS pr
+      WHERE NULLIF(pg_catalog.btrim(COALESCE(p_order_id, '')), '') IS NOT NULL
+        AND pg_catalog.lower(pg_catalog.btrim(COALESCE(pr.order_id, ''))) = pg_catalog.lower(pg_catalog.btrim(p_order_id))
+      HAVING pg_catalog.count(*) = 1
     )
-  ORDER BY
-    CASE
-      WHEN EXISTS (
-        SELECT 1
-        FROM pg_catalog.jsonb_array_elements(
-          CASE WHEN pr.input_rolls_list IS NOT NULL AND pg_catalog.jsonb_typeof(pr.input_rolls_list) = 'array'
-               THEN pr.input_rolls_list ELSE '[]'::jsonb END
-        ) AS ir(value)
-        WHERE pg_catalog.lower(pg_catalog.btrim(COALESCE(ir.value ->> 'barcodeId', ir.value ->> 'barcode', ''))) = pg_catalog.lower(pg_catalog.btrim(p_barcode))
-      ) THEN 0
-      ELSE 1
-    END ASC,
-    pr.recorded_at ASC NULLS LAST,
-    pr.id ASC
-  LIMIT 1;
+  );
 $$;
 
 REVOKE ALL ON FUNCTION private.held_issue_target_record_id(text, text, text) FROM PUBLIC, anon, authenticated, service_role;

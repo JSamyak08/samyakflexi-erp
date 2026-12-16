@@ -377,43 +377,50 @@ export function applyLedgerHoldToRecord(record, { ledgerEntries = [], inventoryR
     };
   });
 
-  // CP & CC: Only add ledger-only input/materials lines when the roll is no longer listed on the record
-  // AND it is or was a hold (stock_held = true or resolved_hold_requested_kg IS NOT NULL).
+  // CP, CC & CX: Add ledger-only input/materials lines when the issue is or was a hold
+  // (stock_held = true or resolved_hold_requested_kg IS NOT NULL).
+  // Skip input push when the roll is already in inputRollsList, and skip materials push
+  // only when the record already has a materials line for that roll (same barcode or same unbarcoded stock item).
   for (const entry of entries) {
     if (!entry || (entry.entryKind || entry.entry_kind) !== 'issue') continue;
     if (!hasHoldHistory(entry)) continue;
     if (!recordMatchesLedgerIssue(entry, { recordId, orderId })) continue;
     const code = String(entry.barcode || '').trim();
     const codeNorm = normCode(code);
-    if (!codeNorm || seenInputBarcodes.has(codeNorm)) continue;
+    if (!codeNorm) continue;
+    const alreadyInInput = seenInputBarcodes.has(codeNorm);
+    const itemId = String(entry.stockItemId || entry.stock_item_id || '').trim();
+    const hasUnbarcodedSameItem = Boolean(itemId) && materials.some((m) => (
+      !String(m?.barcode || m?.barcodeId || '').trim()
+      && String(m?.stockItemId || m?.itemId || '').trim() === itemId
+    ));
+    const alreadyInMaterials = seenMaterialBarcodes.has(codeNorm) || hasUnbarcodedSameItem;
+    if (alreadyInInput && alreadyInMaterials) continue;
     const resolved = resolveInputRollConsumption(
       { barcodeId: code, consumedWeightKg: entry.appliedStockKg ?? entry.consumedKg },
       { recordId, orderId, ledgerEntries: entries, inventoryRolls: rolls }
     );
     if (!(resolved.bookedKg > 0)) continue;
     anyHeld = true;
-    seenInputBarcodes.add(codeNorm);
-    nextInputRolls.push({
-      barcodeId: code,
-      barcode: code,
-      initialWeightKg: (Number(entry.initialKg ?? entry.initial_kg ?? entry.parentNetKg ?? entry.parent_net_kg) || 0) || undefined,
-      consumedWeightKg: resolved.bookedKg,
-      consumedKg: resolved.bookedKg,
-      filmType: entry.filmType || entry.film_type || undefined,
-      micron: entry.micron ?? undefined,
-      widthMm: entry.widthMm ?? entry.width_mm ?? undefined,
-      stage: entry.stage || record.stage || 'Printing',
-      heldKg: resolved.heldKg || undefined,
-      heldByOrder: resolved.heldByOrder || undefined,
-      holdNote: resolved.holdNote || undefined,
-      heldFromRemovedInput: true
-    });
-    const itemId = String(entry.stockItemId || entry.stock_item_id || '').trim();
-    const hasUnbarcodedSameItem = itemId && materials.some((m) => (
-      !String(m?.barcode || m?.barcodeId || '').trim()
-      && String(m?.stockItemId || m?.itemId || '').trim() === itemId
-    ));
-    if (!seenMaterialBarcodes.has(codeNorm) && !hasUnbarcodedSameItem) {
+    if (!alreadyInInput) {
+      seenInputBarcodes.add(codeNorm);
+      nextInputRolls.push({
+        barcodeId: code,
+        barcode: code,
+        initialWeightKg: (Number(entry.initialKg ?? entry.initial_kg ?? entry.parentNetKg ?? entry.parent_net_kg) || 0) || undefined,
+        consumedWeightKg: resolved.bookedKg,
+        consumedKg: resolved.bookedKg,
+        filmType: entry.filmType || entry.film_type || undefined,
+        micron: entry.micron ?? undefined,
+        widthMm: entry.widthMm ?? entry.width_mm ?? undefined,
+        stage: entry.stage || record.stage || 'Printing',
+        heldKg: resolved.heldKg || undefined,
+        heldByOrder: resolved.heldByOrder || undefined,
+        holdNote: resolved.holdNote || undefined,
+        heldFromRemovedInput: true
+      });
+    }
+    if (!alreadyInMaterials) {
       seenMaterialBarcodes.add(codeNorm);
       costDeltaRemoved = true;
       const rate = Number(entry.purchaseRate ?? entry.purchase_rate) || 0;
@@ -436,7 +443,7 @@ export function applyLedgerHoldToRecord(record, { ledgerEntries = [], inventoryR
         heldKg: resolved.heldKg || undefined,
         heldByOrder: resolved.heldByOrder || undefined,
         holdNote: resolved.holdNote || undefined,
-        heldFromRemovedInput: true
+        ...(!alreadyInInput ? { heldFromRemovedInput: true } : {})
       });
     }
   }
