@@ -798,6 +798,7 @@ test('CH(1) & CH(4): after CA clears stock_held, screens show ledger booked 40 k
       stock_held: false,
       held_kg: null,
       held_requested_kg: null,
+      resolved_hold_requested_kg: 100,
       held_by_order: null,
       order_id: 'ORD-CH1-A',
       production_record_id: 'PR-ORD-CH1-A',
@@ -980,4 +981,111 @@ test('CL: fetchInventoryRollsByBarcodesMinimal logs [Supabase Sync Error] invent
   } finally {
     console.error = origErr;
   }
+});
+
+test('CP & CQ: plain records with materialsList [] or unbarcoded IT 40 after 40->45 stay untouched; cleared remove/set-0 hold still keeps booked 40 kg materials', () => {
+  // 1) CP: Plain record P1 with materialsList [] keeps materialsList [] after post AND after 40->45 edit
+  const plainEntries = [
+    mapRollLedgerRow({
+      id: 'issue-p1',
+      entry_kind: 'issue',
+      barcode: 'RM-P1',
+      stock_item_id: 'ITEM-P1',
+      qty_kg: 100,
+      initial_kg: 100,
+      consumed_kg: 40,
+      applied_stock_kg: 40,
+      stock_held: false,
+      resolved_hold_requested_kg: null,
+      order_id: 'ORD-P1',
+      production_record_id: 'PR-P1'
+    })
+  ];
+  const plainPosted = applyLedgerHoldToRecord(
+    { id: 'PR-P1', orderId: 'ORD-P1', inputRollsList: [{ barcodeId: 'RM-P1', consumedWeightKg: 40 }], materialsList: [] },
+    { ledgerEntries: plainEntries, inventoryRolls: [] }
+  );
+  assert.deepEqual(plainPosted.materialsList, []);
+  const plainEdited = applyLedgerHoldToRecord(
+    { id: 'PR-P1', orderId: 'ORD-P1', inputRollsList: [{ barcodeId: 'RM-P1', consumedWeightKg: 45 }], materialsList: [] },
+    { ledgerEntries: plainEntries, inventoryRolls: [] }
+  );
+  assert.deepEqual(plainEdited.materialsList, []);
+  assert.equal(plainEdited.inputRollsList[0].consumedWeightKg, 45);
+
+  // 2) CQ: Plain record with roll U1 edited 40->45 and unbarcoded materials line IT 40 kg keeps IT 40 kg
+  const plainUnbarcodedEntries = [
+    mapRollLedgerRow({
+      id: 'issue-u1',
+      entry_kind: 'issue',
+      barcode: 'RM-U1',
+      stock_item_id: 'ITEM-IT',
+      qty_kg: 100,
+      initial_kg: 100,
+      consumed_kg: 45,
+      applied_stock_kg: 45,
+      stock_held: false,
+      resolved_hold_requested_kg: null,
+      order_id: 'ORD-U1',
+      production_record_id: 'PR-U1'
+    })
+  ];
+  const plainU1Rec = {
+    id: 'PR-U1',
+    orderId: 'ORD-U1',
+    inputRollsList: [{ barcodeId: 'RM-U1', consumedWeightKg: 45 }],
+    materialsList: [{ id: 'it-1', stockItemId: 'ITEM-IT', itemName: 'PET 12', netConsumedQtyKg: 40, issueQtyKg: 40, returnQtyKg: 0 }]
+  };
+  const adjustedPlain = applyLedgerHoldToRecord(plainU1Rec, { ledgerEntries: plainUnbarcodedEntries, inventoryRolls: [] });
+  assert.equal(adjustedPlain.materialsList[0].netConsumedQtyKg, 40);
+  const plainUsageLine = buildMaterialUsageLedgerLine(
+    plainU1Rec.materialsList[0],
+    plainU1Rec,
+    { ledgerEntries: plainUnbarcodedEntries, inventoryRolls: [], unitStr: 'kg', rate: 100 }
+  );
+  assert.equal(plainUsageLine.outwardQtyKg, 40);
+
+  // 3) CP: Remove-hold / set-0 hold after CA clears stock_held (resolved_hold_requested_kg = 0) still shows booked 40 kg materials line
+  const clearedRemoveEntries = [
+    mapRollLedgerRow({
+      id: 'issue-cp-rem',
+      entry_kind: 'issue',
+      barcode: 'RM-CP-R1',
+      stock_item_id: 'ITEM-CP',
+      purchase_rate: 150,
+      qty_kg: 100,
+      initial_kg: 100,
+      consumed_kg: 40,
+      applied_stock_kg: 40,
+      stock_held: false,
+      held_kg: null,
+      held_requested_kg: null,
+      resolved_hold_requested_kg: 0,
+      order_id: 'ORD-CP',
+      production_record_id: 'PR-CP'
+    })
+  ];
+  const removeClearedRec = applyLedgerHoldToRecord(
+    { id: 'PR-CP', orderId: 'ORD-CP', inputRollsList: [], materialsList: [] },
+    { ledgerEntries: clearedRemoveEntries, inventoryRolls: [] }
+  );
+  assert.equal(removeClearedRec.inputRollsList.length, 1);
+  assert.equal(removeClearedRec.inputRollsList[0].consumedWeightKg, 40);
+  assert.equal(removeClearedRec.inputRollsList[0].holdNote, undefined);
+  assert.equal(removeClearedRec.materialsList.length, 1);
+  assert.equal(removeClearedRec.materialsList[0].netConsumedQtyKg, 40);
+  assert.equal(removeClearedRec.materialsList[0].totalMaterialCost, 6000);
+  assert.equal(removeClearedRec.materialsList[0].holdNote, undefined);
+
+  const setZeroClearedRec = applyLedgerHoldToRecord(
+    {
+      id: 'PR-CP',
+      orderId: 'ORD-CP',
+      inputRollsList: [{ barcodeId: 'RM-CP-R1', consumedWeightKg: 0 }],
+      materialsList: [{ id: 'm-cp', stockItemId: 'ITEM-CP', netConsumedQtyKg: 0 }]
+    },
+    { ledgerEntries: clearedRemoveEntries, inventoryRolls: [] }
+  );
+  assert.equal(setZeroClearedRec.inputRollsList[0].consumedWeightKg, 40);
+  assert.equal(setZeroClearedRec.materialsList[0].netConsumedQtyKg, 40);
 });

@@ -34,6 +34,8 @@ $guard$;
 
 -- Deterministically resolve at most one target production_records row when a held
 -- issue entry has production_record_id IS NULL (e.g. posted solely by print_run).
+-- Matches only when the record actually lists p_barcode in input_rolls_list or
+-- materials_list; if neither matches, returns NULL instead of guessing a sibling.
 CREATE OR REPLACE FUNCTION private.held_issue_target_record_id(
   p_order_id text,
   p_barcode text,
@@ -48,7 +50,26 @@ AS $$
   SELECT pr.id
   FROM public.production_records AS pr
   WHERE NULLIF(pg_catalog.btrim(COALESCE(p_order_id, '')), '') IS NOT NULL
+    AND NULLIF(pg_catalog.btrim(COALESCE(p_barcode, '')), '') IS NOT NULL
     AND pg_catalog.lower(pg_catalog.btrim(COALESCE(pr.order_id, ''))) = pg_catalog.lower(pg_catalog.btrim(p_order_id))
+    AND (
+      EXISTS (
+        SELECT 1
+        FROM pg_catalog.jsonb_array_elements(
+          CASE WHEN pr.input_rolls_list IS NOT NULL AND pg_catalog.jsonb_typeof(pr.input_rolls_list) = 'array'
+               THEN pr.input_rolls_list ELSE '[]'::jsonb END
+        ) AS ir(value)
+        WHERE pg_catalog.lower(pg_catalog.btrim(COALESCE(ir.value ->> 'barcodeId', ir.value ->> 'barcode', ''))) = pg_catalog.lower(pg_catalog.btrim(p_barcode))
+      )
+      OR EXISTS (
+        SELECT 1
+        FROM pg_catalog.jsonb_array_elements(
+          CASE WHEN pr.materials_list IS NOT NULL AND pg_catalog.jsonb_typeof(pr.materials_list) = 'array'
+               THEN pr.materials_list ELSE '[]'::jsonb END
+        ) AS ml(value)
+        WHERE pg_catalog.lower(pg_catalog.btrim(COALESCE(ml.value ->> 'barcode', ml.value ->> 'barcodeId', ''))) = pg_catalog.lower(pg_catalog.btrim(p_barcode))
+      )
+    )
   ORDER BY
     CASE
       WHEN EXISTS (
@@ -57,22 +78,16 @@ AS $$
           CASE WHEN pr.input_rolls_list IS NOT NULL AND pg_catalog.jsonb_typeof(pr.input_rolls_list) = 'array'
                THEN pr.input_rolls_list ELSE '[]'::jsonb END
         ) AS ir(value)
-        WHERE pg_catalog.lower(pg_catalog.btrim(COALESCE(ir.value ->> 'barcodeId', ir.value ->> 'barcode', ''))) = pg_catalog.lower(pg_catalog.btrim(COALESCE(p_barcode, '')))
+        WHERE pg_catalog.lower(pg_catalog.btrim(COALESCE(ir.value ->> 'barcodeId', ir.value ->> 'barcode', ''))) = pg_catalog.lower(pg_catalog.btrim(p_barcode))
       ) THEN 0
-      WHEN COALESCE(p_stage, '') <> '' AND (
-        COALESCE(pr.stages::text, '') ILIKE '%' || pg_catalog.btrim(p_stage) || '%'
-        OR pg_catalog.lower(pg_catalog.btrim(COALESCE(pr.process_logs ->> 'stage', ''))) = pg_catalog.lower(pg_catalog.btrim(p_stage))
-      ) THEN 1
-      WHEN (COALESCE(p_stage, '') = '' OR pg_catalog.lower(p_stage) LIKE '%print%')
-           AND COALESCE(pr.qty_printing, pr.qty_first_pass_l1, pr.actual_meters_printed, 0) > 0 THEN 2
-      ELSE 3
+      ELSE 1
     END ASC,
     pr.recorded_at ASC NULLS LAST,
     pr.id ASC
   LIMIT 1;
 $$;
 
-REVOKE ALL ON FUNCTION private.held_issue_target_record_id(text, text, text) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION private.held_issue_target_record_id(text, text, text) FROM PUBLIC, anon, authenticated, service_role;
 
 -- Evaluate all 20 server rules (R01..R20) for one production_records row
 CREATE OR REPLACE FUNCTION private.evaluate_production_record_flags(p_record_id text)

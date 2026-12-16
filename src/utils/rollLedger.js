@@ -106,9 +106,17 @@ export function mapRollLedgerRow(row) {
     stockHeld: Boolean(row.stock_held ?? row.stockHeld),
     heldKg: row.held_kg !== undefined && row.held_kg !== null ? (Number(row.held_kg) || 0) : (row.heldKg !== undefined && row.heldKg !== null ? (Number(row.heldKg) || 0) : 0),
     heldRequestedKg: row.held_requested_kg ?? row.heldRequestedKg ?? null,
+    resolvedHoldRequestedKg: row.resolved_hold_requested_kg ?? row.resolvedHoldRequestedKg ?? null,
     heldByOrder: String(row.held_by_order || row.heldByOrder || '').trim(),
     recordPayload: row.record_payload || row.recordPayload || null
   };
+}
+
+function hasHoldHistory(entry) {
+  if (!entry) return false;
+  if (entry.stockHeld ?? entry.stock_held) return true;
+  const resolvedReq = entry.resolvedHoldRequestedKg ?? entry.resolved_hold_requested_kg;
+  return resolvedReq !== null && resolvedReq !== undefined;
 }
 
 function findMatchingLedgerEntry(entries, kind, { barcode = '', parentBarcode = '', recordId = '', orderId = '' } = {}) {
@@ -199,14 +207,15 @@ export function resolveInputRollConsumption(roll, { recordId = '', orderId = '',
 
   const hasLedgerIssue = Boolean(issue);
   const isHeld = Boolean(issue && (issue.stockHeld ?? issue.stock_held));
+  const hasHold = hasHoldHistory(issue);
   const rawApplied = issue ? (issue.appliedStockKg ?? issue.applied_stock_kg) : null;
   const rawConsumed = issue ? (issue.consumedKg ?? issue.consumed_kg) : null;
-  const bookedRaw = hasLedgerIssue
+  const bookedRaw = hasHold
     ? (isHeld
       ? ((rawApplied !== null && rawApplied !== undefined) ? Number(rawApplied) : Number(rawConsumed ?? fallbackConsumed))
       : Number(rawConsumed ?? fallbackConsumed))
     : fallbackConsumed;
-  const bookedKg = hasLedgerIssue ? roundLedgerKg(bookedRaw) : fallbackConsumed;
+  const bookedKg = hasHold ? roundLedgerKg(bookedRaw) : fallbackConsumed;
   const showHold = isHeld && !balReturnedInStock;
   const heldKg = showHold ? roundLedgerKg(issue.heldKg ?? issue.held_kg) : 0;
   const heldByOrder = showHold ? String(issue.heldByOrder || issue.held_by_order || 'another order').trim() : '';
@@ -247,6 +256,7 @@ export function resolveInputRollConsumption(roll, { recordId = '', orderId = '',
 
   return {
     hasLedgerIssue,
+    hasHoldHistory: hasHold,
     bookedKg,
     isHeld,
     heldKg,
@@ -284,14 +294,14 @@ export function applyLedgerHoldToRecord(record, { ledgerEntries = [], inventoryR
     if (code) seenInputBarcodes.add(code);
     const resolved = resolveInputRollConsumption(roll, { recordId, orderId, ledgerEntries: entries, inventoryRolls: rolls });
     const rollSavedKg = roundLedgerKg(roll?.consumedWeightKg ?? roll?.consumedKg);
-    const bookedChanged = resolved.hasLedgerIssue && Math.abs(resolved.bookedKg - rollSavedKg) >= 0.005;
+    const bookedChanged = resolved.hasHoldHistory && Math.abs(resolved.bookedKg - rollSavedKg) >= 0.005;
     if (resolved.isHeld || bookedChanged) anyHeld = true;
-    if (!resolved.hasLedgerIssue && !resolved.gapNote) return roll;
+    if (!resolved.hasHoldHistory && !resolved.gapNote && !roll?.holdNote) return roll;
     if (!resolved.isHeld && !bookedChanged && !resolved.gapNote && !roll?.holdNote) return roll;
     return {
       ...roll,
-      consumedWeightKg: resolved.bookedKg,
-      consumedKg: resolved.bookedKg,
+      consumedWeightKg: resolved.hasHoldHistory ? resolved.bookedKg : roll.consumedWeightKg,
+      consumedKg: resolved.hasHoldHistory ? resolved.bookedKg : roll.consumedKg,
       heldKg: resolved.heldKg || undefined,
       heldByOrder: resolved.heldByOrder || undefined,
       holdNote: resolved.holdNote || undefined,
@@ -312,7 +322,7 @@ export function applyLedgerHoldToRecord(record, { ledgerEntries = [], inventoryR
         { barcodeId: barcode, netConsumedQtyKg: matSavedKg },
         { recordId, orderId, ledgerEntries: entries, inventoryRolls: rolls }
       );
-      const bookedChanged = resolved.hasLedgerIssue && Math.abs(resolved.bookedKg - matSavedKg) >= 0.005;
+      const bookedChanged = resolved.hasHoldHistory && Math.abs(resolved.bookedKg - matSavedKg) >= 0.005;
       if (!resolved.isHeld && !bookedChanged && !mat?.holdNote) return mat;
       anyHeld = true;
       costDeltaRemoved = true;
@@ -336,7 +346,7 @@ export function applyLedgerHoldToRecord(record, { ledgerEntries = [], inventoryR
       if (matItemId && entryItemId) return matItemId === entryItemId;
       return recInputBarcodes.has(normCode(entry.barcode));
     });
-    if (matchingIssues.length === 0) return mat;
+    if (matchingIssues.length === 0 || !matchingIssues.some(hasHoldHistory)) return mat;
     let totalBooked = 0;
     let anyUnbarcodedHeld = false;
     let firstHeldKg = 0;
@@ -367,38 +377,37 @@ export function applyLedgerHoldToRecord(record, { ledgerEntries = [], inventoryR
     };
   });
 
-  // CH(1) & CC: Whenever a record issue entry has booked kg missing from input_rolls_list (e.g. remove-hold,
-  // even after stock_held clears), keep booked kg, materials line, and active hold note visible from ledger.
+  // CP & CC: Only add ledger-only input/materials lines when the roll is no longer listed on the record
+  // AND it is or was a hold (stock_held = true or resolved_hold_requested_kg IS NOT NULL).
   for (const entry of entries) {
     if (!entry || (entry.entryKind || entry.entry_kind) !== 'issue') continue;
+    if (!hasHoldHistory(entry)) continue;
     if (!recordMatchesLedgerIssue(entry, { recordId, orderId })) continue;
     const code = String(entry.barcode || '').trim();
     const codeNorm = normCode(code);
-    if (!codeNorm) continue;
+    if (!codeNorm || seenInputBarcodes.has(codeNorm)) continue;
     const resolved = resolveInputRollConsumption(
       { barcodeId: code, consumedWeightKg: entry.appliedStockKg ?? entry.consumedKg },
       { recordId, orderId, ledgerEntries: entries, inventoryRolls: rolls }
     );
     if (!(resolved.bookedKg > 0)) continue;
     anyHeld = true;
-    if (!seenInputBarcodes.has(codeNorm)) {
-      seenInputBarcodes.add(codeNorm);
-      nextInputRolls.push({
-        barcodeId: code,
-        barcode: code,
-        initialWeightKg: (Number(entry.initialKg ?? entry.initial_kg ?? entry.parentNetKg ?? entry.parent_net_kg) || 0) || undefined,
-        consumedWeightKg: resolved.bookedKg,
-        consumedKg: resolved.bookedKg,
-        filmType: entry.filmType || entry.film_type || undefined,
-        micron: entry.micron ?? undefined,
-        widthMm: entry.widthMm ?? entry.width_mm ?? undefined,
-        stage: entry.stage || record.stage || 'Printing',
-        heldKg: resolved.heldKg || undefined,
-        heldByOrder: resolved.heldByOrder || undefined,
-        holdNote: resolved.holdNote || undefined,
-        heldFromRemovedInput: true
-      });
-    }
+    seenInputBarcodes.add(codeNorm);
+    nextInputRolls.push({
+      barcodeId: code,
+      barcode: code,
+      initialWeightKg: (Number(entry.initialKg ?? entry.initial_kg ?? entry.parentNetKg ?? entry.parent_net_kg) || 0) || undefined,
+      consumedWeightKg: resolved.bookedKg,
+      consumedKg: resolved.bookedKg,
+      filmType: entry.filmType || entry.film_type || undefined,
+      micron: entry.micron ?? undefined,
+      widthMm: entry.widthMm ?? entry.width_mm ?? undefined,
+      stage: entry.stage || record.stage || 'Printing',
+      heldKg: resolved.heldKg || undefined,
+      heldByOrder: resolved.heldByOrder || undefined,
+      holdNote: resolved.holdNote || undefined,
+      heldFromRemovedInput: true
+    });
     const itemId = String(entry.stockItemId || entry.stock_item_id || '').trim();
     const hasUnbarcodedSameItem = itemId && materials.some((m) => (
       !String(m?.barcode || m?.barcodeId || '').trim()
@@ -475,7 +484,7 @@ export function buildMaterialUsageLedgerLine(
       { barcodeId: matBarcode, consumedWeightKg: rawQty },
       { recordId: recId, orderId: recOrderId, ledgerEntries: entries, inventoryRolls: rolls }
     );
-    if (resolved.hasLedgerIssue) {
+    if (resolved.hasHoldHistory) {
       bookedQty = resolved.bookedKg;
     }
     if (resolved.isHeld) {
@@ -496,7 +505,7 @@ export function buildMaterialUsageLedgerLine(
       if (matItemId && entryItemId) return matItemId === entryItemId;
       return recInputBarcodes.has(normCode(entry.barcode));
     });
-    if (matchingIssues.length > 0) {
+    if (matchingIssues.some(hasHoldHistory)) {
       const notes = [];
       let totalBooked = 0;
       let firstHeldKg = 0;
