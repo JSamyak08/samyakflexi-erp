@@ -1676,6 +1676,15 @@ td.no-capitalize,
     overflow: visible !important;
     height: auto !important;
   }
+
+  /* Print safeguard: pop-up fade-in must not leave a printed document faded.
+     Stop the modal entrance animations and force full opacity when printing. */
+  .modal-overlay,
+  .modal-content {
+    animation: none !important;
+    transition: none !important;
+    opacity: 1 !important;
+  }
 }
 
 
