@@ -1978,3 +1978,73 @@ test('20261209120000 CG (K4): Admin Correct Entry removing/zeroing A roll while 
   assert.match(auditRows.rows[0].details, /BAL roll already used by ORD-CG-B; balance receipt skipped/);
   await db.close();
 });
+
+test('20261209120000 CR: Admin Correct Entry 40->45 and 45->35 after R1b skipped receipt inserts 55 kg then updates 65 kg receipt with B roll/length unchanged, stock moving only by A kg, and both audits written', async () => {
+  const db = await createDbWith20261209();
+  await db.exec(`
+    INSERT INTO public.inventory (id, item_code, item_name, category, stock_qty_kg) VALUES
+      ('ITEM-CR', 'PET-12-800-CR', 'PET 12 800 CR', 'Raw Material (RM)', 500);
+    INSERT INTO public.orders (id, job_name, client_name, order_qty_kg, status) VALUES
+      ('ORD-CR-A', 'Creator CR A', 'Client CRA', 500, 'In Production'),
+      ('ORD-CR-B', 'Owner CR B', 'Client CRB', 500, 'In Production');
+    INSERT INTO public.inventory_rolls (
+      barcode_id, barcode, roll_type, item_id, item_name, category,
+      film_type, micron, width_mm, net_weight_kg, available_weight_kg, gross_weight_kg, length_meters, order_id, status
+    ) VALUES
+      ('RM-CR-R1', 'RM-CR-R1', 'RAW_MATERIAL', 'ITEM-CR', 'PET 12 800 CR', 'Raw Material (RM)', 'PET', 12, 800, 100, 100, 100, 1000, NULL, 'In Stock (RM)'),
+      ('RM-CR-R1-BAL', 'RM-CR-R1-BAL', 'RAW_MATERIAL', 'ITEM-CR', 'PET 12 800 CR', 'Raw Material (RM)', 'PET', 12, 800, 60, 60, 60, 600, 'ORD-CR-B', 'In Stock (RM)');
+    INSERT INTO public.production_records (
+      id, order_id, job_name, status, input_rolls_list, process_logs
+    ) VALUES (
+      'PR-ORD-CR-A', 'ORD-CR-A', 'Creator CR A', 'Filled by Plant Manager',
+      '[{"barcodeId":"RM-CR-R1","itemId":"ITEM-CR","consumedWeightKg":40,"initialWeightKg":100,"lengthMetersBefore":1000,"metersRun":400,"balanceLengthMeters":600}]'::jsonb,
+      '{"outputRolls":[]}'::jsonb
+    );
+  `);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-CR-A' AND entry_kind = 'balance_receipt'`)).rows[0].n, 0);
+  const bBefore = await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-CR-R1-BAL'`);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-CR'`)).rows[0].stock_qty_kg), 460);
+
+  // Admin Correct Entry 40 -> 45: R1b skip is bypassed for Admin -> inserts 55 kg receipt, stock drops by 5 kg (460 -> 455), B roll/length unchanged
+  await db.query('BEGIN');
+  await db.query(`SELECT set_config('request.jwt.claim.sub', '${ADMIN_UID}', true)`);
+  await db.query(`SET LOCAL ROLE authenticated`);
+  const res1 = await db.query(`SELECT public.apply_production_record_correction('PR-ORD-CR-A', '{"inputRollChanges":[{"barcodeId":"RM-CR-R1","consumedWeightKg":45,"metersRun":450}]}'::jsonb, 'Admin CR 40->45 after skipped receipt') AS res`);
+  await db.query('COMMIT');
+  assert.equal(res1.rows[0].res.ok, true);
+
+  const receipts1 = await db.query(`SELECT qty_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-CR-A' AND entry_kind = 'balance_receipt'`);
+  assert.equal(receipts1.rows.length, 1);
+  assert.equal(Number(receipts1.rows[0].qty_kg), 55);
+  assert.equal(Number(receipts1.rows[0].balance_kg), 55);
+  const issue1 = await db.query(`SELECT consumed_kg, applied_stock_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-CR-A' AND entry_kind = 'issue'`);
+  assert.equal(Number(issue1.rows[0].consumed_kg), 45);
+  assert.equal(Number(issue1.rows[0].applied_stock_kg), 45);
+  assert.equal(Number(issue1.rows[0].balance_kg), 55);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-CR'`)).rows[0].stock_qty_kg), 455);
+  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-CR-R1-BAL'`)).rows, bBefore.rows);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.production_record_corrections WHERE production_record_id = 'PR-ORD-CR-A'`)).rows[0].n, 1);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-CR-A' AND module = 'Production Records'`)).rows[0].n, 1);
+
+  // Admin Correct Entry 45 -> 35: updates receipt to 65 kg, stock rises by 10 kg (455 -> 465), B roll/length still unchanged, +1 row each in corrections & audit_logs
+  await db.query('BEGIN');
+  await db.query(`SELECT set_config('request.jwt.claim.sub', '${ADMIN_UID}', true)`);
+  await db.query(`SET LOCAL ROLE authenticated`);
+  const res2 = await db.query(`SELECT public.apply_production_record_correction('PR-ORD-CR-A', '{"inputRollChanges":[{"barcodeId":"RM-CR-R1","consumedWeightKg":35,"metersRun":350}]}'::jsonb, 'Admin CR 45->35 after skipped receipt') AS res`);
+  await db.query('COMMIT');
+  assert.equal(res2.rows[0].res.ok, true);
+
+  const receipts2 = await db.query(`SELECT qty_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-CR-A' AND entry_kind = 'balance_receipt'`);
+  assert.equal(receipts2.rows.length, 1);
+  assert.equal(Number(receipts2.rows[0].qty_kg), 65);
+  assert.equal(Number(receipts2.rows[0].balance_kg), 65);
+  const issue2 = await db.query(`SELECT consumed_kg, applied_stock_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-ORD-CR-A' AND entry_kind = 'issue'`);
+  assert.equal(Number(issue2.rows[0].consumed_kg), 35);
+  assert.equal(Number(issue2.rows[0].applied_stock_kg), 35);
+  assert.equal(Number(issue2.rows[0].balance_kg), 65);
+  assert.equal(Number((await db.query(`SELECT stock_qty_kg FROM public.inventory WHERE id = 'ITEM-CR'`)).rows[0].stock_qty_kg), 465);
+  assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg, length_meters FROM public.inventory_rolls WHERE barcode_id = 'RM-CR-R1-BAL'`)).rows, bBefore.rows);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.production_record_corrections WHERE production_record_id = 'PR-ORD-CR-A'`)).rows[0].n, 2);
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE target_id = 'PR-ORD-CR-A' AND module = 'Production Records'`)).rows[0].n, 2);
+  await db.close();
+});
