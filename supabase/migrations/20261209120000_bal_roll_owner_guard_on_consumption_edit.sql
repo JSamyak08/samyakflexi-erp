@@ -549,6 +549,16 @@ BEGIN
       IF NOT is_admin_correction AND bal_held_by_other THEN
         held_delta := private.round_kg(ABS(chosen_consumed - old_applied));
         IF held_delta = 0 THEN
+          IF old_held THEN
+            UPDATE public.inventory_ledger_entries
+            SET stock_held = false,
+                held_kg = NULL,
+                held_requested_kg = NULL,
+                held_by_order = NULL,
+                resolved_hold_requested_kg = chosen_consumed,
+                updated_at = pg_catalog.now()
+            WHERE id = entry.id;
+          END IF;
           RETURN;
         END IF;
         UPDATE public.inventory_ledger_entries
@@ -599,6 +609,16 @@ BEGIN
         -- BB/AI: Admin partial->full keeps receipt & -BAL untouched and holds extra stock so already-used -BAL is not double-booked
         next_held_kg := private.round_kg(ABS(chosen_consumed - old_applied));
         IF next_held_kg = 0 THEN
+          IF old_held THEN
+            UPDATE public.inventory_ledger_entries
+            SET stock_held = false,
+                held_kg = NULL,
+                held_requested_kg = NULL,
+                held_by_order = NULL,
+                resolved_hold_requested_kg = chosen_consumed,
+                updated_at = pg_catalog.now()
+            WHERE id = entry.id;
+          END IF;
           RETURN;
         END IF;
         bal_reused := true;
