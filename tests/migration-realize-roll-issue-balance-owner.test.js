@@ -2204,6 +2204,25 @@ test('DA: zero-delta save on an already-held row clears the hold (non-admin and 
   assert.deepEqual((await db.query(`SELECT order_id, status, available_weight_kg, net_weight_kg FROM public.inventory_rolls WHERE barcode_id = 'Y1-BAL'`)).rows, balBeforeStep4.rows);
   assert.deepEqual((await db.query(`SELECT id, qty_kg, balance_kg FROM public.inventory_ledger_entries WHERE production_record_id = 'PR-YA' AND entry_kind = 'balance_receipt'`)).rows, receiptBeforeStep4.rows);
   assert.equal((await db.query(`SELECT count(*)::int AS n FROM public.audit_logs WHERE details LIKE 'Stock held%parent roll Y1 %'`)).rows[0].n, 1);
+
+  // DB: After clear (resolved = 40), B takes -BAL again and A saves 100/100 -> new hold clears resolved_hold_requested_kg to NULL
+  await db.exec(`
+    UPDATE public.production_records
+    SET input_rolls_list = '[{"barcodeId":"Y1-BAL","itemId":"ITEM-Y","consumedWeightKg":60,"initialWeightKg":60}]'::jsonb
+    WHERE id = 'PR-YB';
+    UPDATE public.production_records
+    SET input_rolls_list = '[{"barcodeId":"Y1","itemId":"ITEM-Y","consumedWeightKg":100,"initialWeightKg":100}]'::jsonb
+    WHERE id = 'PR-YA';
+  `);
+  const issueAfterRehold = await db.query(`
+    SELECT stock_held, held_kg, held_requested_kg, resolved_hold_requested_kg
+    FROM public.inventory_ledger_entries
+    WHERE production_record_id = 'PR-YA' AND entry_kind = 'issue'
+  `);
+  assert.equal(issueAfterRehold.rows[0].stock_held, true);
+  assert.equal(Number(issueAfterRehold.rows[0].held_kg), 60);
+  assert.equal(Number(issueAfterRehold.rows[0].held_requested_kg), 100);
+  assert.equal(issueAfterRehold.rows[0].resolved_hold_requested_kg, null);
   await db.close();
 
   // (b) Admin: directly seeded held row with record roll 40/40 and B's -BAL In Stock (RM) owned by ORD-YB

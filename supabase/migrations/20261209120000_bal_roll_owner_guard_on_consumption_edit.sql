@@ -383,6 +383,7 @@ BEGIN
           held_kg = held_delta,
           held_requested_kg = 0,
           held_by_order = COALESCE(bal_other_order, 'another order'),
+          resolved_hold_requested_kg = NULL,
           updated_at = pg_catalog.now()
       WHERE id = entry.id;
 
@@ -569,6 +570,7 @@ BEGIN
             held_kg = held_delta,
             held_requested_kg = chosen_consumed,
             held_by_order = COALESCE(bal_other_order, 'another order'),
+            resolved_hold_requested_kg = NULL,
             updated_at = pg_catalog.now()
         WHERE id = entry.id;
 
