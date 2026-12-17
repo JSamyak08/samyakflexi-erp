@@ -303,7 +303,7 @@ export function OutputExtraRolls({
           <span style={{ fontSize: '0.95rem', fontWeight: '900', color: '#065f46' }}>{totalNet.toFixed(2)} kg</span>
         </div>
       )}
-      {rows.length > 0 && warning && (
+      {warning && (
         <div style={{ background: '#fffbeb', border: '1px solid #fcd34d', color: '#92400e', borderRadius: '8px', padding: '8px 12px', fontSize: '0.78rem', fontWeight: '600' }}>
           {warning}
         </div>

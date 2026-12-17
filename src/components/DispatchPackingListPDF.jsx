@@ -160,7 +160,7 @@ export default function DispatchPackingListPDF({
                       </>
                     )}
                   </td>
-                  <td className="pl-num">{formatPackingKg(line.gross)}</td>
+                  <td className="pl-num">{line.gross == null ? '' : formatPackingKg(line.gross)}</td>
                   <td className="pl-num">
                     {line.net == null ? '' : `${formatPackingKg(line.net)} ${line.unit}`}
                   </td>

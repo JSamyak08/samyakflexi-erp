@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 import {
   buildPackingListPrintModel,
+  finiteNumber,
   formatPackingKg,
   printableScale,
   printableText,
@@ -255,4 +256,57 @@ test('the customer block prints directory values and Not Available, and filler s
   assert.match(html, /class="pl-center">1</);
   assert.match(html, /class="pl-center">2</);
   assert.doesNotMatch(html, /class="pl-center">23</);
+});
+
+test('packingListPrint finiteNumber returns null for whitespace-only strings and keeps trimmed 0 as 0', () => {
+  assert.equal(finiteNumber(''), null);
+  assert.equal(finiteNumber('   '), null);
+  assert.equal(finiteNumber('   ', 4.5), 4.5);
+  assert.equal(finiteNumber('  0  '), 0);
+  assert.equal(finiteNumber(0), 0);
+  assert.equal(finiteNumber(' 15.75 '), 15.75);
+  assert.equal(formatPackingKg('   '), '');
+});
+
+test('DispatchPackingListPDF omits bare kg when tare, gross, or net weights are missing', async () => {
+  const missingWeightShipment = {
+    dispatchId: 'PL-2026-EMPTY-WT',
+    clientName: 'Test Client',
+    jobName: 'Empty Weight Job',
+    items: [
+      {
+        barcodeId: 'FG-DISP-EMPTY-1',
+        substrateSpec: 'PET 12µ / CPP 25µ',
+        tareWeightKg: '   ',
+        coreWeightKg: null,
+        grossWeightKg: '   ',
+        netWeightKg: '   ',
+        unit: 'Kg',
+      },
+    ],
+  };
+
+  const server = await createServer({
+    server: { middlewareMode: true, watch: null },
+    appType: 'custom',
+    logLevel: 'silent',
+    optimizeDeps: { noDiscovery: true },
+  });
+  let html = '';
+  try {
+    const mod = await server.ssrLoadModule('/src/components/DispatchPackingListPDF.jsx');
+    html = renderToStaticMarkup(React.createElement(mod.default, {
+      shipment: missingWeightShipment,
+      clients: [],
+      orders: [],
+      jobMasters: [],
+      onClose() {},
+    }));
+  } finally {
+    await server.close();
+  }
+
+  assert.doesNotMatch(html, />\s*kg\s*</i);
+  assert.doesNotMatch(html, /0\.00\s*kg/i);
+  assert.match(html, /<td class="pl-center"><\/td><td class="pl-num"><\/td><td class="pl-num"><\/td>/);
 });

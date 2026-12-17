@@ -24,6 +24,7 @@ export function normalizeMetersVariance(value) {
 export function storedMeasure(...values) {
   for (const value of values) {
     if (value === null || value === undefined || value === '') continue;
+    if (typeof value === 'string' && value.trim() === '') continue;
     const number = Number(value);
     if (Number.isFinite(number)) return number;
   }
@@ -75,9 +76,13 @@ export function applyProcessMeterAndVarianceColumns(record = {}, extra = {}, ful
   const nextPayload = { ...fullPayload };
 
   PROCESS_METER_COLUMNS.forEach(([column, field]) => {
-    const val = finiteNumber(record?.[field]);
-    nextExtra[field] = val;
-    if (Object.prototype.hasOwnProperty.call(record || {}, field) && record[field] !== undefined && record[field] !== null && record[field] !== '') {
+    const raw = record?.[field];
+    const val = finiteNumber(raw);
+    const present = Object.prototype.hasOwnProperty.call(record || {}, field)
+      && raw !== undefined && raw !== null
+      && !(typeof raw === 'string' && raw.trim() === '');
+    if (present) {
+      nextExtra[field] = val;
       nextPayload[column] = val;
     }
   });
