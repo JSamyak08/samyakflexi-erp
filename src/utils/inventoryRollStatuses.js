@@ -90,6 +90,14 @@ export function isIssuedRollStatus(status) {
   return s === 'issued' || s.startsWith('issued to ');
 }
 
+export function isConsumedRollStatus(status) {
+  const s = cleanStatus(status);
+  if (!s) return false;
+  return HISTORICAL_INVENTORY_ROLL_STATUSES.some(
+    (entry) => entry.toLowerCase().includes('consumed') && entry.toLowerCase() === s
+  );
+}
+
 export function isInStockStatus(status, { allowBlank = true } = {}) {
   const s = cleanStatus(status);
   if (!s) return allowBlank;
@@ -165,8 +173,8 @@ export function collectRecordBarcodeRefs(record) {
     add(r?.barcodeId || r?.barcode);
     add(r?.parentBarcodeId);
   }
-  for (const r of record.outputRolls || []) {
-    add(r?.barcodeId || r?.barcode);
+  for (const r of [...(record.outputRolls || []), ...(record.rollsBreakdown || [])]) {
+    add(r?.barcodeId || r?.barcode || r?.rollId || r?.sfgBatchCode || r?.id);
     for (const parentCode of r?.inputBarcodeIds || []) add(parentCode);
   }
   for (const b of record.createdBalanceRolls || []) {

@@ -13,6 +13,7 @@
 import { userHasAnyRole } from '../assignedRoles.js';
 import { resolveJobMasterPrinting, resolveStageAllowance } from './wastageAllowances.js';
 import { FILM_DENSITY_BY_TYPE } from './jobMasterGuardrails.js';
+import { applyLedgerHoldToRecord } from './rollLedger.js';
 
 export const SERVER_FLAG_VIEWER_ROLES = ['Admin', 'Plant Manager', 'Production Manager'];
 
@@ -108,9 +109,11 @@ export function evaluateServerValidationRules({
   record = {},
   jobMaster = null,
   wastageAllowances = null,
+  ledgerEntries = [],
+  inventoryRolls = [],
   metersTolerancePct = 8
 } = {}) {
-  const rec = record || {};
+  const rec = applyLedgerHoldToRecord(record, { ledgerEntries, inventoryRolls }) || {};
   const tolPct = pos(metersTolerancePct) || 8;
   const results = [];
   const rulesByCode = Object.fromEntries(SERVER_CHECK_RULES.map((r) => [r.code, r]));

@@ -3069,6 +3069,54 @@ export async function fetchRecordBalanceRolls(recordId) {
   }
 }
 
+export async function fetchOrderRollLedgerEntries({ recordId = '', orderId = '', barcodes = [] } = {}) {
+  if (!isSupabaseConfigured()) return [];
+  const recKey = String(recordId || '').trim();
+  const ordKey = String(orderId || '').trim();
+  const codes = [...new Set((barcodes || []).map((c) => String(c || '').trim()).filter(Boolean))];
+  if (!recKey && !ordKey && codes.length === 0) return [];
+  try {
+    const queries = [];
+    if (recKey) {
+      queries.push(
+        paginateQuery(
+          () => supabase.from('inventory_ledger_entries').select('*').eq('production_record_id', recKey).order('id', { ascending: true }),
+          { onError: () => [] }
+        )
+      );
+    }
+    if (ordKey) {
+      queries.push(
+        paginateQuery(
+          () => supabase.from('inventory_ledger_entries').select('*').eq('order_id', ordKey).order('id', { ascending: true }),
+          { onError: () => [] }
+        )
+      );
+    }
+    if (codes.length > 0) {
+      queries.push(
+        paginateQuery(
+          () => supabase.from('inventory_ledger_entries').select('*').in('barcode', codes).order('id', { ascending: true }),
+          { onError: () => [] }
+        ),
+        paginateQuery(
+          () => supabase.from('inventory_ledger_entries').select('*').in('parent_barcode', codes).order('id', { ascending: true }),
+          { onError: () => [] }
+        )
+      );
+    }
+    const results = await Promise.all(queries);
+    const seen = new Set();
+    return results.flat().filter((row) => {
+      if (!row || !row.id || seen.has(row.id)) return false;
+      seen.add(row.id);
+      return true;
+    });
+  } catch {
+    return [];
+  }
+}
+
 export async function saveInventoryRollToSupabase(
   roll,
   { insertOnly = false, skipConflictCheck = false, client = supabase } = {}

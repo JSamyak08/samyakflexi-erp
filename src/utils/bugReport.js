@@ -1,5 +1,7 @@
 /** Bug-report rules shared by the form, the list, and the tests. */
 
+import { compressImageDataUrl } from './safeStorage.js';
+
 export const BUG_SCREENSHOT_BUCKET = 'bug-screenshots';
 export const MAX_SCREENSHOTS = 5;
 export const MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024;
@@ -237,7 +239,6 @@ export async function prepareBugImage(file) {
   if (typeof document === 'undefined') {
     throw new Error('Each screenshot must be 5 MB or smaller.');
   }
-  const { compressImageDataUrl } = await import('./safeStorage.js');
   const source = await readAsDataUrl(file);
   let maxDim = 1800;
   let quality = 0.82;
