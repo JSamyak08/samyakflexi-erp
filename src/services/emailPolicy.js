@@ -67,6 +67,7 @@ export function splitAddressList(input) {
  */
 export function parseMailbox(token) {
   const raw = String(token ?? '').trim();
+  // eslint-disable-next-line no-control-regex -- intentionally rejects ASCII control characters in mailbox tokens
   if (!raw || /[\u0000-\u001F\u007F]/.test(raw)) return null;
 
   const openAngles = raw.split('<').length - 1;

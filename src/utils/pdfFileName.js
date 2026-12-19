@@ -43,6 +43,7 @@ export const PDF_DOCUMENT_TITLES = {
 };
 
 const MAX_PDF_FILE_BASE = 180;
+// eslint-disable-next-line no-control-regex -- intentionally strips ASCII control characters from PDF filenames
 const ILLEGAL_FILENAME = /[\\/:*?"<>|\u0000-\u001f]/g;
 const savedTitles = new WeakMap();
 

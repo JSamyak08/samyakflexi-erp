@@ -847,9 +847,9 @@ export default function SalesManagement({
       entityType: 'Sales Quotation',
       recordId: finalQtnNo,
       details: [
-        { label: 'Client Name', value: formData.clientName || 'N/A' },
+        { label: 'Client Name', value: selectedClientName || 'N/A' },
         { label: 'Revision', value: amendmentNo },
-        { label: 'Total Value', value: `₹${(grandTotal || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}` }
+        { label: 'Total Value', value: `₹${(newQtn.items || []).reduce((sum, it) => sum + (Number(it?.totalAmount) || 0), 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}` }
       ],
       primaryActionText: 'View Quotation PDF',
       onPrimaryAction: () => setActiveQuotationForPDF(newQtn)
