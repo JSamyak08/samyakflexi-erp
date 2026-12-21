@@ -228,7 +228,7 @@ const PrintableJobCard = React.forwardRef(({ data, imagePreview, currentUser, fi
           </div>
           <div style={{ flex: 1, padding: '8px', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#fafafa' }}>
             {imagePreview ? (
-              <StorageImage src={imagePreview} alt="Artwork" style={{ maxWidth: '100%', maxHeight: '180px', objectFit: 'contain' }} />
+              <StorageImage src={imagePreview} variant="original" alt="Artwork" style={{ maxWidth: '100%', maxHeight: '180px', objectFit: 'contain' }} />
             ) : (
               <div style={{ color: '#94a3b8', fontSize: '10px' }}>No Artwork Preview</div>
             )}
@@ -1243,6 +1243,7 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
                 <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                   <StorageImage 
                     src={imagePreview} 
+                    variant="thumb" 
                     alt="Artwork Preview" 
                     style={{ width: '64px', height: '64px', objectFit: 'contain', borderRadius: '4px', border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }} 
                     onClick={() => setActiveArtworkModal({ isOpen: true, url: imagePreview, title: `${formData.skuCode || 'Job'} Artwork` })}

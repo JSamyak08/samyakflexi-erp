@@ -162,6 +162,69 @@ export function sessionCanReadTables(session) {
   return Boolean(session && typeof session.access_token === 'string' && session.access_token);
 }
 
+let sessionStorageProbeDone = false;
+let cachedStorageOnline = false;
+let cachedStorageBucket = null;
+
+export function resetSessionStorageProbeCache() {
+  sessionStorageProbeDone = false;
+  cachedStorageOnline = false;
+  cachedStorageBucket = null;
+}
+
+/**
+ * Probes Supabase Cloud Storage buckets at most once per page session
+ * and reuses the remembered status on subsequent health checks.
+ */
+export async function probeStorageStatusOnce(client, timeoutFn = withTimeout) {
+  if (sessionStorageProbeDone) {
+    return {
+      storageOnline: cachedStorageOnline,
+      storageBucket: cachedStorageBucket
+    };
+  }
+
+  let storageOnline = false;
+  let storageBucket = null;
+
+  try {
+    const { data: buckets, error: storageError } = await timeoutFn(
+      client.storage.listBuckets(),
+      2000,
+      'storage health check'
+    );
+    if (!storageError && Array.isArray(buckets)) {
+      const erpBucket = buckets.find(b => b.name === 'erp-files' || b.name === 'artwork' || b.name === 'artworks');
+      if (erpBucket) {
+        storageOnline = true;
+        storageBucket = erpBucket.name;
+      } else {
+        storageOnline = buckets.length > 0;
+        storageBucket = buckets[0]?.name || 'default';
+      }
+    } else {
+      // Direct probe on 'erp-files' or 'artwork'
+      const { data: files } = await timeoutFn(
+        client.storage.from('erp-files').list('', { limit: 1 }),
+        2000,
+        'storage bucket probe'
+      );
+      if (files) {
+        storageOnline = true;
+        storageBucket = 'erp-files';
+      }
+    }
+  } catch (sErr) {
+    console.warn('[Supabase Client] Storage check notice:', sErr);
+  } finally {
+    sessionStorageProbeDone = true;
+    cachedStorageOnline = storageOnline;
+    cachedStorageBucket = storageBucket;
+  }
+
+  return { storageOnline, storageBucket };
+}
+
 /**
  * Test connectivity to Supabase (both PostgreSQL tables and Storage Buckets).
  * Signed-out calls do not touch tables. The login screen must not treat a
@@ -239,37 +302,10 @@ export const checkSupabaseConnection = async () => {
       result.message = 'Successfully connected to Supabase database!';
     }
 
-    // 2. Check Cloud Storage Buckets Connectivity. Storage must not block the DB result.
-    try {
-      const { data: buckets, error: storageError } = await withTimeout(
-        client.storage.listBuckets(),
-        2000,
-        'storage health check'
-      );
-      if (!storageError && Array.isArray(buckets)) {
-        const erpBucket = buckets.find(b => b.name === 'erp-files' || b.name === 'artwork' || b.name === 'artworks');
-        if (erpBucket) {
-          result.storageOnline = true;
-          result.storageBucket = erpBucket.name;
-        } else {
-          result.storageOnline = buckets.length > 0;
-          result.storageBucket = buckets[0]?.name || 'default';
-        }
-      } else {
-        // Direct probe on 'erp-files' or 'artwork'
-        const { data: files } = await withTimeout(
-          client.storage.from('erp-files').list('', { limit: 1 }),
-          2000,
-          'storage bucket probe'
-        );
-        if (files) {
-          result.storageOnline = true;
-          result.storageBucket = 'erp-files';
-        }
-      }
-    } catch (sErr) {
-      console.warn('[Supabase Client] Storage check notice:', sErr);
-    }
+    // 2. Check Cloud Storage Buckets Connectivity once per session.
+    const storageStatus = await probeStorageStatusOnce(client, withTimeout);
+    result.storageOnline = storageStatus.storageOnline;
+    result.storageBucket = storageStatus.storageBucket;
 
     return result;
   } catch (err) {

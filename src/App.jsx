@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { supabase } from './services/supabaseClient';
 import { applyRemoteCompanyProfile, getCompanyProfile } from './services/companyProfile';
+import { HEALTH_CHECK_INTERVAL_MS, startHealthCheckScheduler } from './utils/healthCheckSchedule';
 import {
   isReconciliationDue,
   DEFAULT_ROLE_PERMISSIONS,
@@ -409,6 +410,7 @@ export default function App() {
   // Database Connection Health State (Supabase PostgreSQL is sole source of truth)
   const [databaseStatus, setDatabaseStatus] = useState('checking'); // 'checking' | 'connected' | 'disconnected'
   const [databaseErrorMessage, setDatabaseErrorMessage] = useState(null);
+  const lastHealthCheckAtRef = useRef(0);
 
   const runDatabaseHealthCheck = async () => {
     try {
@@ -419,6 +421,7 @@ export default function App() {
         setDatabaseStatus(prev => (prev === 'checking' ? 'connected' : prev));
         return;
       }
+      lastHealthCheckAtRef.current = Date.now();
       if (res && res.connected) {
         setDatabaseStatus('connected');
         setDatabaseErrorMessage(null);
@@ -427,6 +430,7 @@ export default function App() {
         setDatabaseErrorMessage(res?.message || res?.error || 'Supabase PostgreSQL database is unreachable. Read-only mode activated.');
       }
     } catch (err) {
+      lastHealthCheckAtRef.current = Date.now();
       console.warn('[Database health check]', err?.message || err);
       setDatabaseStatus(prev => (prev === 'connected' ? 'connected' : 'disconnected'));
       setDatabaseErrorMessage(err.message || 'Database health check failed.');
@@ -466,8 +470,11 @@ export default function App() {
   useEffect(() => {
     if (!isAuthenticated) return undefined;
     runDatabaseHealthCheck();
-    const interval = setInterval(runDatabaseHealthCheck, 15000);
-    return () => clearInterval(interval);
+    return startHealthCheckScheduler({
+      runCheck: runDatabaseHealthCheck,
+      getLastCheckAt: () => lastHealthCheckAtRef.current,
+      intervalMs: HEALTH_CHECK_INTERVAL_MS
+    });
   }, [isAuthenticated]);
 
   // Route & Navigation State

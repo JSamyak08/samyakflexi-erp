@@ -136,6 +136,8 @@ export default function AuthScreen({ onLogin, recoveryMode = false, onPasswordUp
         sessionStorage.removeItem('auth_lockout_until');
       } catch (e) {}
       onLogin(response.user);
+    } else if (response?.serviceUnavailable) {
+      setError(response.message || 'ERP service is temporarily unavailable (server/billing issue). Please contact Admin.');
     } else {
       const newCount = failedAttempts + 1;
       setFailedAttempts(newCount);

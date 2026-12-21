@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Layers, X, CheckCircle2 } from 'lucide-react';
 import { supabase } from '../services/supabaseClient';
-import { fetchWithTruncationCheck } from '../utils/supabasePagination';
+import { fetchLatestNotifications } from '../services/sidebarNotifications';
 import ModalOverlay from './ModalOverlay';
 import {
   STRUCTURE_CHANGE_NOTICE_TYPE,
@@ -19,18 +19,10 @@ export default function StructureChangeNotices({ currentUser }) {
   const [truncationWarning, setTruncationWarning] = useState('');
   const allowed = canSeeStructureChangeNotice(currentUser);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async ({ force = false } = {}) => {
     if (!allowed) return;
     try {
-      const { rows, warning } = await fetchWithTruncationCheck(
-        (max) => supabase
-          .from('erp_notifications')
-          .select('id, payload, created_at')
-          .order('created_at', { ascending: false })
-          .order('id', { ascending: true })
-          .limit(max),
-        { limit: 40, label: 'notifications' }
-      );
+      const { rows, warning } = await fetchLatestNotifications({ force });
       setTruncationWarning(warning);
       const filtered = rows
         .map((row) => ({ id: row.id, createdAt: row.created_at, ...(row.payload || {}) }))
@@ -43,7 +35,7 @@ export default function StructureChangeNotices({ currentUser }) {
 
   useEffect(() => {
     load();
-    const refresh = () => { load(); };
+    const refresh = () => { load({ force: true }); };
     window.addEventListener('structure-changed', refresh);
     return () => window.removeEventListener('structure-changed', refresh);
   }, [load]);
