@@ -10,11 +10,12 @@ import {
   resetSessionStorageProbeCache
 } from '../src/services/supabaseClient.js';
 
-test('7.4 health check interval is 300000, skips hidden ticks, and guards visibilitychange by 5 minutes', () => {
+test('7.4 & R2-Q8 health check interval is 300000, skips hidden ticks, guards visibilitychange, and updates ref on skipped', () => {
   assert.equal(HEALTH_CHECK_INTERVAL_MS, 300000);
   const appSrc = fs.readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
   assert.match(appSrc, /startHealthCheckScheduler/);
   assert.match(appSrc, /lastHealthCheckAtRef/);
+  assert.match(appSrc, /if\s*\(res\?\.skipped\)\s*\{[\s\S]*?lastHealthCheckAtRef\.current\s*=\s*Date\.now\(\);\s*return;\s*\}/);
 
   let intervalCallback = null;
   let clearedTimer = null;
@@ -72,13 +73,14 @@ test('7.4 health check interval is 300000, skips hidden ticks, and guards visibi
   assert.equal(listeners.size, 0);
 });
 
-test('7.4 storage probe runs only once per session and reuses cached status', async () => {
+test('7.4 & R2-Q9 storage probe runs only once per session including concurrent calls', async () => {
   resetSessionStorageProbeCache();
   let listBucketsCalls = 0;
   const client = {
     storage: {
       async listBuckets() {
         listBucketsCalls += 1;
+        await new Promise((r) => setTimeout(r, 20));
         return { data: [{ name: 'erp-files' }], error: null };
       },
       from() {
@@ -87,10 +89,14 @@ test('7.4 storage probe runs only once per session and reuses cached status', as
     }
   };
 
-  const first = await probeStorageStatusOnce(client, (p) => p);
-  const second = await probeStorageStatusOnce(client, (p) => p);
+  const [first, second] = await Promise.all([
+    probeStorageStatusOnce(client, (p) => p),
+    probeStorageStatusOnce(client, (p) => p)
+  ]);
+  const third = await probeStorageStatusOnce(client, (p) => p);
   assert.deepEqual(first, { storageOnline: true, storageBucket: 'erp-files' });
   assert.deepEqual(second, { storageOnline: true, storageBucket: 'erp-files' });
+  assert.deepEqual(third, { storageOnline: true, storageBucket: 'erp-files' });
   assert.equal(listBucketsCalls, 1);
   resetSessionStorageProbeCache();
 });

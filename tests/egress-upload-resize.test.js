@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
+import { register } from 'node:module';
+
+await register(new URL('../scripts/resolve-js-hook.mjs', import.meta.url));
+
+const {
   createStorageService,
   resizeArtworkBlob
-} from '../src/services/supabaseStorageService.js';
+} = await import('../src/services/supabaseStorageService.js');
 
 function createMemoryStorage() {
   const store = new Map();
@@ -15,8 +19,7 @@ function createMemoryStorage() {
 }
 
 test('7.3 upload resize scales 4000x3000 to 2000x1500, leaves 1600x1200 and PDF unchanged, and survives thumb failure', async () => {
-  const renderCalls = [];
-  const makeFakeImageTools = (dimsByTag) => ({
+  const makeFakeImageTools = (dimsByTag, { webpFallbackToPng = false } = {}) => ({
     async decodeImage(blob) {
       const dims = dimsByTag.get(blob.tag) || { width: blob.width || 0, height: blob.height || 0 };
       return {
@@ -26,18 +29,20 @@ test('7.3 upload resize scales 4000x3000 to 2000x1500, leaves 1600x1200 and PDF 
         cleanup() {}
       };
     },
-    async renderScaled(_img, width, height, mimeType, quality) {
-      renderCalls.push({ width, height, mimeType, quality });
-      const tag = `scaled-${width}x${height}-${mimeType}`;
+    async renderScaled(_img, width, height, mimeType) {
+      const actualMime = (webpFallbackToPng && mimeType === 'image/webp') ? 'image/png' : mimeType;
+      const tag = `scaled-${width}x${height}-${actualMime}`;
       dimsByTag.set(tag, { width, height });
-      return { tag, width, height, type: mimeType };
+      return { tag, width, height, type: actualMime };
     }
   });
 
   // 1) Pure resize check: 4000x3000 -> 2000x1500; 1600x1200 unchanged
   const dimsMap = new Map([
     ['big', { width: 4000, height: 3000 }],
-    ['small', { width: 1600, height: 1200 }]
+    ['small', { width: 1600, height: 1200 }],
+    ['tallJpeg', { width: 3000, height: 4500 }],
+    ['bigPng', { width: 4000, height: 2000 }]
   ]);
   const tools = makeFakeImageTools(dimsMap);
   const bigRes = await resizeArtworkBlob({ tag: 'big', type: 'image/png' }, 'image/png', tools);
@@ -51,6 +56,23 @@ test('7.3 upload resize scales 4000x3000 to 2000x1500, leaves 1600x1200 and PDF 
   const smallRes = await resizeArtworkBlob(smallInput, 'image/png', tools);
   assert.equal(smallRes.resized, false);
   assert.equal(smallRes.blob, smallInput);
+
+  // JPEG 3000x4500 stays image/jpeg with ext jpg
+  const jpegRes = await resizeArtworkBlob({ tag: 'tallJpeg', type: 'image/jpeg' }, 'image/jpeg', tools);
+  assert.equal(jpegRes.resized, true);
+  assert.equal(jpegRes.width, 1333);
+  assert.equal(jpegRes.height, 2000);
+  assert.equal(jpegRes.contentType, 'image/jpeg');
+  assert.equal(jpegRes.ext, 'jpg');
+
+  // PNG when WebP encode returns image/png falls back to image/jpeg with ext jpg
+  const noWebpTools = makeFakeImageTools(dimsMap, { webpFallbackToPng: true });
+  const pngFallbackRes = await resizeArtworkBlob({ tag: 'bigPng', type: 'image/png' }, 'image/png', noWebpTools);
+  assert.equal(pngFallbackRes.resized, true);
+  assert.equal(pngFallbackRes.width, 2000);
+  assert.equal(pngFallbackRes.height, 1000);
+  assert.equal(pngFallbackRes.contentType, 'image/jpeg');
+  assert.equal(pngFallbackRes.ext, 'jpg');
 
   // 2) Full uploadArtworkFile: PDF untouched
   const uploads = [];

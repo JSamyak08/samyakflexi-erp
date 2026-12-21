@@ -21,6 +21,7 @@ export function createSidebarNotificationsLoader({
   let cachedResult = null;
   let cachedAt = 0;
   let inFlightPromise = null;
+  let generation = 0;
 
   async function fetchLatestNotifications({ force = false } = {}) {
     const currentNow = now();
@@ -30,16 +31,28 @@ export function createSidebarNotificationsLoader({
     if (!force && inFlightPromise) {
       return inFlightPromise;
     }
+    if (force && inFlightPromise) {
+      generation += 1;
+    }
+    const startedGeneration = generation;
 
-    const activePromise = Promise.resolve()
-      .then(() => runQuery())
+    let queryPromise;
+    try {
+      queryPromise = Promise.resolve(runQuery());
+    } catch (err) {
+      queryPromise = Promise.reject(err);
+    }
+
+    const activePromise = queryPromise
       .then((res) => {
         const result = {
           rows: Array.isArray(res?.rows) ? res.rows : [],
           warning: res?.warning || ''
         };
-        cachedResult = result;
-        cachedAt = now();
+        if (startedGeneration === generation) {
+          cachedResult = result;
+          cachedAt = now();
+        }
         return result;
       })
       .finally(() => {
@@ -53,6 +66,7 @@ export function createSidebarNotificationsLoader({
   }
 
   function clearCache() {
+    generation += 1;
     cachedResult = null;
     cachedAt = 0;
     inFlightPromise = null;

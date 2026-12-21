@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
+import { register } from 'node:module';
+
+await register(new URL('../scripts/resolve-js-hook.mjs', import.meta.url));
+
+const {
   SIGNED_URL_CACHE_KEY,
   SIGNED_URL_MIN_REMAINING_MS,
   SIGNED_URL_TTL_SECONDS,
   createStorageService
-} from '../src/services/supabaseStorageService.js';
+} = await import('../src/services/supabaseStorageService.js');
 
 function createMemoryStorage(initial = {}) {
   const store = new Map(Object.entries(initial));
@@ -43,7 +47,7 @@ function createFakeStorageClient({ delayMs = 0 } = {}) {
 }
 
 test('7.1 signed-URL cache hits without re-signing and reloads from localStorage', async () => {
-  let currentNow = 1_700_000_000_000;
+  const currentNow = 1_700_000_000_000;
   const storage = createMemoryStorage();
   const client1 = createFakeStorageClient();
   const svc1 = createStorageService({
@@ -77,7 +81,7 @@ test('7.1 signed-URL cache hits without re-signing and reloads from localStorage
 });
 
 test('7.1 entry with less than 1 hour left is re-signed and expired entries are evicted', async () => {
-  let currentNow = 1_700_000_000_000;
+  const currentNow = 1_700_000_000_000;
   const initialCache = {
     'erp-files|artwork/near.png|orig': { u: 'https://signed/near-old', exp: currentNow + SIGNED_URL_MIN_REMAINING_MS - 1 },
     'erp-files|artwork/expired.png|orig': { u: 'https://signed/expired', exp: currentNow - 5000 }
@@ -183,4 +187,19 @@ test('7.1 two concurrent calls share one createSignedUrl call and orig/thumb cac
   const persisted = JSON.parse(storage.getItem(SIGNED_URL_CACHE_KEY));
   assert.ok(persisted['erp-files|artwork/Concurrent_1.png|orig']);
   assert.ok(persisted['erp-files|artwork/Concurrent_1.png|thumb']);
+});
+
+test('R2-Q5 stray % in storage URL does not reject resolveReadableUrl or resolveThumbnailUrl', async () => {
+  const client = createFakeStorageClient();
+  const svc = createStorageService({
+    getClient: () => client,
+    isConfigured: () => true,
+    getStorage: () => createMemoryStorage(),
+    now: () => 1_700_000_000_000
+  });
+  const badUrl = 'https://proj.supabase.co/storage/v1/object/public/erp-files/artwork/100%_proof.png';
+  const orig = await svc.resolveReadableUrl(badUrl);
+  const thumb = await svc.resolveThumbnailUrl(badUrl);
+  assert.match(orig, /signed\/erp-files\/artwork\/100%_proof\.png\?t=orig/);
+  assert.match(thumb, /signed\/erp-files\/artwork\/100%_proof\.png\?t=thumb/);
 });

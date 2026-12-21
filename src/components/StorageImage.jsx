@@ -13,6 +13,7 @@ export default function StorageImage({ src, alt = '', variant = 'thumb', onError
   const [resolvedFor, setResolvedFor] = useState(stateKey);
   const [url, setUrl] = useState(isStoredObject ? '' : source);
   const fallbackTriedRef = useRef(false);
+  const currentKeyRef = useRef(stateKey);
 
   if (stateKey !== resolvedFor) {
     setResolvedFor(stateKey);
@@ -21,17 +22,21 @@ export default function StorageImage({ src, alt = '', variant = 'thumb', onError
 
   useEffect(() => {
     let cancel = false;
+    currentKeyRef.current = stateKey;
     fallbackTriedRef.current = effectiveVariant === 'original';
     if (!isStoredStorageObject(source)) return undefined;
-    loadStorageImageUrl(source, effectiveVariant).then((next) => {
-      if (!cancel) setUrl(next || '');
-    });
+    loadStorageImageUrl(source, effectiveVariant)
+      .catch(() => '')
+      .then((next) => {
+        if (!cancel) setUrl(next || '');
+      });
     return () => {
       cancel = true;
     };
-  }, [source, effectiveVariant]);
+  }, [source, effectiveVariant, stateKey]);
 
   const handleError = async (event) => {
+    const keyAtError = stateKey;
     const nextUrl = await resolveStorageImageFallback({
       source,
       variant: effectiveVariant,
@@ -41,7 +46,12 @@ export default function StorageImage({ src, alt = '', variant = 'thumb', onError
         fallbackTriedRef.current = true;
       }
     });
-    setUrl(nextUrl || '');
+    if (currentKeyRef.current !== keyAtError) return;
+    if (nextUrl) {
+      setUrl(nextUrl);
+      return;
+    }
+    setUrl('');
     onError?.(event);
   };
 

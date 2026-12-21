@@ -165,11 +165,13 @@ export function sessionCanReadTables(session) {
 let sessionStorageProbeDone = false;
 let cachedStorageOnline = false;
 let cachedStorageBucket = null;
+let sessionStorageProbeInFlight = null;
 
 export function resetSessionStorageProbeCache() {
   sessionStorageProbeDone = false;
   cachedStorageOnline = false;
   cachedStorageBucket = null;
+  sessionStorageProbeInFlight = null;
 }
 
 /**
@@ -183,46 +185,55 @@ export async function probeStorageStatusOnce(client, timeoutFn = withTimeout) {
       storageBucket: cachedStorageBucket
     };
   }
-
-  let storageOnline = false;
-  let storageBucket = null;
-
-  try {
-    const { data: buckets, error: storageError } = await timeoutFn(
-      client.storage.listBuckets(),
-      2000,
-      'storage health check'
-    );
-    if (!storageError && Array.isArray(buckets)) {
-      const erpBucket = buckets.find(b => b.name === 'erp-files' || b.name === 'artwork' || b.name === 'artworks');
-      if (erpBucket) {
-        storageOnline = true;
-        storageBucket = erpBucket.name;
-      } else {
-        storageOnline = buckets.length > 0;
-        storageBucket = buckets[0]?.name || 'default';
-      }
-    } else {
-      // Direct probe on 'erp-files' or 'artwork'
-      const { data: files } = await timeoutFn(
-        client.storage.from('erp-files').list('', { limit: 1 }),
-        2000,
-        'storage bucket probe'
-      );
-      if (files) {
-        storageOnline = true;
-        storageBucket = 'erp-files';
-      }
-    }
-  } catch (sErr) {
-    console.warn('[Supabase Client] Storage check notice:', sErr);
-  } finally {
-    sessionStorageProbeDone = true;
-    cachedStorageOnline = storageOnline;
-    cachedStorageBucket = storageBucket;
+  if (sessionStorageProbeInFlight) {
+    return sessionStorageProbeInFlight;
   }
 
-  return { storageOnline, storageBucket };
+  const probePromise = (async () => {
+    let storageOnline = false;
+    let storageBucket = null;
+
+    try {
+      const { data: buckets, error: storageError } = await timeoutFn(
+        client.storage.listBuckets(),
+        2000,
+        'storage health check'
+      );
+      if (!storageError && Array.isArray(buckets)) {
+        const erpBucket = buckets.find(b => b.name === 'erp-files' || b.name === 'artwork' || b.name === 'artworks');
+        if (erpBucket) {
+          storageOnline = true;
+          storageBucket = erpBucket.name;
+        } else {
+          storageOnline = buckets.length > 0;
+          storageBucket = buckets[0]?.name || 'default';
+        }
+      } else {
+        // Direct probe on 'erp-files' or 'artwork'
+        const { data: files } = await timeoutFn(
+          client.storage.from('erp-files').list('', { limit: 1 }),
+          2000,
+          'storage bucket probe'
+        );
+        if (files) {
+          storageOnline = true;
+          storageBucket = 'erp-files';
+        }
+      }
+    } catch (sErr) {
+      console.warn('[Supabase Client] Storage check notice:', sErr);
+    } finally {
+      sessionStorageProbeDone = true;
+      cachedStorageOnline = storageOnline;
+      cachedStorageBucket = storageBucket;
+      sessionStorageProbeInFlight = null;
+    }
+
+    return { storageOnline, storageBucket };
+  })();
+
+  sessionStorageProbeInFlight = probePromise;
+  return probePromise;
 }
 
 /**

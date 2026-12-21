@@ -2350,7 +2350,7 @@ export default function ProductionScheduler({
                         {order.artworkUrl ? (
                           <StorageImage 
                             src={order.artworkUrl} 
-                            variant="thumb" 
+                            variant="thumb"
                             alt={order.jobName} 
                             style={{ width: '100%', height: '100%', objectFit: 'contain' }} 
                           />
@@ -2717,7 +2717,7 @@ export default function ProductionScheduler({
                         {order.artworkUrl ? (
                           <StorageImage 
                             src={order.artworkUrl} 
-                            variant="thumb" 
+                            variant="thumb"
                             alt={order.jobName} 
                             style={{ width: '100%', height: '100%', objectFit: 'contain' }} 
                           />
@@ -3542,7 +3542,7 @@ export default function ProductionScheduler({
                   {activeRunningJob.artworkUrl ? (
                     <StorageImage 
                       src={activeRunningJob.artworkUrl} 
-                      variant="thumb" 
+                      variant="original"
                       alt={activeRunningJob.jobName} 
                       style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }} 
                     />
@@ -4421,7 +4421,7 @@ export default function ProductionScheduler({
             </button>
             <StorageImage 
               src={zoomArtworkSrc} 
-              variant="original" 
+              variant="original"
               alt="Artwork Fullscreen" 
               style={{ maxWidth: '92vw', maxHeight: '92vh', objectFit: 'contain', borderRadius: '12px', boxShadow: '0 8px 32px rgba(0,0,0,0.4)', background: '#ffffff' }} 
             />

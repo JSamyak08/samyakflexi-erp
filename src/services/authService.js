@@ -1,10 +1,10 @@
-import { supabase, isSupabaseConfigured } from './supabaseClient.js';
-import { isCompanyAddress, parseMailbox } from './emailPolicy.js';
-import { classifyPasswordResetFailure, passwordResetSuccessMessage } from './passwordReset.js';
-import { readUsername } from '../utils/activeUserLabel.js';
-import { assignedRolesOf, primaryRole } from '../assignedRoles.js';
-import { resolvePublicOrigin } from '../utils/canonicalOrigin.js';
-import { isOtpType, safeNextPath } from '../utils/authLinks.js';
+import { supabase, isSupabaseConfigured } from './supabaseClient';
+import { isCompanyAddress, parseMailbox } from './emailPolicy';
+import { classifyPasswordResetFailure, passwordResetSuccessMessage } from './passwordReset';
+import { readUsername } from '../utils/activeUserLabel';
+import { assignedRolesOf, primaryRole } from '../assignedRoles';
+import { resolvePublicOrigin } from '../utils/canonicalOrigin';
+import { isOtpType, safeNextPath } from '../utils/authLinks';
 
 const PROFILE_COLUMNS = 'id, username, full_name, email, role, assigned_roles, department, status, active, auth_user_id';
 

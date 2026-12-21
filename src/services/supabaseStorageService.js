@@ -4,8 +4,8 @@
  * securely in Supabase Storage with public CDN URLs and permanent base64 local fallback.
  */
 
-import { supabase, isSupabaseConfigured } from './supabaseClient.js';
-import { compressImageDataUrl, idbSet } from '../utils/safeStorage.js';
+import { supabase, isSupabaseConfigured } from './supabaseClient';
+import { compressImageDataUrl, idbSet } from '../utils/safeStorage';
 
 export const STORAGE_BUCKET = 'erp-files';
 export const FALLBACK_BUCKETS = ['erp-files', 'artwork'];
@@ -33,20 +33,28 @@ function mimeToExt(mimeType) {
   return 'png';
 }
 
+function safeDecodeURIComponent(segment) {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
 export function parseStorageObjectUrl(url) {
   if (!url || typeof url !== 'string' || !url.includes('/storage/v1/object/')) return null;
   const match = url.match(STORAGE_URL_REGEX);
   if (!match) return null;
   return {
-    bucket: decodeURIComponent(match[1]),
-    path: decodeURIComponent(match[2])
+    bucket: safeDecodeURIComponent(match[1]),
+    path: safeDecodeURIComponent(match[2])
   };
 }
 
 export function artworkThumbnailPath(objectPath) {
   if (!objectPath || typeof objectPath !== 'string') return null;
   const clean = objectPath.trim();
-  if (!clean || /^artwork\/thumbs\//i.test(clean) || /\.pdf$/i.test(clean)) return null;
+  if (!clean || /^artwork\/thumbs\//i.test(clean) || /\.(pdf|svg)$/i.test(clean)) return null;
   const match = clean.match(/^artwork\/([^/]+)$/i);
   if (!match) return null;
   const fileName = match[1];
@@ -250,6 +258,7 @@ export function createStorageService({
   const thumbIndexByBucket = new Map();
   const thumbIndexLoaded = new Set();
   const thumbIndexInFlight = new Map();
+  const pendingThumbAddsByBucket = new Map();
   const missingBuckets = new Set();
 
   function ensureCacheLoaded() {
@@ -305,6 +314,7 @@ export function createStorageService({
     thumbIndexByBucket.clear();
     thumbIndexLoaded.clear();
     thumbIndexInFlight.clear();
+    pendingThumbAddsByBucket.clear();
     missingBuckets.clear();
     cacheLoaded = false;
     const storage = getStorage();
@@ -400,18 +410,33 @@ export function createStorageService({
       let bucketMissing = false;
       try {
         const client = getClient();
-        const { data, error } = await client.storage.from(bucket).list('artwork/thumbs', { limit: 1000 });
-        if (!error && Array.isArray(data)) {
+        for (let page = 0; page < 20; page += 1) {
+          const offset = page * 1000;
+          const { data, error } = await client.storage
+            .from(bucket)
+            .list('artwork/thumbs', { limit: 1000, offset });
+          if (error) {
+            if (page === 0 && /not found|bucket/i.test(String(error.message || error))) {
+              bucketMissing = true;
+              missingBuckets.add(bucket);
+            }
+            break;
+          }
+          if (!Array.isArray(data) || data.length === 0) break;
           for (const item of data) {
             if (item?.name) names.add(String(item.name));
           }
-        } else if (error && /not found|bucket/i.test(String(error.message || error))) {
-          bucketMissing = true;
-          missingBuckets.add(bucket);
+          if (data.length < 1000) break;
         }
       } catch {
-        // List failure treats index as empty -> falls back to transforms
+        // List failure keeps any collected names (empty on page 0 -> falls back to transforms)
       } finally {
+        const pending = pendingThumbAddsByBucket.get(bucket);
+        if (pending) {
+          for (const name of pending) {
+            names.add(name);
+          }
+        }
         thumbIndexByBucket.set(bucket, names);
         thumbIndexLoaded.add(bucket);
         thumbIndexInFlight.delete(bucket);
@@ -428,13 +453,17 @@ export function createStorageService({
 
   function addThumbToIndex(bucket, thumbFileName) {
     if (!bucket || !thumbFileName) return;
-    let set = thumbIndexByBucket.get(bucket);
-    if (!set) {
-      set = new Set();
-      thumbIndexByBucket.set(bucket, set);
+    const name = String(thumbFileName);
+    let pending = pendingThumbAddsByBucket.get(bucket);
+    if (!pending) {
+      pending = new Set();
+      pendingThumbAddsByBucket.set(bucket, pending);
     }
-    set.add(String(thumbFileName));
-    thumbIndexLoaded.add(bucket);
+    pending.add(name);
+    const existing = thumbIndexByBucket.get(bucket);
+    if (existing) {
+      existing.add(name);
+    }
   }
 
   async function resolveReadableUrl(url) {
@@ -461,7 +490,7 @@ export function createStorageService({
     if (!parsed || !isConfigured()) return url;
 
     const { bucket, path } = parsed;
-    if (/\.pdf$/i.test(path)) {
+    if (/\.(pdf|svg)$/i.test(path)) {
       return resolveReadableUrl(url);
     }
 

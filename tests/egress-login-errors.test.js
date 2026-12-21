@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {
+import { register } from 'node:module';
+
+await register(new URL('../scripts/resolve-js-hook.mjs', import.meta.url));
+
+const {
   INVALID_CREDENTIALS_LOGIN_MESSAGE,
   SERVICE_UNAVAILABLE_LOGIN_MESSAGE,
   signInUser
-} from '../src/services/authService.js';
+} = await import('../src/services/authService.js');
 
 function makeAuthClient(impl) {
   return {

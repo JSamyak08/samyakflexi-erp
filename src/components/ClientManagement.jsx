@@ -380,7 +380,7 @@ export default function ClientManagement({ urlParams = {}, clients = [], orders 
                               {artwork ? (
                                 <StorageImage 
                                   src={artwork} 
-                                  variant="thumb" 
+                                  variant="thumb"
                                   alt="Artwork" 
                                   style={{ width: '32px', height: '32px', objectFit: 'contain', borderRadius: '4px', border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }} 
                                   onClick={() => setActiveArtworkModal({ isOpen: true, url: artwork, title: `${c.sku} - ${c.jobName}` })}

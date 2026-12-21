@@ -1243,7 +1243,7 @@ export default function CylinderJobCardForm({ onSave, initialData, onClose, curr
                 <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                   <StorageImage 
                     src={imagePreview} 
-                    variant="thumb" 
+                    variant="thumb"
                     alt="Artwork Preview" 
                     style={{ width: '64px', height: '64px', objectFit: 'contain', borderRadius: '4px', border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }} 
                     onClick={() => setActiveArtworkModal({ isOpen: true, url: imagePreview, title: `${formData.skuCode || 'Job'} Artwork` })}
