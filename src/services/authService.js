@@ -69,7 +69,27 @@ export async function fetchSessionProfile() {
   return mapProfile(profile);
 }
 
-export async function signInUser(email, password) {
+export const SERVICE_UNAVAILABLE_LOGIN_MESSAGE =
+  'ERP service is temporarily unavailable (server/billing issue). Please contact Admin.';
+export const INVALID_CREDENTIALS_LOGIN_MESSAGE =
+  'Invalid work email or password. Access denied.';
+
+export function isServiceUnavailableAuthError(error) {
+  if (!error) return false;
+  if (error.name === 'AuthRetryableFetchError') return true;
+  const hasStatus = error.status !== undefined && error.status !== null && error.status !== '';
+  const status = hasStatus ? Number(error.status) : NaN;
+  if (Number.isFinite(status) && (status === 0 || status === 402 || status >= 500)) {
+    return true;
+  }
+  if (!hasStatus) {
+    const msg = String(error.message || error || '');
+    if (/fetch|network|load failed/i.test(msg)) return true;
+  }
+  return false;
+}
+
+export async function signInUser(email, password, { client = supabase, configured = isSupabaseConfigured, loadProfile = fetchSessionProfile } = {}) {
   const cleanEmail = (email || '').toLowerCase().trim();
   const inputPassword = password || '';
 
@@ -79,29 +99,46 @@ export async function signInUser(email, password) {
   if (cleanEmail.includes('<') || cleanEmail.includes('>') || cleanEmail.includes('"')) {
     return { success: false, message: 'Invalid characters detected in email address.' };
   }
-  if (!isSupabaseConfigured()) {
+  if (!configured()) {
     return { success: false, message: 'Supabase is not configured. Sign-in is unavailable.' };
   }
 
-  const { data, error } = await supabase.auth.signInWithPassword({
-    email: cleanEmail,
-    password: inputPassword,
-  });
-
-  if (error || !data?.user) {
-    return { success: false, message: 'Invalid work email or password. Access denied.' };
+  let data;
+  let error;
+  try {
+    ({ data, error } = await client.auth.signInWithPassword({
+      email: cleanEmail,
+      password: inputPassword,
+    }));
+  } catch {
+    return {
+      success: false,
+      serviceUnavailable: true,
+      message: SERVICE_UNAVAILABLE_LOGIN_MESSAGE,
+    };
   }
 
-  const profile = await fetchSessionProfile();
+  if (error || !data?.user) {
+    if (isServiceUnavailableAuthError(error)) {
+      return {
+        success: false,
+        serviceUnavailable: true,
+        message: SERVICE_UNAVAILABLE_LOGIN_MESSAGE,
+      };
+    }
+    return { success: false, message: INVALID_CREDENTIALS_LOGIN_MESSAGE };
+  }
+
+  const profile = await loadProfile();
   if (!profile || profile.pending) {
-    await supabase.auth.signOut().catch(() => {});
+    await client.auth.signOut().catch(() => {});
     return {
       success: false,
       message: 'Your account is waiting for an administrator to assign a role.',
     };
   }
   if (profile.inactive) {
-    await supabase.auth.signOut().catch(() => {});
+    await client.auth.signOut().catch(() => {});
     return {
       success: false,
       message: 'Your account has been deactivated. Please contact the Plant Administrator.',

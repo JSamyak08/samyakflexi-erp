@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { supabase } from './services/supabaseClient';
 import { applyRemoteCompanyProfile, getCompanyProfile } from './services/companyProfile';
+import { clearSignedUrlCache } from './services/supabaseStorageService';
+import { clearSidebarNotificationsCache } from './services/sidebarNotifications';
+import { HEALTH_CHECK_INTERVAL_MS, startHealthCheckScheduler } from './utils/healthCheckSchedule';
 import {
   isReconciliationDue,
   DEFAULT_ROLE_PERMISSIONS,
@@ -402,6 +405,11 @@ function routeFromHref(href) {
   }
 }
 
+function clearSignedOutCaches() {
+  try { clearSignedUrlCache(); } catch (e) { /* ignore */ }
+  try { clearSidebarNotificationsCache(); } catch (e) { /* ignore */ }
+}
+
 export default function App() {
   const isSupaConfigured = isSupabaseConfigured();
   const [isSupaActive, setIsSupaActive] = useState(isSupaConfigured);
@@ -409,6 +417,7 @@ export default function App() {
   // Database Connection Health State (Supabase PostgreSQL is sole source of truth)
   const [databaseStatus, setDatabaseStatus] = useState('checking'); // 'checking' | 'connected' | 'disconnected'
   const [databaseErrorMessage, setDatabaseErrorMessage] = useState(null);
+  const lastHealthCheckAtRef = useRef(0);
 
   const runDatabaseHealthCheck = async () => {
     try {
@@ -417,8 +426,10 @@ export default function App() {
         // No token means we did not probe. That is not an outage, and the
         // loader cannot stay on "checking" or it never finishes.
         setDatabaseStatus(prev => (prev === 'checking' ? 'connected' : prev));
+        lastHealthCheckAtRef.current = Date.now();
         return;
       }
+      lastHealthCheckAtRef.current = Date.now();
       if (res && res.connected) {
         setDatabaseStatus('connected');
         setDatabaseErrorMessage(null);
@@ -427,6 +438,7 @@ export default function App() {
         setDatabaseErrorMessage(res?.message || res?.error || 'Supabase PostgreSQL database is unreachable. Read-only mode activated.');
       }
     } catch (err) {
+      lastHealthCheckAtRef.current = Date.now();
       console.warn('[Database health check]', err?.message || err);
       setDatabaseStatus(prev => (prev === 'connected' ? 'connected' : 'disconnected'));
       setDatabaseErrorMessage(err.message || 'Database health check failed.');
@@ -466,8 +478,11 @@ export default function App() {
   useEffect(() => {
     if (!isAuthenticated) return undefined;
     runDatabaseHealthCheck();
-    const interval = setInterval(runDatabaseHealthCheck, 15000);
-    return () => clearInterval(interval);
+    return startHealthCheckScheduler({
+      runCheck: runDatabaseHealthCheck,
+      getLastCheckAt: () => lastHealthCheckAtRef.current,
+      intervalMs: HEALTH_CHECK_INTERVAL_MS
+    });
   }, [isAuthenticated]);
 
   // Route & Navigation State
@@ -2389,6 +2404,7 @@ export default function App() {
     const { data: authListener } = supabase.auth.onAuthStateChange((event) => {
       if (!mounted) return;
       if (event === 'SIGNED_OUT') {
+        clearSignedOutCaches();
         try { sessionStorage.removeItem('samyak_erp_ui_role_preview'); } catch (e) { }
         setSessionProfile(null);
         setCurrentUser(null);
@@ -2440,6 +2456,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    clearSignedOutCaches();
     cancelQcOverdueEscalationDigest();
     try {
       localStorage.removeItem('samyak_erp_current_user');

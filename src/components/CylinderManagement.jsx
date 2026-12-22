@@ -1297,6 +1297,7 @@ export default function CylinderManagement({
                             <StorageImage 
                               key={`${c.id}-${artwork}`}
                               src={artwork} 
+                              variant="thumb"
                               alt="Artwork" 
                               style={{ width: '40px', height: '40px', objectFit: 'contain', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }} 
                               onClick={() => setActiveArtworkModal({ isOpen: true, url: artwork, title: `${c.sku} - ${c.jobName}` })}
@@ -2127,6 +2128,7 @@ export default function CylinderManagement({
                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                       <StorageImage 
                         src={artworkUrl} 
+                        variant="thumb"
                         alt="Artwork Preview" 
                         style={{ width: '60px', height: '60px', objectFit: 'contain', borderRadius: '4px', border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }} 
                         onClick={() => setActiveArtworkModal({ isOpen: true, url: artworkUrl, title: `${sku || 'Cylinder'} Artwork` })}

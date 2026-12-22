@@ -9,49 +9,728 @@ import { compressImageDataUrl, idbSet } from '../utils/safeStorage';
 
 export const STORAGE_BUCKET = 'erp-files';
 export const FALLBACK_BUCKETS = ['erp-files', 'artwork'];
+export const SIGNED_URL_CACHE_KEY = 'samyak_signed_url_cache_v1';
+export const SIGNED_URL_TTL_SECONDS = 86400;
+export const SIGNED_URL_MIN_REMAINING_MS = 3600000;
+export const SIGNED_URL_MAX_ENTRIES = 500;
+export const ARTWORK_MAX_DIMENSION = 2000;
+export const ARTWORK_THUMB_MAX_DIMENSION = 200;
 
-const signedUrlCache = new Map();
+const RASTER_ARTWORK_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+const STORAGE_URL_REGEX = /\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/([^?]+)/;
 
-/**
- * Turn a stored Supabase object URL into a short-lived signed URL.
- * Buckets are private. Data URLs and non-storage links are returned unchanged.
- */
-export async function resolveReadableUrl(url) {
-  if (!url || typeof url !== 'string') return url || '';
-  if (!url.includes('/storage/v1/object/')) return url;
+export function isRasterArtworkMime(mimeType) {
+  return RASTER_ARTWORK_MIMES.has(String(mimeType || '').split(';')[0].trim().toLowerCase());
+}
 
-  const cached = signedUrlCache.get(url);
-  if (cached && cached.expiresAt > Date.now()) return cached.signedUrl;
+function mimeToExt(mimeType) {
+  const clean = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  if (clean === 'image/jpeg' || clean === 'image/jpg') return 'jpg';
+  if (clean === 'image/webp') return 'webp';
+  if (clean === 'image/png') return 'png';
+  if (clean === 'image/svg+xml') return 'svg';
+  if (clean === 'application/pdf') return 'pdf';
+  return 'png';
+}
 
-  const match = url.match(/\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/([^?]+)/);
-  if (!match || !isSupabaseConfigured()) return url;
+function safeDecodeURIComponent(segment) {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
 
-  const bucket = decodeURIComponent(match[1]);
-  const path = decodeURIComponent(match[2]);
+export function parseStorageObjectUrl(url) {
+  if (!url || typeof url !== 'string' || !url.includes('/storage/v1/object/')) return null;
+  const match = url.match(STORAGE_URL_REGEX);
+  if (!match) return null;
+  return {
+    bucket: safeDecodeURIComponent(match[1]),
+    path: safeDecodeURIComponent(match[2])
+  };
+}
 
-  let { data, error } = await supabase.storage.from(bucket).createSignedUrl(path, 60 * 60);
+export function artworkThumbnailPath(objectPath) {
+  if (!objectPath || typeof objectPath !== 'string') return null;
+  const clean = objectPath.trim();
+  if (!clean || /^artwork\/thumbs\//i.test(clean) || /\.(pdf|svg)$/i.test(clean)) return null;
+  const match = clean.match(/^artwork\/([^/]+)$/i);
+  if (!match) return null;
+  const fileName = match[1];
+  const baseName = fileName.replace(/\.[^.]+$/, '');
+  if (!baseName) return null;
+  return `artwork/thumbs/${baseName}.thumb.webp`;
+}
 
-  // Only when the bucket itself is missing. A failed object must not be replaced
-  // by whatever happens to share the path in the other bucket.
-  const bucketMissing = Boolean(error) && /not found|bucket/i.test(String(error.message || error));
-  if ((!data?.signedUrl) && bucketMissing && FALLBACK_BUCKETS.includes(bucket)) {
-    const fallbackBucket = FALLBACK_BUCKETS.find(b => b !== bucket);
-    if (fallbackBucket) {
-      const fallbackRes = await supabase.storage.from(fallbackBucket).createSignedUrl(path, 60 * 60);
-      if (fallbackRes.data?.signedUrl) {
-        data = fallbackRes.data;
-        error = null;
+function defaultStorageAdapter() {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildCacheKey(bucket, path, variant) {
+  return `${bucket}|${path}|${variant}`;
+}
+
+function pruneSignedUrlCacheMap(map, currentNow) {
+  for (const [k, entry] of map.entries()) {
+    if (!entry || typeof entry.u !== 'string' || !Number.isFinite(entry.exp) || entry.exp <= currentNow) {
+      map.delete(k);
+    }
+  }
+  if (map.size > SIGNED_URL_MAX_ENTRIES) {
+    const sorted = Array.from(map.entries()).sort((a, b) => a[1].exp - b[1].exp);
+    const excess = map.size - SIGNED_URL_MAX_ENTRIES;
+    for (let i = 0; i < excess; i += 1) {
+      map.delete(sorted[i][0]);
+    }
+  }
+}
+
+function defaultRenderScaledCanvas(imgSource, width, height, mimeType, quality) {
+  return new Promise((resolve) => {
+    try {
+      if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+        resolve(null);
+        return;
       }
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(null);
+        return;
+      }
+      imgSource.draw(ctx, width, height);
+      canvas.toBlob(
+        (blob) => resolve(blob || null),
+        mimeType,
+        quality
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function defaultDecodeRasterImage(blob) {
+  if (typeof createImageBitmap === 'function') {
+    const bitmap = await createImageBitmap(blob);
+    return {
+      width: bitmap.width,
+      height: bitmap.height,
+      draw: (ctx, w, h) => ctx.drawImage(bitmap, 0, 0, w, h),
+      cleanup: () => {
+        try { bitmap.close?.(); } catch {}
+      }
+    };
+  }
+  if (typeof Image !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = (err) => reject(err || new Error('Image decode failed'));
+        el.src = objectUrl;
+      });
+      return {
+        width: img.naturalWidth || img.width,
+        height: img.naturalHeight || img.height,
+        draw: (ctx, w, h) => ctx.drawImage(img, 0, 0, w, h),
+        cleanup: () => {
+          try { URL.revokeObjectURL(objectUrl); } catch {}
+        }
+      };
+    } catch (err) {
+      try { URL.revokeObjectURL(objectUrl); } catch {}
+      throw err;
+    }
+  }
+  return null;
+}
+
+export async function resizeArtworkBlob(
+  blob,
+  contentType,
+  {
+    maxDimension = ARTWORK_MAX_DIMENSION,
+    decodeImage = defaultDecodeRasterImage,
+    renderScaled = defaultRenderScaledCanvas
+  } = {}
+) {
+  if (!blob || !isRasterArtworkMime(contentType)) {
+    return { blob, contentType, ext: mimeToExt(contentType), resized: false };
+  }
+  let decoded = null;
+  try {
+    decoded = await decodeImage(blob);
+    const width = Number(decoded?.width) || 0;
+    const height = Number(decoded?.height) || 0;
+    const longest = Math.max(width, height);
+    if (!(longest > maxDimension)) {
+      return { blob, contentType, ext: mimeToExt(contentType), resized: false };
+    }
+    const scale = maxDimension / longest;
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+    const cleanMime = String(contentType || '').split(';')[0].trim().toLowerCase();
+    const isJpeg = cleanMime === 'image/jpeg' || cleanMime === 'image/jpg';
+    let targetMime = isJpeg ? 'image/jpeg' : 'image/webp';
+    let outBlob = await renderScaled(decoded, targetW, targetH, targetMime, 0.85);
+    if (!isJpeg && (!outBlob || (outBlob.type && outBlob.type !== 'image/webp'))) {
+      const jpegBlob = await renderScaled(decoded, targetW, targetH, 'image/jpeg', 0.85);
+      if (jpegBlob) {
+        outBlob = jpegBlob;
+        targetMime = 'image/jpeg';
+      }
+    }
+    if (!outBlob) {
+      return { blob, contentType, ext: mimeToExt(contentType), resized: false };
+    }
+    const actualMime = outBlob.type || targetMime;
+    return {
+      blob: outBlob,
+      contentType: actualMime,
+      ext: mimeToExt(actualMime),
+      width: targetW,
+      height: targetH,
+      resized: true
+    };
+  } catch {
+    return { blob, contentType, ext: mimeToExt(contentType), resized: false };
+  } finally {
+    decoded?.cleanup?.();
+  }
+}
+
+export async function createArtworkThumbnailBlob(
+  blob,
+  contentType,
+  {
+    maxDimension = ARTWORK_THUMB_MAX_DIMENSION,
+    decodeImage = defaultDecodeRasterImage,
+    renderScaled = defaultRenderScaledCanvas
+  } = {}
+) {
+  if (!blob || !isRasterArtworkMime(contentType)) return null;
+  let decoded = null;
+  try {
+    decoded = await decodeImage(blob);
+    const width = Number(decoded?.width) || 0;
+    const height = Number(decoded?.height) || 0;
+    const longest = Math.max(width, height);
+    if (!longest) return null;
+    const scale = longest > maxDimension ? (maxDimension / longest) : 1;
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+    const outBlob = await renderScaled(decoded, targetW, targetH, 'image/webp', 0.75);
+    if (!outBlob) return null;
+    return {
+      blob: outBlob,
+      contentType: outBlob.type || 'image/webp',
+      width: targetW,
+      height: targetH
+    };
+  } catch {
+    return null;
+  } finally {
+    decoded?.cleanup?.();
+  }
+}
+
+export function createStorageService({
+  getClient = () => supabase,
+  isConfigured = isSupabaseConfigured,
+  getStorage = defaultStorageAdapter,
+  now = () => Date.now(),
+  decodeImage = defaultDecodeRasterImage,
+  renderScaled = defaultRenderScaledCanvas
+} = {}) {
+  const signedUrlCache = new Map();
+  const inFlightSignedUrls = new Map();
+  let cacheLoaded = false;
+
+  const thumbIndexByBucket = new Map();
+  const thumbIndexLoaded = new Set();
+  const thumbIndexInFlight = new Map();
+  const pendingThumbAddsByBucket = new Map();
+  const missingBuckets = new Set();
+
+  function ensureCacheLoaded() {
+    if (cacheLoaded) return;
+    cacheLoaded = true;
+    const storage = getStorage();
+    const currentNow = now();
+    if (!storage || typeof storage.getItem !== 'function') return;
+    try {
+      const raw = storage.getItem(SIGNED_URL_CACHE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        try { storage.removeItem?.(SIGNED_URL_CACHE_KEY); } catch {}
+        return;
+      }
+      const entries = Object.entries(parsed);
+      let dropped = false;
+      for (const [k, v] of entries) {
+        if (v && typeof v.u === 'string' && Number.isFinite(Number(v.exp)) && Number(v.exp) > currentNow) {
+          signedUrlCache.set(k, { u: v.u, exp: Number(v.exp) });
+        } else {
+          dropped = true;
+        }
+      }
+      const beforeSize = signedUrlCache.size;
+      pruneSignedUrlCacheMap(signedUrlCache, currentNow);
+      if (dropped || signedUrlCache.size !== beforeSize) {
+        persistCache();
+      }
+    } catch {
+      signedUrlCache.clear();
+      try { storage.removeItem?.(SIGNED_URL_CACHE_KEY); } catch {}
     }
   }
 
-  if (error || !data?.signedUrl) {
-    console.warn('[Storage Service] Failed to create signed URL for:', { bucket, path, error });
-    return url;
+  function persistCache() {
+    const currentNow = now();
+    pruneSignedUrlCacheMap(signedUrlCache, currentNow);
+    const storage = getStorage();
+    if (!storage || typeof storage.setItem !== 'function') return;
+    try {
+      const serialized = JSON.stringify(Object.fromEntries(signedUrlCache.entries()));
+      storage.setItem(SIGNED_URL_CACHE_KEY, serialized);
+    } catch {
+      // Ignore QuotaExceededError or disabled localStorage; memory Map remains active
+    }
   }
 
-  signedUrlCache.set(url, { signedUrl: data.signedUrl, expiresAt: Date.now() + 50 * 60 * 1000 });
-  return data.signedUrl;
+  function clearSignedUrlCache() {
+    signedUrlCache.clear();
+    inFlightSignedUrls.clear();
+    thumbIndexByBucket.clear();
+    thumbIndexLoaded.clear();
+    thumbIndexInFlight.clear();
+    pendingThumbAddsByBucket.clear();
+    missingBuckets.clear();
+    cacheLoaded = false;
+    const storage = getStorage();
+    try { storage?.removeItem?.(SIGNED_URL_CACHE_KEY); } catch {}
+  }
+
+  function getCachedEntry(bucket, path, variant) {
+    ensureCacheLoaded();
+    const currentNow = now();
+    pruneSignedUrlCacheMap(signedUrlCache, currentNow);
+
+    const primaryKey = buildCacheKey(bucket, path, variant);
+    const primary = signedUrlCache.get(primaryKey);
+    if (primary && primary.exp - currentNow >= SIGNED_URL_MIN_REMAINING_MS) {
+      return { signedUrl: primary.u, bucket };
+    }
+    if (FALLBACK_BUCKETS.includes(bucket)) {
+      const fallbackBucket = FALLBACK_BUCKETS.find(b => b !== bucket);
+      if (fallbackBucket) {
+        const fb = signedUrlCache.get(buildCacheKey(fallbackBucket, path, variant));
+        if (fb && fb.exp - currentNow >= SIGNED_URL_MIN_REMAINING_MS) {
+          return { signedUrl: fb.u, bucket: fallbackBucket };
+        }
+      }
+    }
+    return null;
+  }
+
+  async function signWithDedup({ bucket, path, variant, transform = null }) {
+    const hit = getCachedEntry(bucket, path, variant);
+    if (hit) return hit;
+
+    const pendingKey = buildCacheKey(bucket, path, variant);
+    if (inFlightSignedUrls.has(pendingKey)) {
+      return inFlightSignedUrls.get(pendingKey);
+    }
+
+    const promise = (async () => {
+      const client = getClient();
+      const signOptions = transform ? { transform } : undefined;
+      const runSign = (targetBucket) => {
+        const bucketRef = client.storage.from(targetBucket);
+        return signOptions
+          ? bucketRef.createSignedUrl(path, SIGNED_URL_TTL_SECONDS, signOptions)
+          : bucketRef.createSignedUrl(path, SIGNED_URL_TTL_SECONDS);
+      };
+
+      let { data, error } = await runSign(bucket);
+      let resolvedBucket = bucket;
+
+      // Only when the bucket itself is missing. A failed object must not be replaced
+      // by whatever happens to share the path in the other bucket.
+      const bucketMissing = Boolean(error) && /not found|bucket/i.test(String(error.message || error));
+      if ((!data?.signedUrl) && bucketMissing && FALLBACK_BUCKETS.includes(bucket)) {
+        missingBuckets.add(bucket);
+        const fallbackBucket = FALLBACK_BUCKETS.find(b => b !== bucket);
+        if (fallbackBucket) {
+          const fallbackRes = await runSign(fallbackBucket);
+          if (fallbackRes.data?.signedUrl) {
+            data = fallbackRes.data;
+            error = null;
+            resolvedBucket = fallbackBucket;
+          }
+        }
+      }
+
+      if (error || !data?.signedUrl) {
+        return { signedUrl: null, bucket: resolvedBucket, error };
+      }
+
+      const exp = now() + SIGNED_URL_TTL_SECONDS * 1000;
+      signedUrlCache.set(buildCacheKey(resolvedBucket, path, variant), { u: data.signedUrl, exp });
+      persistCache();
+      return { signedUrl: data.signedUrl, bucket: resolvedBucket, error: null };
+    })().finally(() => {
+      inFlightSignedUrls.delete(pendingKey);
+    });
+
+    inFlightSignedUrls.set(pendingKey, promise);
+    return promise;
+  }
+
+  async function ensureThumbIndex(bucket) {
+    if (thumbIndexLoaded.has(bucket)) {
+      return thumbIndexByBucket.get(bucket) || new Set();
+    }
+    if (thumbIndexInFlight.has(bucket)) {
+      return thumbIndexInFlight.get(bucket);
+    }
+
+    const promise = (async () => {
+      const names = new Set();
+      let bucketMissing = false;
+      try {
+        const client = getClient();
+        for (let page = 0; page < 20; page += 1) {
+          const offset = page * 1000;
+          const { data, error } = await client.storage
+            .from(bucket)
+            .list('artwork/thumbs', { limit: 1000, offset });
+          if (error) {
+            if (page === 0 && /not found|bucket/i.test(String(error.message || error))) {
+              bucketMissing = true;
+              missingBuckets.add(bucket);
+            }
+            break;
+          }
+          if (!Array.isArray(data) || data.length === 0) break;
+          for (const item of data) {
+            if (item?.name) names.add(String(item.name));
+          }
+          if (data.length < 1000) break;
+        }
+      } catch {
+        // List failure keeps any collected names (empty on page 0 -> falls back to transforms)
+      } finally {
+        const pending = pendingThumbAddsByBucket.get(bucket);
+        if (pending) {
+          for (const name of pending) {
+            names.add(name);
+          }
+        }
+        thumbIndexByBucket.set(bucket, names);
+        thumbIndexLoaded.add(bucket);
+        thumbIndexInFlight.delete(bucket);
+      }
+      if (bucketMissing) {
+        missingBuckets.add(bucket);
+      }
+      return names;
+    })();
+
+    thumbIndexInFlight.set(bucket, promise);
+    return promise;
+  }
+
+  function addThumbToIndex(bucket, thumbFileName) {
+    if (!bucket || !thumbFileName) return;
+    const name = String(thumbFileName);
+    let pending = pendingThumbAddsByBucket.get(bucket);
+    if (!pending) {
+      pending = new Set();
+      pendingThumbAddsByBucket.set(bucket, pending);
+    }
+    pending.add(name);
+    const existing = thumbIndexByBucket.get(bucket);
+    if (existing) {
+      existing.add(name);
+    }
+  }
+
+  async function resolveReadableUrl(url) {
+    if (!url || typeof url !== 'string') return url || '';
+    if (!url.includes('/storage/v1/object/')) return url;
+
+    const parsed = parseStorageObjectUrl(url);
+    if (!parsed || !isConfigured()) return url;
+
+    const { bucket, path } = parsed;
+    const res = await signWithDedup({ bucket, path, variant: 'orig' });
+    if (!res?.signedUrl) {
+      console.warn('[Storage Service] Failed to create signed URL for:', { bucket, path, error: res?.error });
+      return url;
+    }
+    return res.signedUrl;
+  }
+
+  async function resolveThumbnailUrl(url) {
+    if (!url || typeof url !== 'string') return url || '';
+    if (!url.includes('/storage/v1/object/')) return url;
+
+    const parsed = parseStorageObjectUrl(url);
+    if (!parsed || !isConfigured()) return url;
+
+    const { bucket, path } = parsed;
+    if (/\.(pdf|svg)$/i.test(path)) {
+      return resolveReadableUrl(url);
+    }
+
+    try {
+      const thumbPath = artworkThumbnailPath(path);
+      const thumbName = thumbPath ? thumbPath.split('/').pop() : '';
+
+      if (thumbPath && thumbName) {
+        const index = await ensureThumbIndex(bucket);
+        if (index.has(thumbName)) {
+          const thumbSigned = await signWithDedup({ bucket, path: thumbPath, variant: 'thumb' });
+          if (thumbSigned?.signedUrl) return thumbSigned.signedUrl;
+        } else if (missingBuckets.has(bucket) && FALLBACK_BUCKETS.includes(bucket)) {
+          const fallbackBucket = FALLBACK_BUCKETS.find(b => b !== bucket);
+          if (fallbackBucket) {
+            const fbIndex = await ensureThumbIndex(fallbackBucket);
+            if (fbIndex.has(thumbName)) {
+              const fbThumbSigned = await signWithDedup({ bucket: fallbackBucket, path: thumbPath, variant: 'thumb' });
+              if (fbThumbSigned?.signedUrl) return fbThumbSigned.signedUrl;
+            }
+          }
+        }
+      }
+
+      const transformSigned = await signWithDedup({
+        bucket,
+        path,
+        variant: 'thumb',
+        transform: { width: 200, quality: 75, resize: 'contain' }
+      });
+      if (transformSigned?.signedUrl) {
+        if (transformSigned.bucket && transformSigned.bucket !== bucket && thumbPath && thumbName) {
+          const fbIndex = await ensureThumbIndex(transformSigned.bucket);
+          if (fbIndex.has(thumbName)) {
+            const fbThumbSigned = await signWithDedup({
+              bucket: transformSigned.bucket,
+              path: thumbPath,
+              variant: 'thumb'
+            });
+            if (fbThumbSigned?.signedUrl) return fbThumbSigned.signedUrl;
+          }
+        }
+        return transformSigned.signedUrl;
+      }
+    } catch (err) {
+      console.warn('[Storage Service] Failed to resolve thumbnail URL, falling back to original:', err);
+    }
+
+    return resolveReadableUrl(url);
+  }
+
+  async function uploadArtworkFile(fileInput, identifier = 'job_art') {
+    if (!fileInput) {
+      return { success: false, publicUrl: null, filePath: null, error: 'No file provided for upload.' };
+    }
+
+    if (!isConfigured()) {
+      return {
+        success: false,
+        publicUrl: null,
+        filePath: null,
+        isCloud: false,
+        error: 'Supabase is not configured. Please provide your Supabase URL & API Key in Supabase Settings.'
+      };
+    }
+
+    let fileBlob = fileInput;
+    let fileExt = 'png';
+    let contentType = 'image/png';
+
+    if (typeof fileInput === 'string' && fileInput.startsWith('data:')) {
+      fileBlob = dataUrlToBlob(fileInput);
+      if (!fileBlob) {
+        return { success: false, publicUrl: null, filePath: null, isCloud: false, error: 'Invalid file data provided.' };
+      }
+      contentType = fileBlob.type || 'image/png';
+      if (contentType.includes('jpeg') || contentType.includes('jpg')) fileExt = 'jpg';
+      else if (contentType.includes('svg')) fileExt = 'svg';
+      else if (contentType.includes('pdf')) fileExt = 'pdf';
+      else if (contentType.includes('webp')) fileExt = 'webp';
+    } else if (fileInput.name) {
+      contentType = fileInput.type || 'image/png';
+      const parts = fileInput.name.split('.');
+      if (parts.length > 1) {
+        fileExt = parts.pop().toLowerCase();
+      }
+    } else if (fileInput.type) {
+      contentType = fileInput.type;
+      fileExt = mimeToExt(contentType);
+    }
+
+    if (isRasterArtworkMime(contentType)) {
+      const resized = await resizeArtworkBlob(fileBlob, contentType, {
+        maxDimension: ARTWORK_MAX_DIMENSION,
+        decodeImage,
+        renderScaled
+      });
+      if (resized.resized && resized.blob) {
+        fileBlob = resized.blob;
+        contentType = resized.contentType;
+        fileExt = resized.ext;
+      }
+    }
+
+    const cleanId = String(identifier || 'art').replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').substring(0, 40) || 'art';
+    const timestamp = now();
+    const uniqueSuffix = Math.random().toString(36).slice(2, 8);
+    const filePath = `artwork/${cleanId}_${timestamp}_${uniqueSuffix}.${fileExt}`;
+
+    const client = getClient();
+
+    const tryUpload = async () => {
+      let lastErr = null;
+      for (const bucket of FALLBACK_BUCKETS) {
+        try {
+          const { data, error } = await client.storage
+            .from(bucket)
+            .upload(filePath, fileBlob, {
+              cacheControl: '3600',
+              upsert: false,
+              contentType
+            });
+
+          if (!error && data) {
+            const { data: publicUrlData } = client.storage
+              .from(bucket)
+              .getPublicUrl(filePath);
+
+            const publicUrl = publicUrlData?.publicUrl || null;
+            if (publicUrl) {
+              console.log(`[Storage Service] Artwork successfully uploaded to Supabase Cloud bucket '${bucket}':`, publicUrl);
+              return {
+                success: true,
+                publicUrl,
+                filePath,
+                bucket,
+                isCloud: true
+              };
+            }
+          } else if (error) {
+            lastErr = error.message;
+          }
+        } catch (bucketErr) {
+          lastErr = bucketErr.message;
+          console.warn(`[Storage Service] Upload attempt on bucket '${bucket}' exception:`, bucketErr);
+        }
+      }
+      return { success: false, error: lastErr };
+    };
+
+    const uploadThumbIfNeeded = async (uploadedResult) => {
+      if (!uploadedResult?.success || !isRasterArtworkMime(contentType)) return;
+      const thumbPath = artworkThumbnailPath(filePath);
+      if (!thumbPath) return;
+      try {
+        const thumb = await createArtworkThumbnailBlob(fileBlob, contentType, {
+          maxDimension: ARTWORK_THUMB_MAX_DIMENSION,
+          decodeImage,
+          renderScaled
+        });
+        if (!thumb?.blob) return;
+        const { error: thumbError } = await client.storage
+          .from(uploadedResult.bucket)
+          .upload(thumbPath, thumb.blob, {
+            cacheControl: '31536000',
+            upsert: false,
+            contentType: thumb.contentType
+          });
+        if (thumbError) {
+          console.warn('[Storage Service] Artwork thumbnail upload failed:', thumbError);
+        } else {
+          addThumbToIndex(uploadedResult.bucket, thumbPath.split('/').pop());
+        }
+      } catch (thumbErr) {
+        console.warn('[Storage Service] Artwork thumbnail creation/upload failed:', thumbErr);
+      }
+    };
+
+    // Attempt 1
+    let result = await tryUpload();
+    if (result.success) {
+      await uploadThumbIfNeeded(result);
+      return result;
+    }
+
+    // If failed due to bucket not found, attempt auto-creation and retry
+    if (result.error && (result.error.toLowerCase().includes('not found') || result.error.toLowerCase().includes('bucket'))) {
+      console.log('[Storage Service] Bucket not found. Attempting automatic bucket creation...');
+      await initializeStorageBuckets();
+
+      // Retry Attempt 2 after bucket creation attempt
+      result = await tryUpload();
+      if (result.success) {
+        await uploadThumbIfNeeded(result);
+        return result;
+      }
+    }
+
+    return {
+      success: false,
+      publicUrl: null,
+      filePath: null,
+      isCloud: false,
+      error: `Supabase Storage upload failed (${result.error || 'Bucket not found'}). The erp-files bucket is private and requires a signed-in user.`
+    };
+  }
+
+  return {
+    resolveReadableUrl,
+    resolveThumbnailUrl,
+    clearSignedUrlCache,
+    uploadArtworkFile,
+    _getCacheSizeForTest: () => signedUrlCache.size
+  };
+}
+
+const defaultStorageService = createStorageService();
+
+/**
+ * Turn a stored Supabase object URL into a cached signed URL (24h TTL, persistent).
+ * Buckets are private. Data URLs and non-storage links are returned unchanged.
+ */
+export async function resolveReadableUrl(url) {
+  return defaultStorageService.resolveReadableUrl(url);
+}
+
+/**
+ * Turn a stored Supabase artwork URL into a thumbnail signed URL:
+ * uses uploaded thumbnail if indexed, otherwise Supabase image transform (width 200).
+ * PDFs, data URLs, and non-storage links use original resolution without transform.
+ */
+export async function resolveThumbnailUrl(url) {
+  return defaultStorageService.resolveThumbnailUrl(url);
+}
+
+/**
+ * Clear in-memory and localStorage signed-URL caches (for sign-out or tests).
+ */
+export function clearSignedUrlCache() {
+  defaultStorageService.clearSignedUrlCache();
 }
 
 /**
@@ -521,108 +1200,7 @@ export async function initializeStorageBuckets() {
  * @returns {Promise<{ success: boolean, publicUrl: string|null, filePath: string|null, isCloud?: boolean, bucket?: string, error?: string }>}
  */
 export async function uploadArtworkFile(fileInput, identifier = 'job_art') {
-  if (!fileInput) {
-    return { success: false, publicUrl: null, filePath: null, error: 'No file provided for upload.' };
-  }
-
-  if (!isSupabaseConfigured()) {
-    return { 
-      success: false, 
-      publicUrl: null, 
-      filePath: null, 
-      isCloud: false,
-      error: 'Supabase is not configured. Please provide your Supabase URL & API Key in Supabase Settings.' 
-    };
-  }
-
-  let fileBlob = fileInput;
-  let fileExt = 'png';
-  let contentType = 'image/png';
-
-  if (typeof fileInput === 'string' && fileInput.startsWith('data:')) {
-    fileBlob = dataUrlToBlob(fileInput);
-    if (!fileBlob) {
-      return { success: false, publicUrl: null, filePath: null, isCloud: false, error: 'Invalid file data provided.' };
-    }
-    contentType = fileBlob.type || 'image/png';
-    if (contentType.includes('jpeg') || contentType.includes('jpg')) fileExt = 'jpg';
-    else if (contentType.includes('svg')) fileExt = 'svg';
-    else if (contentType.includes('pdf')) fileExt = 'pdf';
-    else if (contentType.includes('webp')) fileExt = 'webp';
-  } else if (fileInput.name) {
-    contentType = fileInput.type || 'image/png';
-    const parts = fileInput.name.split('.');
-    if (parts.length > 1) {
-      fileExt = parts.pop().toLowerCase();
-    }
-  }
-
-  const cleanId = String(identifier || 'art').replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').substring(0, 40) || 'art';
-  const timestamp = Date.now();
-  const uniqueSuffix = Math.random().toString(36).slice(2, 8);
-  const filePath = `artwork/${cleanId}_${timestamp}_${uniqueSuffix}.${fileExt}`;
-
-  // Helper function to perform upload
-  const tryUpload = async () => {
-    let lastErr = null;
-    for (const bucket of FALLBACK_BUCKETS) {
-      try {
-        const { data, error } = await supabase.storage
-          .from(bucket)
-          .upload(filePath, fileBlob, {
-            cacheControl: '3600',
-            upsert: false,
-            contentType
-          });
-
-        if (!error && data) {
-          const { data: publicUrlData } = supabase.storage
-            .from(bucket)
-            .getPublicUrl(filePath);
-
-          const publicUrl = publicUrlData?.publicUrl || null;
-          if (publicUrl) {
-            console.log(`[Storage Service] Artwork successfully uploaded to Supabase Cloud bucket '${bucket}':`, publicUrl);
-            return {
-              success: true,
-              publicUrl,
-              filePath,
-              bucket,
-              isCloud: true
-            };
-          }
-        } else if (error) {
-          lastErr = error.message;
-        }
-      } catch (bucketErr) {
-        lastErr = bucketErr.message;
-        console.warn(`[Storage Service] Upload attempt on bucket '${bucket}' exception:`, bucketErr);
-      }
-    }
-    return { success: false, error: lastErr };
-  };
-
-  // Attempt 1
-  let result = await tryUpload();
-  if (result.success) return result;
-
-  // If failed due to bucket not found, attempt auto-creation and retry
-  if (result.error && (result.error.toLowerCase().includes('not found') || result.error.toLowerCase().includes('bucket'))) {
-    console.log('[Storage Service] Bucket not found. Attempting automatic bucket creation...');
-    await initializeStorageBuckets();
-    
-    // Retry Attempt 2 after bucket creation attempt
-    result = await tryUpload();
-    if (result.success) return result;
-  }
-
-  return {
-    success: false,
-    publicUrl: null,
-    filePath: null,
-    isCloud: false,
-    error: `Supabase Storage upload failed (${result.error || 'Bucket not found'}). The erp-files bucket is private and requires a signed-in user.`
-  };
+  return defaultStorageService.uploadArtworkFile(fileInput, identifier);
 }
 
 /**

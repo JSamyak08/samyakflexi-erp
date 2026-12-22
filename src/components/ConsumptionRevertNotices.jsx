@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { RotateCcw, X, CheckCircle2 } from 'lucide-react';
 import { userHasRole } from '../assignedRoles';
-import { supabase } from '../services/supabaseClient';
-import { fetchWithTruncationCheck } from '../utils/supabasePagination';
+import { fetchLatestNotifications } from '../services/sidebarNotifications';
 import ModalOverlay from './ModalOverlay';
 
 /**
@@ -15,18 +14,12 @@ export default function ConsumptionRevertNotices({ currentUser }) {
   const [open, setOpen] = useState(false);
   const [truncationWarning, setTruncationWarning] = useState('');
 
-  const load = useCallback(async () => {
-    if (!userHasRole(currentUser, 'Admin')) return;
+  const isAdmin = userHasRole(currentUser, 'Admin');
+
+  const load = useCallback(async ({ force = false } = {}) => {
+    if (!isAdmin) return;
     try {
-      const { rows, warning } = await fetchWithTruncationCheck(
-        (max) => supabase
-          .from('erp_notifications')
-          .select('id, payload, created_at')
-          .order('created_at', { ascending: false })
-          .order('id', { ascending: true })
-          .limit(max),
-        { limit: 40, label: 'notifications' }
-      );
+      const { rows, warning } = await fetchLatestNotifications({ force });
       setTruncationWarning(warning);
       const filtered = rows
         .map((row) => ({ id: row.id, createdAt: row.created_at, ...(row.payload || {}) }))
@@ -35,16 +28,16 @@ export default function ConsumptionRevertNotices({ currentUser }) {
     } catch {
       // ignore poll failure
     }
-  }, [currentUser]);
+  }, [isAdmin]);
 
   useEffect(() => {
     load();
-    const onRevert = () => { load(); };
+    const onRevert = () => { load({ force: true }); };
     window.addEventListener('sfg-consumption-reverted', onRevert);
     return () => window.removeEventListener('sfg-consumption-reverted', onRevert);
   }, [load]);
 
-  if (!userHasRole(currentUser, 'Admin')) return null;
+  if (!isAdmin) return null;
   const unread = notices.filter((row) => row.read === false).length;
 
   return (
